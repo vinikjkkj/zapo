@@ -6,6 +6,7 @@ import type { WaAuthCredentials } from 'zapo-js/auth'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
+import { hasPqPreKeyStore } from 'zapo-js/store'
 
 import { escapeGlob, isUnknownCommandError } from '../helpers'
 import { createRedisStore, type WaRedisStoreResult } from '../index'
@@ -1543,6 +1544,68 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
             /ttlMs must be a positive integer/
         )
     })
+
+    it('signal: kyber prekeys, id reservation and migrated flag', async (t) => {
+        if (!store) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const preKey = store.stores.preKey(`kyber-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        const kyberKey = (keyId: number, lastResort: boolean) => ({
+            keyId,
+            keyPair: {
+                pubKey: new Uint8Array(1568).fill(keyId & 0xff),
+                privKey: new Uint8Array(3266).fill(7)
+            },
+            signature: new Uint8Array(64).fill(3),
+            lastResort
+        })
+
+        const sameKey = (
+            actual: Awaited<ReturnType<typeof preKey.getKyberPreKeyById>>,
+            expected: ReturnType<typeof kyberKey>
+        ) => {
+            assert.ok(actual)
+            assert.equal(actual.keyId, expected.keyId)
+            assert.equal(actual.lastResort, expected.lastResort)
+            for (const field of ['pubKey', 'privKey'] as const) {
+                assert.ok(Buffer.from(actual.keyPair[field]).equals(expected.keyPair[field]))
+            }
+            assert.ok(Buffer.from(actual.signature).equals(expected.signature))
+        }
+
+        assert.equal(await preKey.reserveKyberPreKeyIds(201), 1)
+        assert.equal(await preKey.reserveKyberPreKeyIds(10), 202)
+        assert.equal(await preKey.reserveKyberPreKeyIds(16_777_215 - 212), 212)
+        assert.equal(await preKey.reserveKyberPreKeyIds(2), 0)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 2)
+
+        assert.equal(await preKey.getLatestKyberLastResortKey(), null)
+        await preKey.putKyberPreKeys([kyberKey(5, true), kyberKey(9, true), kyberKey(7, false)])
+        sameKey(await preKey.getKyberPreKeyById(7), kyberKey(7, false))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.getKyberPreKeyById(8), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 9)
+
+        sameKey(await preKey.consumeKyberPreKeyById(7), kyberKey(7, false))
+        assert.equal(await preKey.getKyberPreKeyById(7), null)
+        sameKey(await preKey.consumeKyberPreKeyById(9), kyberKey(9, true))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.consumeKyberPreKeyById(404), null)
+
+        await preKey.removeKyberPreKeys([9, 404])
+        await preKey.removeKyberPreKeys([])
+        assert.equal(await preKey.getKyberPreKeyById(9), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 5)
+
+        assert.equal(await preKey.getPqMigrated(), false)
+        await preKey.setPqMigrated(true)
+        assert.equal(await preKey.getPqMigrated(), true)
+
+        await preKey.clear()
+        assert.equal(await preKey.getKyberPreKeyById(5), null)
+        assert.equal(await preKey.getPqMigrated(), false)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 1)
+    })
 })
 
 function makeCredentials(): WaAuthCredentials {
@@ -1656,6 +1719,8 @@ const KEY_FAMILIES = [
     'signal:pk',
     'signal:pk:ids',
     'signal:pk:avail',
+    'signal:kyberprekey',
+    'signal:kyberlr',
     'signal:sess',
     'signal:ident',
     'sk',
@@ -1731,7 +1796,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             uploaded: true
         })
         await signal.setSignedPreKeyRotationTs(now)
-        await stores.preKey(sessionId).getOrGenPreKeys(3, (keyId) => ({
+        const preKey = stores.preKey(sessionId)
+        await preKey.getOrGenPreKeys(3, (keyId) => ({
             keyId,
             keyPair: {
                 pubKey: new Uint8Array(33).fill(keyId % 255),
@@ -1739,6 +1805,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             },
             uploaded: false
         }))
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(1, false), kyberRecord(2, true)])
 
         await stores
             .session(sessionId)
@@ -1868,7 +1936,9 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
         assert.deepEqual(left, [`${prefix}signal:meta:${sessionId}`])
         assert.deepEqual(await client.hgetall(left[0]), {
             server_has_prekeys: '0',
-            next_prekey_id: '1'
+            next_prekey_id: '1',
+            next_kyber_prekey_id: '1',
+            pq_migrated: '0'
         })
     }
 
@@ -2132,7 +2202,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
         const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
         const signalKeysOf = async (sessionId: string): Promise<string[]> =>
             (await scanAll(client, `${prefix}signal:*`)).filter(
-                (key) => ownedBy(prefix, key, sessionId) && !/signal:(pk|sess|ident)/.test(key)
+                (key) =>
+                    ownedBy(prefix, key, sessionId) && !/signal:(pk|kyber|sess|ident)/.test(key)
             )
         try {
             await populateSession(bundle, 'sess-a')
@@ -2176,7 +2247,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
                 retry: () => bundle.caches.retry('sess-a').clear(),
                 deviceList: () => bundle.caches.deviceList('sess-a').clear(),
                 contacts: () => bundle.stores.contacts('sess-a').clear(),
-                messages: () => bundle.stores.messages('sess-a').clear()
+                messages: () => bundle.stores.messages('sess-a').clear(),
+                preKey: () => bundle.stores.preKey('sess-a').clear()
             }
             // One full SCAN over this keyspace with the same COUNT.
             const reference = (
