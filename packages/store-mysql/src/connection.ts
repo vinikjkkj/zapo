@@ -402,6 +402,14 @@ const MIGRATIONS: readonly Migration[] = [
             ALTER TABLE \`__PREFIX__mailbox_contacts\`
                 ADD COLUMN username VARCHAR(255)
         `
+    },
+    {
+        name: '0022_auth_credentials_adv_account_type',
+        domain: 'auth',
+        sql: `
+            ALTER TABLE \`__PREFIX__auth_credentials\`
+                ADD COLUMN adv_account_type BIGINT
+        `
     }
 ]
 

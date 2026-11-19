@@ -1,4 +1,4 @@
-import { createNoopLogger, createStore, type Logger, WaClient } from 'zapo-js'
+import { createNoopLogger, createStore, type Logger, WaClient, type WaClientOptions } from 'zapo-js'
 
 import { type FakeMobilePrimary, seedFakeMobilePrimary } from '../../api/FakeMobilePrimary'
 import type { FakeWaServer } from '../../api/FakeWaServer'
@@ -12,6 +12,7 @@ export interface CreateZapoMobileClientOptions {
     readonly pushName?: string
     readonly connectTimeoutMs?: number
     readonly logger?: Logger
+    readonly companionHost?: WaClientOptions['companionHost']
 }
 
 export interface ZapoMobileClientFixture {
@@ -46,6 +47,7 @@ export async function createZapoMobileClient(
                 tcpUrl: server.tcpUrl
             },
             connectTimeoutMs: options.connectTimeoutMs ?? 60_000,
+            ...(options.companionHost ? { companionHost: options.companionHost } : {}),
             proxy: {
                 mediaUpload: server.mediaProxyAgent,
                 mediaDownload: server.mediaProxyAgent

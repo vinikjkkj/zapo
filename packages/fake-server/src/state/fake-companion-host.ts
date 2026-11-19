@@ -19,6 +19,8 @@ export interface FakeLinkedCompanion {
     readonly keyIndex: number
     readonly deviceIdentityBytes: Uint8Array
     readonly linkedAtSeconds: number
+    /** `true` for the hosted (Cloud API) device, linked without a companion connection. */
+    readonly hosted?: boolean
 }
 
 export interface FakePublishedKeyIndexList {
@@ -34,6 +36,8 @@ export class FakeCompanionHostState {
     private readonly companions = new Map<string, FakeLinkedCompanion>()
     private readonly reservedDeviceIds = new Set<number>()
     private keyIndexList: FakePublishedKeyIndexList | null = null
+    private readonly hostedOffers = new Map<string, string>()
+    private coexTokenForRemoval: string | null = null
     private readonly linkListeners = new Set<(companion: FakeLinkedCompanion) => void>()
     private readonly revokeListeners = new Set<(deviceJids: readonly string[]) => void>()
 
@@ -53,6 +57,39 @@ export class FakeCompanionHostState {
             return
         }
         this.primaryIdentity = identity
+    }
+
+    /**
+     * Offers a hosted (Cloud API) pairing: the primary's `pair-device` upload for
+     * `ref` is accepted only with the matching `ref-cert`. Returns what the
+     * provider would put in the pairing string.
+     */
+    public offerHostedPairing(options: { readonly ref?: string; readonly refCert?: string } = {}): {
+        readonly ref: string
+        readonly refCert: string
+    } {
+        const ref = options.ref ?? `hosted-ref-${this.hostedOffers.size + 1}`
+        const refCert = options.refCert ?? `cert-${ref}`
+        this.hostedOffers.set(ref, refCert)
+        return { ref, refCert }
+    }
+
+    /** Consumes a hosted offer; `false` when the ref is unknown or the cert does not match. */
+    public consumeHostedOffer(ref: string, refCert: string): boolean {
+        if (this.hostedOffers.get(ref) !== refCert) {
+            return false
+        }
+        this.hostedOffers.delete(ref)
+        return true
+    }
+
+    /** `coex_token` the server attaches to the next `remove-companion-device` answers. */
+    public get removalCoexToken(): string | null {
+        return this.coexTokenForRemoval
+    }
+
+    public setRemovalCoexToken(token: string | null): void {
+        this.coexTokenForRemoval = token
     }
 
     /** Companions linked from this account, in link order. */

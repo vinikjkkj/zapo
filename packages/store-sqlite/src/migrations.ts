@@ -472,6 +472,15 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
                 ALTER TABLE mailbox_contacts ADD COLUMN username TEXT;
             `)
         }
+    },
+    {
+        id: '0021_auth_credentials_adv_account_type',
+        domain: 'auth',
+        up: (db) => {
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN adv_account_type INTEGER;
+            `)
+        }
     }
 ]
 

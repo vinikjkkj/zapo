@@ -112,7 +112,11 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
             pushName: toStringOrNull(data.push_name) ?? undefined,
             yearClass:
                 toStringOrNull(data.year_class) !== null ? Number(data.year_class) : undefined,
-            memClass: toStringOrNull(data.mem_class) !== null ? Number(data.mem_class) : undefined
+            memClass: toStringOrNull(data.mem_class) !== null ? Number(data.mem_class) : undefined,
+            advAccountType:
+                toStringOrNull(data.adv_account_type) !== null
+                    ? Number(data.adv_account_type)
+                    : undefined
         }
     }
 
@@ -164,6 +168,9 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
         }
         if (credentials.memClass !== undefined) {
             fields.mem_class = String(credentials.memClass)
+        }
+        if (credentials.advAccountType !== undefined) {
+            fields.adv_account_type = String(credentials.advAccountType)
         }
 
         const pipeline = this.redis.pipeline()

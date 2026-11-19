@@ -8,6 +8,7 @@ export const WA_NOTIFICATION_TYPES = Object.freeze({
     NEWSLETTER: 'newsletter',
     BUSINESS: 'business',
     PICTURE: 'picture',
+    HOSTED: 'hosted',
     MEDIA_RETRY: 'mediaretry',
     PASSKEY_PROLOGUE_REQUEST: 'passkey_prologue_request',
     CRSC_CONTINUATION: 'crsc_continuation'
@@ -29,6 +30,23 @@ export const WA_NEWSLETTER_NOTIFICATION_TAGS = Object.freeze({
 export const WA_REGISTRATION_NOTIFICATION_TAGS = Object.freeze({
     WA_OLD_REGISTRATION: 'wa_old_registration',
     DEVICE_LOGOUT: 'device_logout'
+} as const)
+
+export const WA_HOSTED_NOTIFICATION_TAGS = Object.freeze({
+    ONBOARDING: 'onboarding',
+    OFFBOARDING: 'offboarding',
+    ONBOARDING_STATUS: 'onboarding_status',
+    AUTH_CHALLENGE_METADATA: 'auth_challenge_metadata',
+    NONCE_INFO: 'nonce_info',
+    HINTS: 'hints',
+    NONCE: 'nonce',
+    PROVIDER_INFO: 'provider_info',
+    LOGO_URL: 'logo_url',
+    NAME: 'name',
+    ID: 'id',
+    SERVER_SIGNED_DATA: 'server_signed_data',
+    LOGGING_CONTEXT: 'logging_context',
+    SESSION_ID: 'session_id'
 } as const)
 
 export const WA_GROUP_NOTIFICATION_TAGS = Object.freeze({

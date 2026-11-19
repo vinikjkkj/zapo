@@ -7,7 +7,9 @@ import {
     WaMobileCoordinator,
     type WaMobileCoordinatorDeps
 } from '@client/coordinators/WaMobileCoordinator'
-import type { CompanionHostEpochState } from '@client/persistence/companion-host'
+import type { WaCoexHistorySource, WaCoexHistoryWindow } from '@client/messaging/coex-history'
+import type { CoexProductState, CompanionHostEpochState } from '@client/persistence/companion-host'
+import type { WaIncomingProtocolMessageEvent } from '@client/types'
 import { type SignalKeyPair, X25519 } from '@crypto'
 import { createNoopLogger } from '@infra/log/types'
 import { type Proto, proto } from '@proto'
@@ -55,6 +57,8 @@ function mockDeps(config: {
     readonly activeSyncKey?: WaAppStateSyncKey | null
     readonly serverDeviceJids?: readonly string[]
     readonly isMobilePrimary?: boolean
+    readonly isBusinessPrimary?: boolean
+    readonly now?: () => number
 }) {
     const queries: Array<{ context: string; node: BinaryNode }> = []
     const emitted: Array<[string, unknown[]]> = []
@@ -63,6 +67,7 @@ function mockDeps(config: {
     const appStateMutations: Array<Record<string, unknown>> = []
     const deviceSyncCalls = { count: 0 }
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
+    const protocolHandlers: Array<(event: WaIncomingProtocolMessageEvent) => void> = []
     const credentials = config.meJid
         ? {
               meJid: config.meJid,
@@ -107,6 +112,12 @@ function mockDeps(config: {
             emitted.push([event, args])
         },
         isMobilePrimary: () => config.isMobilePrimary ?? true,
+        isBusinessPrimary: () => config.isBusinessPrimary ?? true,
+        now: config.now,
+        subscribeProtocolMessage: (handler: (event: WaIncomingProtocolMessageEvent) => void) => {
+            protocolHandlers.push(handler)
+            return () => undefined
+        },
         registerIncomingHandler: (registration: {
             handler: (node: BinaryNode) => Promise<boolean>
         }) => {
@@ -122,7 +133,8 @@ function mockDeps(config: {
         protocolMessages,
         appStateMutations,
         deviceSyncCalls,
-        incomingHandlers
+        incomingHandlers,
+        protocolHandlers
     }
 }
 
@@ -726,4 +738,710 @@ test('revoking the last companion drops its key index from the republished list'
     const details = proto.ADVKeyIndexList.decode(signed.details)
     assert.deepEqual([...details.validIndexes], [0])
     assert.equal(details.currentIndex, 0)
+})
+
+const ME_JID = '5511999999999@s.whatsapp.net'
+const HOSTED_JID = '5511999999999:99@hosted'
+const COEX_NOW = 1_800_000_000_000
+const DAY = 86_400_000
+const FULL_HISTORY_CODES =
+    proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult
+        .FullHistorySyncOnDemandResponseCode
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (!predicate()) {
+        if (Date.now() > deadline) {
+            throw new Error('waitFor timed out')
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+}
+
+function protocolTypeOf(entry: { readonly protocolMessage: unknown }) {
+    return (entry.protocolMessage as Proto.Message.IProtocolMessage).type
+}
+
+function coexRequestEvent(
+    overrides: {
+        readonly id?: string
+        readonly fromMe?: boolean
+        readonly senderDevice?: number
+        readonly metadata?: Proto.Message.IFullHistorySyncOnDemandRequestMetadata | null
+        readonly omitBody?: boolean
+        readonly fullSyncDaysLimit?: number
+    } = {}
+): WaIncomingProtocolMessageEvent {
+    const metadata =
+        overrides.metadata === undefined
+            ? { requestId: 'REQ-1', businessProduct: 'business_platform' }
+            : overrides.metadata
+    return {
+        rawNode: { tag: 'message', attrs: {} },
+        key: {
+            remoteJid: ME_JID,
+            id: overrides.id ?? 'STANZA-1',
+            fromMe: overrides.fromMe ?? true,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: overrides.senderDevice ?? 99
+        },
+        protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_MESSAGE,
+            peerDataOperationRequestMessage: {
+                peerDataOperationRequestType:
+                    proto.Message.PeerDataOperationRequestType.FULL_HISTORY_SYNC_ON_DEMAND,
+                ...(overrides.omitBody
+                    ? {}
+                    : {
+                          fullHistorySyncOnDemandRequest: {
+                              ...(metadata ? { requestMetadata: metadata } : {}),
+                              ...(overrides.fullSyncDaysLimit !== undefined
+                                  ? {
+                                        historySyncConfig: {
+                                            fullSyncDaysLimit: overrides.fullSyncDaysLimit
+                                        }
+                                    }
+                                  : {})
+                          }
+                      })
+            }
+        }
+    }
+}
+
+async function coexSetup(
+    config: {
+        readonly business?: boolean
+        readonly hosted?: boolean
+        readonly products?: readonly CoexProductState[]
+        readonly source?: WaCoexHistorySource
+    } = {}
+) {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const mock = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        isBusinessPrimary: config.business ?? true,
+        now: () => COEX_NOW
+    })
+    const seeded: CompanionHostEpochState = {
+        rawId: 1,
+        currentKeyIndex: 5,
+        companions:
+            config.hosted === false
+                ? []
+                : [
+                      {
+                          deviceJid: HOSTED_JID,
+                          keyIndex: 5,
+                          companionIdentityPublicKey: new Uint8Array([1]),
+                          addedAtSeconds: 1
+                      }
+                  ],
+        coexProducts: config.products ?? [
+            {
+                entrypoint: 1,
+                productId: 'default',
+                onboardingTs: COEX_NOW - 2 * DAY,
+                chatHistorySharedTs: COEX_NOW - DAY
+            }
+        ]
+    }
+    const coordinator = new WaMobileCoordinator({
+        ...mock.deps,
+        persistence: { load: () => seeded, save: () => undefined },
+        coexHistorySource: config.source
+    })
+    const request = async (event: WaIncomingProtocolMessageEvent) => {
+        mock.protocolHandlers[0](event)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const responses = () =>
+        mock.protocolMessages.filter(
+            (entry) =>
+                protocolTypeOf(entry) ===
+                proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE
+        )
+    const chunks = () =>
+        mock.protocolMessages.filter(
+            (entry) =>
+                protocolTypeOf(entry) ===
+                proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION
+        )
+    return { coordinator, request, responses, chunks, ...mock }
+}
+
+function responseCodeOf(entry: { readonly protocolMessage: unknown }) {
+    return (entry.protocolMessage as Proto.Message.IProtocolMessage)
+        .peerDataOperationRequestResponseMessage?.peerDataOperationResult?.[0]
+        ?.fullHistorySyncOnDemandRequestResponse?.responseCode
+}
+
+function webMessage(id: string, timestampMs: number, message: Proto.IMessage) {
+    return {
+        message: {
+            key: { id, fromMe: false, remoteJid: '5511888888888@s.whatsapp.net' },
+            messageTimestamp: Math.floor(timestampMs / 1_000),
+            message
+        }
+    }
+}
+
+test('linking a hosted companion without consent sends NO_HISTORY instead of the bootstrap', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { qr } = await makeCompanionQr()
+    const activeSyncKey: WaAppStateSyncKey = {
+        keyId: new Uint8Array([1, 2, 3]),
+        keyData: new Uint8Array(32),
+        timestamp: 1
+    }
+    const { deps, protocolMessages, keyShares } = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        result: pairDeviceResult(HOSTED_JID),
+        activeSyncKey
+    })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+
+    await coordinator.linkCompanion(qr)
+    await waitFor(() => keyShares.length === 1)
+
+    const history = protocolMessages.filter(
+        (entry) =>
+            protocolTypeOf(entry) === proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION
+    )
+    assert.equal(history.length, 1)
+    assert.equal(history[0].deviceJid, HOSTED_JID)
+    const notification = (history[0].protocolMessage as Proto.Message.IProtocolMessage)
+        .historySyncNotification
+    assert.equal(notification?.syncType, proto.Message.HistorySyncType.NO_HISTORY)
+    assert.equal(notification?.initialHistBootstrapInlinePayload, undefined)
+    assert.equal(keyShares[0].deviceJid, HOSTED_JID)
+})
+
+test('linking a hosted companion with consent defers history and still shares the app-state key', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { qr } = await makeCompanionQr()
+    const activeSyncKey: WaAppStateSyncKey = {
+        keyId: new Uint8Array([1, 2, 3]),
+        keyData: new Uint8Array(32),
+        timestamp: 1
+    }
+    const { deps, protocolMessages, keyShares } = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        result: pairDeviceResult(HOSTED_JID),
+        activeSyncKey
+    })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+    await coordinator.grantCoexHistoryConsent(1)
+
+    await coordinator.linkCompanion(qr)
+    await waitFor(() => keyShares.length === 1)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    assert.equal(keyShares[0].deviceJid, HOSTED_JID)
+    assert.equal(
+        protocolMessages.some(
+            (entry) =>
+                protocolTypeOf(entry) ===
+                proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION
+        ),
+        false
+    )
+})
+
+test('a hosted companion whose consent was withdrawn is treated as having none at pairing', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { qr } = await makeCompanionQr()
+    const { deps, protocolMessages } = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        result: pairDeviceResult(HOSTED_JID)
+    })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+    await coordinator.grantCoexHistoryConsent(1)
+    await coordinator.declineCoexHistoryConsent(1)
+
+    await coordinator.linkCompanion(qr)
+    await waitFor(() => protocolMessages.length >= 1)
+
+    const notification = (protocolMessages[0].protocolMessage as Proto.Message.IProtocolMessage)
+        .historySyncNotification
+    assert.equal(notification?.syncType, proto.Message.HistorySyncType.NO_HISTORY)
+})
+
+test('coex history consent is recorded, listed, persisted and survives epoch rewrites', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { qr } = await makeCompanionQr()
+    const { deps } = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        result: pairDeviceResult(DEVICE_JID),
+        now: () => 1_000
+    })
+    const saved: CompanionHostEpochState[] = []
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: (state) => void saved.push(state) }
+    })
+
+    const granted = await coordinator.grantCoexHistoryConsent(1)
+    assert.deepEqual(granted, {
+        entrypoint: 1,
+        productId: 'default',
+        onboardingTs: 1_000,
+        chatHistorySharedTs: 1_000
+    })
+    assert.deepEqual(saved.at(-1)?.coexProducts, [granted])
+
+    await coordinator.linkCompanion(qr)
+    assert.deepEqual(saved.at(-1)?.coexProducts, [granted], 'linking keeps the consent')
+
+    const declined = await coordinator.declineCoexHistoryConsent(1)
+    assert.deepEqual(declined, { ...granted, chatHistorySharedTs: 0 })
+    assert.deepEqual(await coordinator.listCoexProducts(), [declined])
+
+    const reloaded = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => saved.at(-1) ?? null, save: () => undefined }
+    })
+    assert.deepEqual(await reloaded.listCoexProducts(), [declined])
+})
+
+test('coex consent rejects an invalid entrypoint', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps } = mockDeps({ meJid: ME_JID, primaryIdentity })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+
+    await assert.rejects(
+        () => coordinator.grantCoexHistoryConsent(0 as unknown as 1),
+        /invalid coex entrypoint/
+    )
+})
+
+test('a consented hosted device gets a REQUEST_SUCCESS reply and the in-window 1:1 history', async () => {
+    const consentTs = COEX_NOW - DAY
+    const seen: WaCoexHistoryWindow[] = []
+    const source: WaCoexHistorySource = (window) => {
+        seen.push(window)
+        return [
+            {
+                id: '5511888888888@s.whatsapp.net',
+                messages: [
+                    webMessage('IN-2', consentTs - 1_000, { conversation: 'two' }),
+                    webMessage('IN-1', consentTs - 2_000, { conversation: 'one' }),
+                    webMessage('TOO-OLD', consentTs - 181 * DAY, { conversation: 'old' }),
+                    webMessage('AFTER', consentTs + 5_000, { conversation: 'after consent' }),
+                    webMessage('EPHEMERAL', consentTs - 3_000, {
+                        extendedTextMessage: { text: 'e', contextInfo: { expiration: 60 } }
+                    }),
+                    webMessage('VIEW-ONCE', consentTs - 4_000, {
+                        imageMessage: { viewOnce: true }
+                    })
+                ]
+            },
+            {
+                id: '120363000000000000@g.us',
+                messages: [webMessage('GROUP', consentTs - 1_000, { conversation: 'group' })]
+            }
+        ]
+    }
+    const setup = await coexSetup({ source })
+
+    await setup.request(coexRequestEvent())
+    await waitFor(() => setup.chunks().length === 1)
+
+    assert.deepEqual(seen, [{ fromMs: consentTs - 180 * DAY, toMs: consentTs }])
+    assert.equal(setup.responses().length, 1)
+    const response = (setup.responses()[0].protocolMessage as Proto.Message.IProtocolMessage)
+        .peerDataOperationRequestResponseMessage
+    assert.equal(
+        response?.peerDataOperationRequestType,
+        proto.Message.PeerDataOperationRequestType.FULL_HISTORY_SYNC_ON_DEMAND
+    )
+    assert.equal(response?.stanzaId, 'STANZA-1')
+    assert.equal(
+        response?.peerDataOperationResult?.[0]?.fullHistorySyncOnDemandRequestResponse
+            ?.requestMetadata?.requestId,
+        'REQ-1'
+    )
+    assert.equal(responseCodeOf(setup.responses()[0]), FULL_HISTORY_CODES.REQUEST_SUCCESS)
+    assert.equal(setup.responses()[0].deviceJid, HOSTED_JID)
+
+    const chunk = setup.chunks()[0]
+    assert.equal(chunk.deviceJid, HOSTED_JID)
+    const notification = (chunk.protocolMessage as Proto.Message.IProtocolMessage)
+        .historySyncNotification
+    assert.equal(notification?.syncType, proto.Message.HistorySyncType.FULL)
+    assert.equal(notification?.peerDataRequestSessionId, 'STANZA-1')
+    assert.equal(notification?.fullHistorySyncOnDemandRequestMetadata?.requestId, 'REQ-1')
+    assert.equal(
+        notification?.fullHistorySyncOnDemandRequestMetadata?.businessProduct,
+        'business_platform'
+    )
+    const inline = notification?.initialHistBootstrapInlinePayload
+    assert.ok(inline instanceof Uint8Array)
+    const historySync = proto.HistorySync.decode(inflateSync(inline))
+    assert.equal(historySync.syncType, proto.HistorySync.HistorySyncType.FULL)
+    assert.equal(historySync.progress, 100)
+    assert.equal(historySync.conversations.length, 1)
+    assert.equal(historySync.conversations[0].id, '5511888888888@s.whatsapp.net')
+    assert.deepEqual(
+        historySync.conversations[0].messages?.map((entry) => entry.message?.key?.id),
+        ['IN-1', 'IN-2']
+    )
+    const emitted = setup.emitted.find(([event]) => event === 'coex_history_requested')
+    assert.ok(emitted)
+    assert.equal((emitted[1][0] as { responseCode: number }).responseCode, 0)
+})
+
+test('the hosted device fullSyncDaysLimit shortens the history window below 180 days', async () => {
+    const consentTs = COEX_NOW - DAY
+    const seen: WaCoexHistoryWindow[] = []
+    const setup = await coexSetup({
+        source: (window) => {
+            seen.push(window)
+            return []
+        }
+    })
+
+    await setup.request(coexRequestEvent({ fullSyncDaysLimit: 30 }))
+    await waitFor(() => setup.chunks().length === 1)
+
+    assert.deepEqual(seen, [{ fromMs: consentTs - 30 * DAY, toMs: consentTs }])
+})
+
+test('a request with no eligible history still sends one empty chunk so the sync ends', async () => {
+    const setup = await coexSetup({ source: () => [] })
+
+    await setup.request(coexRequestEvent())
+    await waitFor(() => setup.chunks().length === 1)
+
+    const inline = (setup.chunks()[0].protocolMessage as Proto.Message.IProtocolMessage)
+        .historySyncNotification?.initialHistBootstrapInlinePayload
+    assert.ok(inline instanceof Uint8Array)
+    const historySync = proto.HistorySync.decode(inflateSync(inline))
+    assert.equal(historySync.conversations.length, 0)
+    assert.equal(historySync.progress, 100)
+})
+
+test('full history requests get the documented error codes and no history', async () => {
+    const pastConsent = (ageMs: number): readonly CoexProductState[] => [
+        {
+            entrypoint: 1,
+            productId: 'default',
+            onboardingTs: 1,
+            chatHistorySharedTs: COEX_NOW - ageMs
+        }
+    ]
+    const cases: ReadonlyArray<{
+        readonly name: string
+        readonly code: number
+        readonly config: Parameters<typeof coexSetup>[0]
+        readonly event?: WaIncomingProtocolMessageEvent
+    }> = [
+        {
+            name: 'non business primary',
+            code: FULL_HISTORY_CODES.ERROR_REQUEST_ON_NON_SMB_PRIMARY,
+            config: { business: false }
+        },
+        {
+            name: 'no hosted device paired',
+            code: FULL_HISTORY_CODES.ERROR_HOSTED_DEVICE_NOT_CONNECTED,
+            config: { hosted: false },
+            event: coexRequestEvent({ senderDevice: 3 })
+        },
+        {
+            name: 'unknown product',
+            code: FULL_HISTORY_CODES.ERROR_MULTI_PROVIDER_NOT_CONFIGURED,
+            config: {},
+            event: coexRequestEvent({
+                metadata: { requestId: 'REQ-1', businessProduct: 'mystery' }
+            })
+        },
+        {
+            name: 'missing product',
+            code: FULL_HISTORY_CODES.ERROR_MULTI_PROVIDER_NOT_CONFIGURED,
+            config: {},
+            event: coexRequestEvent({ metadata: { requestId: 'REQ-1' } })
+        },
+        {
+            name: 'no consent recorded',
+            code: FULL_HISTORY_CODES.DECLINED_SHARING_HISTORY,
+            config: { products: [] }
+        },
+        {
+            name: 'consent declined',
+            code: FULL_HISTORY_CODES.DECLINED_SHARING_HISTORY,
+            config: { products: pastConsent(COEX_NOW) }
+        },
+        {
+            name: 'consent for another product only',
+            code: FULL_HISTORY_CODES.DECLINED_SHARING_HISTORY,
+            config: {
+                products: [
+                    {
+                        entrypoint: 9,
+                        productId: 'default',
+                        onboardingTs: 1,
+                        chatHistorySharedTs: COEX_NOW - DAY
+                    }
+                ]
+            }
+        },
+        {
+            name: 'request older than 20 days',
+            code: FULL_HISTORY_CODES.REQUEST_TIME_EXPIRED,
+            config: { products: pastConsent(21 * DAY) }
+        },
+        {
+            name: 'consent in the future',
+            code: FULL_HISTORY_CODES.GENERIC_ERROR,
+            config: { products: pastConsent(-DAY) }
+        }
+    ]
+    for (const entry of cases) {
+        const setup = await coexSetup({ ...entry.config, source: () => [] })
+        await setup.request(entry.event ?? coexRequestEvent())
+        await waitFor(() => setup.responses().length === 1)
+        assert.equal(responseCodeOf(setup.responses()[0]), entry.code, entry.name)
+        assert.equal(setup.chunks().length, 0, `${entry.name}: no history is sent`)
+    }
+})
+
+test('full history requests are dropped without a reply when malformed or not from an own device', async () => {
+    const drops: ReadonlyArray<readonly [string, WaIncomingProtocolMessageEvent]> = [
+        ['no request body', coexRequestEvent({ omitBody: true })],
+        ['no request metadata', coexRequestEvent({ metadata: null })],
+        ['no request id', coexRequestEvent({ metadata: { businessProduct: 'business_platform' } })],
+        ['empty request id', coexRequestEvent({ metadata: { requestId: '' } })],
+        ['not from an own device', coexRequestEvent({ fromMe: false })]
+    ]
+    for (const [name, event] of drops) {
+        const setup = await coexSetup({ source: () => [] })
+        await setup.request(event)
+        assert.equal(setup.protocolMessages.length, 0, name)
+    }
+})
+
+test('a request id already being served is answered but its history is not sent twice', async () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+        release = resolve
+    })
+    let reads = 0
+    const setup = await coexSetup({
+        source: async function* () {
+            reads += 1
+            await gate
+            yield* []
+        }
+    })
+
+    await setup.request(coexRequestEvent({ id: 'STANZA-1' }))
+    await setup.request(coexRequestEvent({ id: 'STANZA-2' }))
+    release()
+    await waitFor(() => setup.chunks().length >= 1)
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    assert.equal(setup.responses().length, 2)
+    assert.deepEqual(setup.responses().map(responseCodeOf), [0, 0])
+    assert.equal(reads, 1)
+    assert.equal(setup.chunks().length, 1)
+})
+
+test('a chunk too large to ride inline is uploaded and the notification carries the blob', async () => {
+    const consentTs = COEX_NOW - DAY
+    const uploads: Uint8Array[] = []
+    const primaryIdentity = await X25519.generateKeyPair()
+    const mock = mockDeps({ meJid: ME_JID, primaryIdentity, now: () => COEX_NOW })
+    const coordinator = new WaMobileCoordinator({
+        ...mock.deps,
+        persistence: {
+            load: () => ({
+                rawId: 1,
+                currentKeyIndex: 5,
+                companions: [],
+                coexProducts: [
+                    {
+                        entrypoint: 1,
+                        productId: 'default',
+                        onboardingTs: 1,
+                        chatHistorySharedTs: consentTs
+                    }
+                ]
+            }),
+            save: () => undefined
+        },
+        coexHistorySource: () => [
+            {
+                id: '5511888888888@s.whatsapp.net',
+                messages: [
+                    webMessage('BIG', consentTs - 1_000, { conversation: randomText(400_000) })
+                ]
+            }
+        ],
+        uploadCoexHistoryBlob: (deflated) => {
+            uploads.push(deflated)
+            return Promise.resolve({
+                directPath: '/v/t62.7117-24/blob',
+                mediaKey: new Uint8Array([7]),
+                fileSha256: new Uint8Array([8]),
+                fileEncSha256: new Uint8Array([9]),
+                fileLength: deflated.byteLength
+            })
+        }
+    })
+    assert.ok(coordinator)
+
+    mock.protocolHandlers[0](coexRequestEvent())
+    await waitFor(() => mock.protocolMessages.length >= 2)
+
+    const chunk = mock.protocolMessages.find(
+        (entry) =>
+            protocolTypeOf(entry) === proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION
+    )
+    const notification = (chunk?.protocolMessage as Proto.Message.IProtocolMessage | undefined)
+        ?.historySyncNotification
+    assert.equal(uploads.length, 1)
+    assert.equal(notification?.directPath, '/v/t62.7117-24/blob')
+    assert.equal(notification?.fileLength, uploads[0].byteLength)
+    assert.equal(notification?.initialHistBootstrapInlinePayload, undefined)
+})
+
+function randomText(length: number): string {
+    let text = ''
+    while (text.length < length) {
+        text += Math.random().toString(36).slice(2)
+    }
+    return text.slice(0, length)
+}
+
+function hostedNotification(child: BinaryNode): BinaryNode {
+    return {
+        tag: 'notification',
+        attrs: { type: 'hosted', id: 'N1', from: 's.whatsapp.net' },
+        content: [child]
+    }
+}
+
+test('hosted notifications emit typed events and update the consent state', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps, emitted, incomingHandlers } = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        now: () => COEX_NOW
+    })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+    await coordinator.grantCoexHistoryConsent(1)
+    await coordinator.grantCoexHistoryConsent(3)
+
+    const completed = await incomingHandlers[0](
+        hostedNotification({
+            tag: 'onboarding_status',
+            attrs: { status: 'completed', product_surface: 'bb_pro' }
+        })
+    )
+    assert.equal(completed, false, 'the generic handler still acks')
+    assert.deepEqual(
+        (await coordinator.listCoexProducts()).map((product) => [
+            product.entrypoint,
+            product.chatHistorySharedTs > 0
+        ]),
+        [
+            [1, true],
+            [3, true],
+            [9, false]
+        ]
+    )
+    const bbPro = (await coordinator.listCoexProducts()).find((product) => product.entrypoint === 9)
+    assert.equal(bbPro?.onboardingTs, COEX_NOW)
+
+    await incomingHandlers[0](
+        hostedNotification({ tag: 'offboarding', attrs: { product_surface: 'ai_from_meta' } })
+    )
+    assert.deepEqual(
+        (await coordinator.listCoexProducts()).map((product) => product.entrypoint),
+        [1, 9]
+    )
+
+    const events = emitted
+        .filter(([event]) => event === 'hosted_notification')
+        .map(([, args]) => args[0] as { kind: string; productSurface: string })
+    assert.deepEqual(
+        events.map((event) => [event.kind, event.productSurface]),
+        [
+            ['onboarding_status', 'bb_pro'],
+            ['offboarding', 'ai_from_meta']
+        ]
+    )
+})
+
+test('a hosted onboarding_status for business_platform is reported but starts no consent state', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps, emitted, incomingHandlers } = mockDeps({ meJid: ME_JID, primaryIdentity })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+
+    await incomingHandlers[0](
+        hostedNotification({
+            tag: 'onboarding_status',
+            attrs: { status: 'completed', product_surface: 'business_platform' }
+        })
+    )
+
+    assert.deepEqual(await coordinator.listCoexProducts(), [])
+    assert.equal(emitted.filter(([event]) => event === 'hosted_notification').length, 1)
+})
+
+test('a malformed hosted child is reported as unhandled and never touches state', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps, emitted, incomingHandlers } = mockDeps({ meJid: ME_JID, primaryIdentity })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+
+    await incomingHandlers[0](
+        hostedNotification({ tag: 'onboarding', attrs: { product_surface: 'bb_pro' } })
+    )
+
+    assert.equal(emitted.filter(([event]) => event === 'hosted_notification').length, 0)
+    const unhandled = emitted.find(([event]) => event === 'debug_unhandled_stanza')
+    assert.equal(
+        (unhandled?.[1][0] as { reason: string }).reason,
+        'notification.hosted.onboarding.parse_failed'
+    )
+    assert.deepEqual(await coordinator.listCoexProducts(), [])
+})
+
+test('a request from another own device is answered there while the history goes to the hosted device', async () => {
+    const setup = await coexSetup({ source: () => [] })
+
+    await setup.request(coexRequestEvent({ senderDevice: 3 }))
+    await waitFor(() => setup.chunks().length === 1)
+
+    assert.equal(setup.responses()[0].deviceJid, '5511999999999:3@s.whatsapp.net')
+    assert.equal(responseCodeOf(setup.responses()[0]), FULL_HISTORY_CODES.REQUEST_SUCCESS)
+    assert.equal(setup.chunks()[0].deviceJid, HOSTED_JID)
 })

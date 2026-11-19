@@ -9,9 +9,10 @@ import {
     toRawPubKey,
     X25519
 } from '@crypto'
-import { proto } from '@proto'
+import { proto, type Proto } from '@proto'
 import { WA_PAIRING_KDF_INFO } from '@protocol'
 import {
+    ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE,
     computeAdvIdentityHmac,
     generateDeviceIdentityAccountSignature,
     signKeyIndexList
@@ -74,24 +75,35 @@ export interface BuildSignedKeyIndexListInput {
     readonly currentIndex: number
     readonly timestampSeconds: number
     readonly validIndexes: readonly number[]
+    /** ADV account type of the primary's account; absent means `E2EE`. */
+    readonly accountType?: Proto.ADVEncryptionType
 }
 
 /**
  * Builds the account-signed `ADVSignedKeyIndexList` bytes for the current device
- * set. The zero-valued `accountType` enum is omitted to match the phone's byte
- * layout.
+ * set. The signature prefix is `[6,2]` for every account type. The zero-valued
+ * `accountType` enum is omitted to match the phone's byte layout; a hosted
+ * account sets `accountType` and adds the `accountSignatureKey`.
  */
 export async function buildSignedKeyIndexList(
     input: BuildSignedKeyIndexListInput
 ): Promise<Uint8Array> {
+    const isHostedAccount = input.accountType === proto.ADVEncryptionType.HOSTED
     const details = proto.ADVKeyIndexList.encode({
         rawId: input.rawId,
         timestamp: input.timestampSeconds,
         currentIndex: input.currentIndex,
-        validIndexes: [...input.validIndexes]
+        validIndexes: [...input.validIndexes],
+        ...(isHostedAccount ? { accountType: proto.ADVEncryptionType.HOSTED } : {})
     }).finish()
     const accountSignature = await signKeyIndexList(details, input.accountIdentityKeyPair)
-    return proto.ADVSignedKeyIndexList.encode({ details, accountSignature }).finish()
+    return proto.ADVSignedKeyIndexList.encode({
+        details,
+        accountSignature,
+        ...(isHostedAccount
+            ? { accountSignatureKey: toRawPubKey(input.accountIdentityKeyPair.pubKey) }
+            : {})
+    }).finish()
 }
 
 /**
@@ -106,6 +118,18 @@ export interface BuildSignedCompanionIdentityInput {
     readonly keyIndex: number
     readonly timestampSeconds: number
     readonly validIndexes: readonly number[]
+    /**
+     * ADV account type of the primary's account (absent means `E2EE`). On a
+     * hosted account every linked device carries `accountType=HOSTED`, and the
+     * HMAC is prefixed with `[6,5]`, whatever the device type.
+     */
+    readonly accountType?: Proto.ADVEncryptionType
+    /**
+     * The device being linked is the hosted (Cloud API) device: `deviceType=HOSTED`
+     * and the account signature uses `[6,5]` instead of `[6,0]`. Implies a hosted
+     * account.
+     */
+    readonly isHostedDevice?: boolean
 }
 
 export interface SignedCompanionIdentity {
@@ -119,23 +143,31 @@ export interface SignedCompanionIdentity {
  * Builds the signed device identity and key-index list for a linking companion.
  * The byte layout mirrors WhatsApp's phone (and the in-repo fake-server
  * reference): the zero-valued `accountType`/`deviceType` enum fields are omitted
- * so the signed `details` match what the companion verifies.
+ * so the signed `details` match what the companion verifies. An `E2EE` account
+ * produces the same bytes it always did; a hosted account adds the types and the
+ * `[6,5]` HMAC prefix described on {@link BuildSignedCompanionIdentityInput}.
  */
 export async function buildSignedCompanionIdentity(
     input: BuildSignedCompanionIdentityInput
 ): Promise<SignedCompanionIdentity> {
     const accountSignatureKey = toRawPubKey(input.accountIdentityKeyPair.pubKey)
 
+    const isHostedDevice = input.isHostedDevice === true
+    const isHostedAccount = isHostedDevice || input.accountType === proto.ADVEncryptionType.HOSTED
+
     const details = proto.ADVDeviceIdentity.encode({
         rawId: input.rawId,
         timestamp: input.timestampSeconds,
-        keyIndex: input.keyIndex
+        keyIndex: input.keyIndex,
+        ...(isHostedAccount ? { accountType: proto.ADVEncryptionType.HOSTED } : {}),
+        ...(isHostedDevice ? { deviceType: proto.ADVEncryptionType.HOSTED } : {})
     }).finish()
 
     const accountSignature = await generateDeviceIdentityAccountSignature(
         details,
         input.companionIdentityPublicKey,
-        input.accountIdentityKeyPair
+        input.accountIdentityKeyPair,
+        isHostedDevice
     )
 
     const signedIdentity = proto.ADVSignedDeviceIdentity.encode({
@@ -144,10 +176,16 @@ export async function buildSignedCompanionIdentity(
         accountSignature
     }).finish()
 
-    const hmac = computeAdvIdentityHmac(input.advSecretKey, signedIdentity)
+    const hmac = computeAdvIdentityHmac(
+        input.advSecretKey,
+        isHostedAccount
+            ? concatBytes([ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE, signedIdentity])
+            : signedIdentity
+    )
     const deviceIdentityBytes = proto.ADVSignedDeviceIdentityHMAC.encode({
         details: signedIdentity,
-        hmac
+        hmac,
+        ...(isHostedAccount ? { accountType: proto.ADVEncryptionType.HOSTED } : {})
     }).finish()
 
     const keyIndexListBytes = await buildSignedKeyIndexList({
@@ -155,7 +193,8 @@ export async function buildSignedCompanionIdentity(
         rawId: input.rawId,
         currentIndex: input.keyIndex,
         timestampSeconds: input.timestampSeconds,
-        validIndexes: input.validIndexes
+        validIndexes: input.validIndexes,
+        accountType: isHostedAccount ? proto.ADVEncryptionType.HOSTED : undefined
     })
 
     return { deviceIdentityBytes, keyIndexListBytes }

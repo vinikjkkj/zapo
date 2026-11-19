@@ -121,10 +121,11 @@ const CORE_NOTIFICATION_TYPES = new Set<string>([
     'newsletter',
     'w:growth',
     'registration',
-    'mex'
+    'mex',
+    'hosted'
 ])
 
-const OUT_OF_SCOPE_NOTIFICATION_TYPES = new Set<string>(['pay', 'psa', 'waffle', 'hosted'])
+const OUT_OF_SCOPE_NOTIFICATION_TYPES = new Set<string>(['pay', 'psa', 'waffle'])
 
 const NOTIFICATION_TYPES_WITH_PARTICIPANT_ACK = new Set<string>(['mediaretry', 'psa'])
 const NOTIFICATION_TYPES_WITHOUT_TYPE_ACK = new Set<string>(['encrypt', 'devices'])

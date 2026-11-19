@@ -1,14 +1,17 @@
 import type { WaAuthCredentials } from '@auth/types'
 import type { Logger } from '@infra/log/types'
 import { type IcdcMeta, injectDeviceListMetadata } from '@message/crypto/icdc'
+import { isLiveLocationMessage } from '@message/encode/content'
 import { wrapDeviceSentMessage } from '@message/encode/device-sent'
 import { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
 import type { WaMessageClient } from '@message/WaMessageClient'
 import { proto, type Proto } from '@proto'
 import { WA_ADDRESSING_MODES, WA_DEFAULTS, WA_NODE_TAGS } from '@protocol/constants'
 import {
+    CANONICAL_USER_JID_OPTIONS,
     isGroupOrBroadcastJid,
     isHostedDeviceJid,
+    isOwnAccountJid,
     isStatusBroadcastJid,
     normalizeDeviceJid,
     parseJidFull,
@@ -37,6 +40,14 @@ export interface WaRetryReplayServiceOptions {
     readonly sessionResolver: SignalSessionResolver
     readonly getCurrentCredentials: () => WaAuthCredentials | null
     readonly isMobilePrimary?: () => boolean
+    /** `true` when this session is a mobile primary whose account is flagged hosted. */
+    readonly isHostedPrimary?: () => boolean
+    /**
+     * Server-synced `backfill_supports_coex_companion` AB prop: while on, a
+     * resend of a 1:1 message from a hosted primary always carries
+     * `sender_intent="hosted"`.
+     */
+    readonly isCoexSenderIntentEnabled?: () => boolean
     readonly resolveUserIcdc?: (userJid: string) => Promise<IcdcMeta | null>
     /**
      * Resolves the trusted-contact (privacy) token node for a recipient user
@@ -105,7 +116,20 @@ export class WaRetryReplayService {
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         retryCount: number
     ): Promise<WaRetryResendResult> {
-        if (isGroupOrBroadcastJid(payload.to)) {
+        const isGroupChat = isGroupOrBroadcastJid(payload.to)
+        const hostedPrimary = this.options.isHostedPrimary?.() === true
+        const liveLocation = hostedPrimary && !isGroupChat && this.isLiveLocationPayload(payload)
+        // A hosted primary never fanned out to its own hosted device for these,
+        // so a retry from it is not from an original recipient.
+        if (
+            hostedPrimary &&
+            (isGroupChat || liveLocation) &&
+            isHostedDeviceJid(requesterJid) &&
+            this.isRequesterCurrentAccount(requesterJid)
+        ) {
+            return 'ineligible'
+        }
+        if (isGroupChat) {
             return this.resendGroupPlaintextPayload(
                 outbound,
                 payload,
@@ -117,8 +141,8 @@ export class WaRetryReplayService {
         let payloadUserJid: string
         let requesterUserJid: string
         try {
-            payloadUserJid = toUserJid(payload.to)
-            requesterUserJid = toUserJid(requesterJid)
+            payloadUserJid = toUserJid(payload.to, CANONICAL_USER_JID_OPTIONS)
+            requesterUserJid = toUserJid(requesterJid, CANONICAL_USER_JID_OPTIONS)
         } catch {
             return 'ineligible'
         }
@@ -142,9 +166,11 @@ export class WaRetryReplayService {
         )
         const deviceIdentity =
             encrypted.type === 'pkmsg' ? this.resolveSignedDeviceIdentity('direct') : undefined
-        const metaNode = isHostedDeviceJid(requesterJid)
-            ? buildMetaNode({ sender_intent: 'hosted' })
-            : undefined
+        const tagHostedIntent =
+            isHostedDeviceJid(requesterJid) ||
+            (hostedPrimary &&
+                (this.options.isCoexSenderIntentEnabled?.() === true || !liveLocation))
+        const metaNode = tagHostedIntent ? buildMetaNode({ sender_intent: 'hosted' }) : undefined
         const privacyTokenNode = requesterIsSelf
             ? undefined
             : await this.resolvePrivacyToken(requesterJid)
@@ -160,6 +186,18 @@ export class WaRetryReplayService {
             privacyTokenNode
         })
         return 'resent'
+    }
+
+    private isLiveLocationPayload(payload: WaRetryPlaintextReplayPayload): boolean {
+        try {
+            return isLiveLocationMessage(proto.Message.decode(unpadPkcs7(payload.plaintext)))
+        } catch (error) {
+            this.options.logger.debug('retry request could not inspect the replayed message', {
+                to: payload.to,
+                message: toError(error).message
+            })
+            return false
+        }
     }
 
     private resolveSignedDeviceIdentity(context: string): Uint8Array | undefined {
@@ -229,7 +267,12 @@ export class WaRetryReplayService {
                         ? this.options.resolveUserIcdc(recipientUserJid)
                         : Promise.resolve(null)
                 ])
-                const injected = injectDeviceListMetadata(message, senderIcdc, recipientIcdc)
+                const injected = injectDeviceListMetadata(
+                    message,
+                    senderIcdc,
+                    recipientIcdc,
+                    this.options.isHostedPrimary?.() === true
+                )
                 if (injected !== message) {
                     message = injected
                     changed = true
@@ -375,15 +418,8 @@ export class WaRetryReplayService {
     }
 
     private isRequesterCurrentAccount(requesterJid: string): boolean {
-        const requesterUser = toUserJid(requesterJid)
         const credentials = this.options.getCurrentCredentials()
-        if (credentials?.meJid && toUserJid(credentials.meJid) === requesterUser) {
-            return true
-        }
-        if (credentials?.meLid && toUserJid(credentials.meLid) === requesterUser) {
-            return true
-        }
-        return false
+        return isOwnAccountJid(requesterJid, credentials?.meJid, credentials?.meLid)
     }
 
     private isOpaqueReplayCompatible(node: BinaryNode, normalizedRequesterJid: string): boolean {

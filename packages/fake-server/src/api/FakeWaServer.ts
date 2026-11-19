@@ -419,6 +419,11 @@ export class FakeWaServer {
         return this.preKeyDispenser.capturedPreKeyBundleSnapshot()
     }
 
+    /** Recent prekey uploads, oldest first; the ones of a coexistence transition carry `transition`. */
+    public capturedPreKeyUploadsSnapshot(): readonly ClientPreKeyBundle[] {
+        return this.preKeyDispenser.capturedPreKeyUploadsSnapshot()
+    }
+
     public dispenseOneTimePreKey(): {
         readonly keyId: number
         readonly publicKey: Uint8Array

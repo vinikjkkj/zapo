@@ -99,6 +99,15 @@ export class WaPassiveTasksCoordinator {
             })
     }
 
+    /**
+     * Resolves once the post-connect tasks in flight (if any) are done. They work
+     * from a prefetched Signal key bundle, so anything that replaces the identity
+     * waits here first.
+     */
+    public whenIdle(): Promise<void> {
+        return this.passiveTasksPromise ?? Promise.resolve()
+    }
+
     public async handlePreKeyLowNotification(): Promise<void> {
         await Promise.all([
             this.preKeyStore.setServerHasPreKeys(false),

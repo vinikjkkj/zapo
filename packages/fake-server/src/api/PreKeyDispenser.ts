@@ -2,6 +2,8 @@ import type { WaFakeConnectionPipeline } from '../infra/WaFakeConnectionPipeline
 import { buildNotification } from '../protocol/push/notification'
 import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
 
+const MAX_RECORDED_UPLOADS = 64
+
 interface PendingPreKeyBundleWaiter {
     readonly resolve: (bundle: ClientPreKeyBundle) => void
     readonly reject: (error: Error) => void
@@ -10,6 +12,7 @@ interface PendingPreKeyBundleWaiter {
 
 export class PreKeyDispenser {
     private capturedPreKeyBundle: ClientPreKeyBundle | null = null
+    private readonly uploads: ClientPreKeyBundle[] = []
     private preKeyDispenserCursor = 0
     private preKeyDispenserMisses = 0
     private nextPreKeyNotificationId = 1
@@ -17,6 +20,10 @@ export class PreKeyDispenser {
 
     public captureBundle(bundle: ClientPreKeyBundle): void {
         this.capturedPreKeyBundle = bundle
+        this.uploads.push(bundle)
+        if (this.uploads.length > MAX_RECORDED_UPLOADS) {
+            this.uploads.shift()
+        }
         this.preKeyDispenserCursor = 0
         this.preKeyDispenserMisses = 0
         for (const waiter of this.preKeyBundleWaiters) {
@@ -52,6 +59,11 @@ export class PreKeyDispenser {
 
     public capturedPreKeyBundleSnapshot(): ClientPreKeyBundle | null {
         return this.capturedPreKeyBundle
+    }
+
+    /** The most recent uploads in arrival order, oldest first. */
+    public capturedPreKeyUploadsSnapshot(): readonly ClientPreKeyBundle[] {
+        return [...this.uploads]
     }
 
     public dispenseOneTimePreKey(): {

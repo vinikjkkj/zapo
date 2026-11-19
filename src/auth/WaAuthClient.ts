@@ -1,3 +1,4 @@
+import { resolveAdvAccountType } from '@auth/account-type'
 import {
     buildCommsConfig,
     loadOrCreateCredentials,
@@ -13,7 +14,9 @@ import type {
     WaSuccessPersistAttributes
 } from '@auth/types'
 import type { Logger } from '@infra/log/types'
+import type { Proto } from '@proto'
 import { resolveWaDeviceIdentity, WA_NOTIFICATION_TYPES } from '@protocol/constants'
+import type { RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
 import type { WaAuthStore } from '@store/contracts/auth.store'
 import type { WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaSignalStore } from '@store/contracts/signal.store'
@@ -284,6 +287,54 @@ export class WaAuthClient {
                 }
             }
         )
+    }
+
+    /**
+     * Records the ADV account type of a mobile-primary account. Called by the
+     * coex enrollment flow when the number gains or loses the Cloud API link;
+     * persists only when the type actually changes, so an unflagged account
+     * keeps reading as `E2EE` without a write.
+     */
+    public async persistAdvAccountType(advAccountType: Proto.ADVEncryptionType): Promise<void> {
+        await this.patchCredentials(
+            (credentials) => ({
+                ...credentials,
+                advAccountType
+            }),
+            {
+                shouldPersist: (current) => resolveAdvAccountType(current) !== advAccountType,
+                onPersist: () => {
+                    this.logger.info('persisting adv account type', { advAccountType })
+                }
+            }
+        )
+    }
+
+    /**
+     * Swaps the Signal identity (registration id, identity key, signed prekey) of a
+     * mobile-primary session and marks the server as holding no prekeys for it. The
+     * credentials are saved first and mirrored into the signal store afterwards, so
+     * a crash in between is repaired by the signal-store restore on the next load.
+     */
+    public async persistSignalIdentity(
+        registrationInfo: RegistrationInfo,
+        signedPreKey: SignedPreKeyRecord
+    ): Promise<void> {
+        await this.patchCredentials((credentials) => ({
+            ...credentials,
+            registrationInfo,
+            signedPreKey,
+            serverHasPreKeys: false
+        }))
+        await Promise.all([
+            this.signalStore.setRegistrationInfo(registrationInfo),
+            this.signalStore.setSignedPreKey(signedPreKey),
+            this.preKeyStore.setServerHasPreKeys(false)
+        ])
+        this.logger.info('persisted rotated signal identity', {
+            registrationId: registrationInfo.registrationId,
+            signedPreKeyId: signedPreKey.keyId
+        })
     }
 
     /**

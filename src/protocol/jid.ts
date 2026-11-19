@@ -265,7 +265,8 @@ export function toUserJid(
     return `${address.user}@${server}`
 }
 
-const CANONICAL_USER_JID_OPTIONS = Object.freeze({ canonicalizeSignalServer: true } as const)
+/** `toUserJid` options that fold the hosted servers back onto their account's own server. */
+export const CANONICAL_USER_JID_OPTIONS = Object.freeze({ canonicalizeSignalServer: true } as const)
 
 /**
  * True when `jid` is the account's own user, matching the `meJid` (pn) or

@@ -1,3 +1,5 @@
+import { isHostedAdvAccount, resolveAdvAccountType } from '@auth/account-type'
+import type { ParsedCoexPairingString } from '@auth/pairing/coex-qr'
 import {
     buildSignedCompanionIdentity,
     buildSignedKeyIndexList,
@@ -6,27 +8,77 @@ import {
     parseCompanionQr,
     preparePrimaryHello
 } from '@auth/pairing/companion-host'
+import { toPairDeviceError, WaCoexError } from '@auth/pairing/hosted-pairing'
 import {
+    type WaCoexAuthChallenge,
+    type WaCoexConnectOptions,
+    WaCoexEnrollment,
+    type WaCoexPlatformOptions
+} from '@client/coordinators/WaCoexEnrollment'
+import { parseCoexToken, parsePairDeviceResult } from '@client/events/coex'
+import { DEVICE_NOTIFICATION_ACTIONS, parseDeviceNotification } from '@client/events/devices'
+import { parseHostedNotificationEvents } from '@client/events/hosted'
+import {
+    collectCoexHistory,
+    computeCoexHistoryWindow,
+    decideFullHistoryOnDemand,
+    sendCoexHistoryChunks,
+    type SendCoexHistoryDeps,
+    type WaCoexHistorySource
+} from '@client/messaging/coex-history'
+import {
+    buildFullHistorySyncOnDemandResponse,
     buildHistorySyncBootstrapMessage,
+    buildNoHistorySyncNotification,
     type PhoneNumberToLidMapping
 } from '@client/messaging/companion-host'
+import {
+    clearCoexEntrypoints,
+    declineCoexConsent,
+    findCoexProduct,
+    grantCoexConsent,
+    hasAnyCoexConsent,
+    markCoexOnboarded,
+    restoreCoexProduct
+} from '@client/persistence/coex-consent'
 import type {
+    CoexProductState,
     CompanionHostEpochState,
     CompanionHostPersistence,
     CompanionRecord
 } from '@client/persistence/companion-host'
 import type { WaClientPluginContext } from '@client/plugins/types'
-import type { WaClientEventMap } from '@client/types'
+import type {
+    WaClientEventMap,
+    WaHostedNotificationEvent,
+    WaIncomingProtocolMessageEvent
+} from '@client/types'
 import type { WaClientDependencies } from '@client/WaClientFactory'
 import { randomIntAsync, toRawPubKey } from '@crypto'
 import type { Logger } from '@infra/log/types'
-import { parseSignalAddressFromJid } from '@protocol/jid'
-import { WA_NODE_TAGS } from '@protocol/nodes'
+import { proto, type Proto } from '@proto'
+import {
+    WA_COEX_ENTRYPOINTS,
+    WA_COEX_PRODUCT_ENTRYPOINT_IDS,
+    WA_COEX_PRODUCT_SURFACES,
+    type WaCoexEntrypoint
+} from '@protocol/constants'
+import {
+    applyDeviceToJid,
+    isHostedDeviceId,
+    isHostedDeviceJid,
+    isOwnAccountJid,
+    normalizeDeviceJid,
+    parseSignalAddressFromJid,
+    toUserJid
+} from '@protocol/jid'
+import { WA_IQ_TYPES, WA_NODE_TAGS } from '@protocol/nodes'
+import { WA_NOTIFICATION_TYPES } from '@protocol/notification'
+import type { WaStoreSession } from '@store/types'
 import {
     assertIqResult,
     type BinaryNode,
     findNodeChild,
-    getFirstNodeChild,
     getNodeBytesContent,
     getNodeChildren,
     getNodeTextContent
@@ -50,10 +102,39 @@ const LINK_CODE_FINISH_TIMEOUT_MS = 120_000
 const PEM_TTL_SECONDS = 5 * 24 * 60 * 60
 const COMPANION_PROVISION_ATTEMPTS = 8
 const COMPANION_PROVISION_RETRY_MS = 1500
+/** Epoch key index after a coexistence reset: the first device linked then takes index 1. */
+const ADV_EPOCH_RESET_KEY_INDEX = 0
+
+function isHostedCompanion(companion: CompanionRecord): boolean {
+    return (
+        companion.hosted === true ||
+        isHostedDeviceId(parseSignalAddressFromJid(companion.deviceJid).device)
+    )
+}
+
+const OFFBOARDING_ENTRYPOINTS: ReadonlyMap<string, readonly number[]> = new Map(
+    Object.entries(WA_COEX_PRODUCT_ENTRYPOINT_IDS)
+)
+/** Products whose `onboarding_status: completed` starts tracking history consent (as onboarded, not consented). */
+const ONBOARDING_COMPLETE_ENTRYPOINTS: ReadonlyMap<string, number> = new Map([
+    [WA_COEX_PRODUCT_SURFACES.AI_FROM_META, WA_COEX_ENTRYPOINTS.AI_FROM_META],
+    [WA_COEX_PRODUCT_SURFACES.AUTOMATION, WA_COEX_ENTRYPOINTS.AUTOMATION],
+    [WA_COEX_PRODUCT_SURFACES.BB_PRO, WA_COEX_ENTRYPOINTS.BB_PRO]
+])
+const FULL_HISTORY_RESPONSE_SUCCESS =
+    proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult
+        .FullHistorySyncOnDemandResponseCode.REQUEST_SUCCESS
+const EMPTY_COEX_HISTORY: WaCoexHistorySource = () => []
 
 interface CompanionFinishData {
     readonly companionIdentityPub: Uint8Array
     readonly wrappedKeyBundle: Uint8Array
+}
+
+interface PendingCompanionHello {
+    readonly ref: string
+    readonly wrappedCompanionEphemeralPub: Uint8Array
+    readonly companionServerAuthKeyPub: Uint8Array
 }
 
 interface CompleteLinkInput {
@@ -62,6 +143,8 @@ interface CompleteLinkInput {
     readonly companionNoisePublicKey: Uint8Array
     readonly advSecretKey: Uint8Array
     readonly platform: string
+    /** Set for the hosted (Cloud API) device: its `ref-cert`. */
+    readonly hostedRefCert?: string
 }
 
 type WaMobileEmit = <K extends keyof WaClientEventMap>(
@@ -73,6 +156,8 @@ type WaMobileEmit = <K extends keyof WaClientEventMap>(
 export interface LinkCompanionResult {
     readonly deviceJid: string
     readonly keyIndex: number
+    /** `true` when the linked device is the hosted (Cloud API) one. */
+    readonly hosted?: boolean
 }
 
 /** Dependencies for {@link WaMobileCoordinator}, injected by the client factory. */
@@ -87,8 +172,28 @@ export interface WaMobileCoordinatorDeps {
     readonly emitEvent: WaMobileEmit
     readonly registerIncomingHandler: WaClientPluginContext['registerIncomingHandler']
     readonly isMobilePrimary: () => boolean
+    /** `true` when the registered primary is a WhatsApp Business app, the only kind that hosts coex devices. */
+    readonly isBusinessPrimary: () => boolean
+    readonly subscribeProtocolMessage: (
+        handler: (event: WaIncomingProtocolMessageEvent) => void
+    ) => () => void
+    /** Signal stores a coexistence transition rotates and the device-list cache it refreshes. */
+    readonly stores: Pick<
+        WaStoreSession,
+        'signal' | 'preKey' | 'session' | 'identity' | 'senderKey' | 'deviceList'
+    >
     readonly persistence?: CompanionHostPersistence
     readonly includePem?: boolean
+    /** Graph client and pairing parser behind {@link WaMobileCoordinator.connectBusinessPlatform}. */
+    readonly coex?: WaCoexPlatformOptions
+    /** Resolves once the post-connect tasks are done; a coex transition waits on it. */
+    readonly waitForPassiveTasks?: () => Promise<void>
+    /** History a hosted device may ask for; yields nothing when omitted. */
+    readonly coexHistorySource?: WaCoexHistorySource
+    /** Uploads a history chunk too large to ride inline; without it such a chunk fails to send. */
+    readonly uploadCoexHistoryBlob?: SendCoexHistoryDeps['uploadBlob']
+    /** Server-adjusted clock in ms; defaults to `Date.now`. */
+    readonly now?: () => number
 }
 
 /**
@@ -96,7 +201,8 @@ export interface WaMobileCoordinatorDeps {
  * device identity, uploads `pair-device`, tracks the linked set, and can revoke
  * a device. Exposed at `client.mobile`; requires a registered primary session.
  * Supports the QR ({@link linkCompanion}) and pairing-code
- * ({@link linkCompanionByCode}) flows.
+ * ({@link linkCompanionByCode}) flows, and links the number to the Cloud API as
+ * a hosted device ({@link connectBusinessPlatform}, {@link linkHostedDevice}).
  */
 export class WaMobileCoordinator {
     private readonly authClient: WaMobileCoordinatorDeps['authClient']
@@ -104,18 +210,21 @@ export class WaMobileCoordinator {
     private readonly chatCoordinator: WaMobileCoordinatorDeps['chatCoordinator']
     private readonly deviceSync: WaMobileCoordinatorDeps['deviceSync']
     private readonly appStateStore: WaMobileCoordinatorDeps['appStateStore']
+    private readonly stores: WaMobileCoordinatorDeps['stores']
+    private readonly coex: WaCoexEnrollment
     private readonly queryWithContext: WaMobileCoordinatorDeps['queryWithContext']
     private readonly emitEvent: WaMobileEmit
     private readonly isMobilePrimary: () => boolean
+    private readonly isBusinessPrimary: () => boolean
     private readonly logger: Logger
     private readonly persistence?: CompanionHostPersistence
     private readonly includePem: boolean
+    private readonly coexHistorySource: WaCoexHistorySource
+    private readonly uploadCoexHistoryBlob?: SendCoexHistoryDeps['uploadBlob']
+    private readonly now: () => number
+    private readonly inflightCoexHistory = new Set<string>()
     private epoch: CompanionHostEpochState | null = null
-    private pendingCompanionHello: {
-        readonly ref: string
-        readonly wrappedCompanionEphemeralPub: Uint8Array
-        readonly companionServerAuthKeyPub: Uint8Array
-    } | null = null
+    private pendingCompanionHello: PendingCompanionHello | null = null
     private pendingFinish: {
         readonly ref: string
         readonly resolve: (data: CompanionFinishData) => void
@@ -129,17 +238,40 @@ export class WaMobileCoordinator {
         this.chatCoordinator = deps.chatCoordinator
         this.deviceSync = deps.deviceSync
         this.appStateStore = deps.appStateStore
+        this.stores = deps.stores
         this.queryWithContext = deps.queryWithContext
         this.emitEvent = deps.emitEvent
         this.isMobilePrimary = deps.isMobilePrimary
+        this.isBusinessPrimary = deps.isBusinessPrimary
         this.logger = deps.logger.child({ scope: 'mobile' })
         this.persistence = deps.persistence
         this.includePem = deps.includePem ?? false
+        this.coexHistorySource = deps.coexHistorySource ?? EMPTY_COEX_HISTORY
+        this.uploadCoexHistoryBlob = deps.uploadCoexHistoryBlob
+        this.now = deps.now ?? Date.now
+        this.coex = new WaCoexEnrollment({
+            logger: deps.logger,
+            authClient: deps.authClient,
+            stores: deps.stores,
+            queryWithContext: deps.queryWithContext,
+            platform: deps.coex,
+            waitForPassiveTasks: deps.waitForPassiveTasks,
+            host: {
+                hasCompanionDevices: () => this.hasCompanionDevices(),
+                hasHostedDevice: () => this.hasHostedDevice(),
+                removeAllCompanions: (reason) => this.removeAllCompanionsForTransition(reason),
+                resetAdvEpoch: (options) => this.resetAdvEpoch(options),
+                linkHostedDevice: (info) => this.completeHostedLink(info),
+                recordHistoryConsent: (entrypoint, share) =>
+                    this.recordCoexHistoryConsent(entrypoint, share)
+            }
+        })
         deps.registerIncomingHandler({
             tag: WA_NODE_TAGS.NOTIFICATION,
             prepend: true,
             handler: (node) => this.handleNotification(node)
         })
+        deps.subscribeProtocolMessage((event) => this.handleProtocolMessage(event))
     }
 
     /**
@@ -152,13 +284,15 @@ export class WaMobileCoordinator {
     async linkCompanion(qr: string): Promise<LinkCompanionResult> {
         try {
             const parsed = parseCompanionQr(qr)
-            return await this.completeLink({
-                ref: parsed.ref,
-                companionIdentityPublicKey: parsed.identityPublicKey,
-                companionNoisePublicKey: parsed.noisePublicKey,
-                advSecretKey: parsed.advSecretKey,
-                platform: parsed.platform
-            })
+            return await this.coex.runLink({ hostedQr: false, ref: parsed.ref }, () =>
+                this.completeLink({
+                    ref: parsed.ref,
+                    companionIdentityPublicKey: parsed.identityPublicKey,
+                    companionNoisePublicKey: parsed.noisePublicKey,
+                    advSecretKey: parsed.advSecretKey,
+                    platform: parsed.platform
+                })
+            )
         } catch (error) {
             const normalized = toError(error)
             this.logger.warn('companion link failed', { message: normalized.message })
@@ -179,67 +313,82 @@ export class WaMobileCoordinator {
      */
     async linkCompanionByCode(pairingCode: string): Promise<LinkCompanionResult> {
         try {
-            const accountIdentityKeyPair = this.requirePrimaryIdentityKeyPair()
+            this.requirePrimaryIdentityKeyPair()
             const hello = this.pendingCompanionHello
             if (!hello) {
                 throw new Error(
                     'no pending companion; a companion must request a pairing code for this account first'
                 )
             }
-            const prepared = await preparePrimaryHello({
-                pairingCode: pairingCode.replace(/[^0-9A-Za-z]/g, '').toUpperCase(),
-                wrappedCompanionEphemeralPub: hello.wrappedCompanionEphemeralPub
-            })
-            let finishTimeout: ReturnType<typeof setTimeout> | undefined
-            const finishPromise = new Promise<CompanionFinishData>((resolve, reject) => {
-                this.pendingFinish = { ref: hello.ref, resolve }
-                finishTimeout = setTimeout(() => {
-                    if (this.pendingFinish?.ref === hello.ref) {
-                        this.pendingFinish = null
-                        reject(new Error('link-code companion_finish timed out'))
-                    }
-                }, LINK_CODE_FINISH_TIMEOUT_MS)
-            })
-            finishPromise.catch(() => undefined)
-            let finish: CompanionFinishData
-            try {
-                const helloResult = await this.queryWithContext(
-                    'companion-host.primary-hello',
-                    buildPrimaryHelloIq({
-                        ref: hello.ref,
-                        wrappedPrimaryEphemeralPub: prepared.wrappedPrimaryEphemeralPub,
-                        primaryIdentityPub: toRawPubKey(accountIdentityKeyPair.pubKey)
-                    }),
-                    PRIMARY_HELLO_TIMEOUT_MS
-                )
-                assertIqResult(helloResult, 'companion-host.primary-hello')
-                finish = await finishPromise
-            } finally {
-                clearTimeout(finishTimeout)
-                if (this.pendingFinish?.ref === hello.ref) {
-                    this.pendingFinish = null
-                }
-            }
-            const advSecretKey = await completePrimaryHandshake({
-                sharedEphemeral: prepared.sharedEphemeral,
-                wrappedKeyBundle: finish.wrappedKeyBundle,
-                companionIdentityPub: finish.companionIdentityPub,
-                primaryIdentityKeyPair: accountIdentityKeyPair
-            })
-            this.pendingCompanionHello = null
-            return await this.completeLink({
-                ref: hello.ref,
-                companionIdentityPublicKey: toRawPubKey(finish.companionIdentityPub),
-                companionNoisePublicKey: hello.companionServerAuthKeyPub,
-                advSecretKey,
-                platform: 'link-code'
-            })
+            return await this.coex.runLink({ hostedQr: false, ref: hello.ref }, () =>
+                this.runLinkCodeHandshake(pairingCode, hello)
+            )
         } catch (error) {
             const normalized = toError(error)
             this.logger.warn('companion link-by-code failed', { message: normalized.message })
             this.emitEvent('companion_host_error', normalized)
             throw normalized
         }
+    }
+
+    /**
+     * Drives the link-code handshake and the final `pair-device` upload. Reads the
+     * account identity here, after any coexistence transition, because the
+     * handshake binds to it.
+     */
+    private async runLinkCodeHandshake(
+        pairingCode: string,
+        hello: PendingCompanionHello
+    ): Promise<LinkCompanionResult> {
+        const accountIdentityKeyPair = this.requirePrimaryIdentityKeyPair()
+        const prepared = await preparePrimaryHello({
+            pairingCode: pairingCode.replace(/[^0-9A-Za-z]/g, '').toUpperCase(),
+            wrappedCompanionEphemeralPub: hello.wrappedCompanionEphemeralPub
+        })
+        let finishTimeout: ReturnType<typeof setTimeout> | undefined
+        const finishPromise = new Promise<CompanionFinishData>((resolve, reject) => {
+            this.pendingFinish = { ref: hello.ref, resolve }
+            finishTimeout = setTimeout(() => {
+                if (this.pendingFinish?.ref === hello.ref) {
+                    this.pendingFinish = null
+                    reject(new Error('link-code companion_finish timed out'))
+                }
+            }, LINK_CODE_FINISH_TIMEOUT_MS)
+        })
+        finishPromise.catch(() => undefined)
+        let finish: CompanionFinishData
+        try {
+            const helloResult = await this.queryWithContext(
+                'companion-host.primary-hello',
+                buildPrimaryHelloIq({
+                    ref: hello.ref,
+                    wrappedPrimaryEphemeralPub: prepared.wrappedPrimaryEphemeralPub,
+                    primaryIdentityPub: toRawPubKey(accountIdentityKeyPair.pubKey)
+                }),
+                PRIMARY_HELLO_TIMEOUT_MS
+            )
+            assertIqResult(helloResult, 'companion-host.primary-hello')
+            finish = await finishPromise
+        } finally {
+            clearTimeout(finishTimeout)
+            if (this.pendingFinish?.ref === hello.ref) {
+                this.pendingFinish = null
+            }
+        }
+        const advSecretKey = await completePrimaryHandshake({
+            sharedEphemeral: prepared.sharedEphemeral,
+            wrappedKeyBundle: finish.wrappedKeyBundle,
+            companionIdentityPub: finish.companionIdentityPub,
+            primaryIdentityKeyPair: accountIdentityKeyPair
+        })
+        this.pendingCompanionHello = null
+        return await this.completeLink({
+            ref: hello.ref,
+            companionIdentityPublicKey: toRawPubKey(finish.companionIdentityPub),
+            companionNoisePublicKey: hello.companionServerAuthKeyPub,
+            advSecretKey,
+            platform: 'link-code'
+        })
     }
 
     /** Re-signs and republishes the key-index list for the current device set. */
@@ -254,7 +403,8 @@ export class WaMobileCoordinator {
             rawId: epoch.rawId,
             currentIndex,
             timestampSeconds,
-            validIndexes
+            validIndexes,
+            accountType: resolveAdvAccountType(this.authClient.getCurrentCredentials())
         })
         const iq = buildKeyIndexListPublishIq({ keyIndexListBytes, timestampSeconds })
         const result = await this.queryWithContext(
@@ -287,8 +437,7 @@ export class WaMobileCoordinator {
         )
         assertIqResult(result, 'companion-host.remove-device')
         this.epoch = {
-            rawId: epoch.rawId,
-            currentKeyIndex: epoch.currentKeyIndex,
+            ...epoch,
             companions: epoch.companions.filter(
                 (companion) => companion.deviceJid !== companionDeviceJid
             )
@@ -309,7 +458,8 @@ export class WaMobileCoordinator {
      * Unlinks EVERY companion from the account in a single `remove-companion-device`
      * `all="true"` stanza (the phone's "log out all companion devices"), clears the
      * tracked set, and republishes the key-index list for the primary alone.
-     * `excludeHostedCompanion` spares companions this account itself hosts.
+     * `excludeHostedCompanion` spares the hosted (Cloud API) device, which stays
+     * tracked along with its key index.
      *
      * @throws when there is no registered primary session or the server rejects
      * the removal.
@@ -320,24 +470,13 @@ export class WaMobileCoordinator {
     ): Promise<void> {
         this.requirePrimaryIdentityKeyPair()
         const epoch = await this.ensureEpoch()
-        const result = await this.queryWithContext(
-            'companion-host.remove-all-devices',
-            buildRemoveAllCompanionDevicesIq({
-                reason,
-                excludeHostedCompanion: options.excludeHostedCompanion
-            }),
-            REMOVE_DEVICE_TIMEOUT_MS
-        )
-        assertIqResult(result, 'companion-host.remove-all-devices')
-        if (options.excludeHostedCompanion) {
-            this.logger.info('revoked non-hosted companions; hosted set kept', {
-                kept: epoch.companions.length,
-                reason
-            })
-            return
-        }
-        const removed = epoch.companions.map((companion) => companion.deviceJid)
-        this.epoch = { rawId: epoch.rawId, currentKeyIndex: epoch.currentKeyIndex, companions: [] }
+        await this.sendRemoveAllCompanions(reason, options.excludeHostedCompanion)
+        const keepHosted = options.excludeHostedCompanion === true
+        const kept = keepHosted ? epoch.companions.filter(isHostedCompanion) : []
+        const removed = epoch.companions
+            .filter((companion) => !kept.includes(companion))
+            .map((companion) => companion.deviceJid)
+        this.epoch = { ...epoch, companions: kept }
         this.accountKeyIndexes = new Set([0])
         await this.persist(this.epoch)
         await this.publishKeyIndexList().catch((error) => {
@@ -345,10 +484,61 @@ export class WaMobileCoordinator {
                 message: toError(error).message
             })
         })
-        this.logger.info('all companions revoked', { count: removed.length, reason })
+        this.logger.info('all companions revoked', {
+            count: removed.length,
+            keptHosted: kept.length,
+            reason
+        })
         for (const deviceJid of removed) {
             this.emitEvent('companion_host_revoked', { deviceJid })
         }
+    }
+
+    /**
+     * Links the number to the Cloud API as a hosted device from the provider's pairing
+     * string. An `E2EE` account transitions to `HOSTED` first, and a failed pairing rolls it
+     * back. Use {@link connectBusinessPlatform} to start from the provider's QR.
+     *
+     * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already
+     * linked, or the typed code of the server's `pair-device` error.
+     */
+    async linkHostedDevice(info: ParsedCoexPairingString): Promise<LinkCompanionResult> {
+        return this.runCoexOperation('link hosted device', () => this.coex.linkHosted(info))
+    }
+
+    /**
+     * Connects the Business Platform from the provider's `HOSTED_` QR (or the challenge of the
+     * typed-code flow): records the history consent when `shareHistory` is set, runs the Meta
+     * pre-onboarding (best effort) and the auth challenge exchange, pairs the hosted device as
+     * in {@link linkHostedDevice}, and reports the outcome. A failed flow reverts its consent.
+     * The Meta calls use this session's SMB token unless `options.graph` replaces them.
+     *
+     * @throws {WaCoexError} `graph_not_configured`, `missing_pairing_info`, or the typed code of
+     * the server's `pair-device` error.
+     */
+    async connectBusinessPlatform(
+        source: string | WaCoexAuthChallenge,
+        options: WaCoexConnectOptions = {}
+    ): Promise<LinkCompanionResult> {
+        return this.runCoexOperation('connect business platform', () =>
+            this.coex.connect(source, options)
+        )
+    }
+
+    /**
+     * Disconnects the Business Platform: rotates the Signal identity, logs out every companion
+     * (the hosted device included) and flags the account `E2EE` again. A no-op when the account
+     * is not hosted.
+     */
+    async disconnectBusinessPlatform(): Promise<void> {
+        await this.runCoexOperation('disconnect business platform', () =>
+            this.coex.disconnect('user_initiated')
+        )
+    }
+
+    /** `true` when the account is flagged `HOSTED`, i.e. its number is linked to the Cloud API. */
+    isHostedAccount(): boolean {
+        return isHostedAdvAccount(this.authClient.getCurrentCredentials())
     }
 
     /** Returns the companions this primary has linked in the current epoch. */
@@ -404,17 +594,12 @@ export class WaMobileCoordinator {
         if (kept.length === epoch.companions.length) {
             return []
         }
-        const removed = epoch.companions
-            .filter(
-                (companion) =>
-                    !serverDeviceIndexes.has(parseSignalAddressFromJid(companion.deviceJid).device)
-            )
-            .map((companion) => companion.deviceJid)
-        this.epoch = {
-            rawId: epoch.rawId,
-            currentKeyIndex: epoch.currentKeyIndex,
-            companions: kept
-        }
+        const removedCompanions = epoch.companions.filter(
+            (companion) =>
+                !serverDeviceIndexes.has(parseSignalAddressFromJid(companion.deviceJid).device)
+        )
+        const removed = removedCompanions.map((companion) => companion.deviceJid)
+        this.epoch = { ...epoch, companions: kept }
         await this.persist(this.epoch)
         this.logger.info('reconciled companions with server device list', {
             kept: kept.length,
@@ -423,7 +608,53 @@ export class WaMobileCoordinator {
         for (const deviceJid of removed) {
             this.emitEvent('companion_host_revoked', { deviceJid })
         }
+        if (removedCompanions.some(isHostedCompanion)) {
+            this.unpairAfterHostedDeviceRemoval()
+        }
         return removed
+    }
+
+    /**
+     * The server dropped the hosted device: takes the account back to `E2EE`. Runs
+     * in the background so the device-list handler that spotted it is not held up.
+     */
+    private unpairAfterHostedDeviceRemoval(): void {
+        void this.coex.handleHostedDeviceRemovedByServer().catch((error) => {
+            const normalized = toError(error)
+            this.logger.warn('unpairing after hosted device removal failed', {
+                message: normalized.message
+            })
+            this.emitEvent('companion_host_error', normalized)
+        })
+    }
+
+    /**
+     * Reads a `devices` notification: keeps the `coex_token` it may carry, and
+     * treats the removal of the account's own hosted device as the server ending
+     * the coexistence.
+     */
+    private handleDevicesNotification(node: BinaryNode): void {
+        const coexToken = parseCoexToken(node)
+        if (coexToken) {
+            this.coex.noteCoexToken(coexToken)
+        }
+        const parsed = parseDeviceNotification(node)
+        if (
+            !parsed ||
+            parsed.action !== DEVICE_NOTIFICATION_ACTIONS.REMOVE ||
+            !parsed.devices.some((device) => isHostedDeviceId(device.deviceId))
+        ) {
+            return
+        }
+        const credentials = this.authClient.getCurrentCredentials()
+        if (
+            !this.isMobilePrimary() ||
+            !isHostedAdvAccount(credentials) ||
+            !isOwnAccountJid(parsed.fromJid, credentials?.meJid, credentials?.meLid)
+        ) {
+            return
+        }
+        this.unpairAfterHostedDeviceRemoval()
     }
 
     /**
@@ -504,6 +735,103 @@ export class WaMobileCoordinator {
     }
 
     /**
+     * Tells a hosted companion no history will be shared (`NO_HISTORY` peer message). Sent
+     * automatically at link time when no history consent is recorded.
+     *
+     * @throws when there is no registered primary session.
+     */
+    async sendNoHistorySync(hostedDeviceJid: string): Promise<void> {
+        this.requirePrimaryIdentityKeyPair()
+        await this.messageDispatch.publishProtocolMessageToDevice(
+            hostedDeviceJid,
+            buildNoHistorySyncNotification()
+        )
+        this.logger.info('companion-host no-history sync sent', { deviceJid: hostedDeviceJid })
+    }
+
+    /**
+     * Records that the user agreed to share chat history with the coex product at `entrypoint`
+     * (see `WA_COEX_ENTRYPOINTS`), effective now: the history a hosted companion later asks for
+     * ends at this moment. Persisted through `companionHost.persistence`. Call it from your
+     * consent screen before linking the hosted device, or pass `shareHistory` to
+     * `connectBusinessPlatform`.
+     */
+    async grantCoexHistoryConsent(entrypoint: WaCoexEntrypoint): Promise<CoexProductState> {
+        const nowMs = this.now()
+        const products = await this.updateCoexProducts((current) =>
+            grantCoexConsent(current, { entrypoint: assertEntrypoint(entrypoint) }, nowMs)
+        )
+        return this.requireCoexProduct(products, entrypoint)
+    }
+
+    /**
+     * Records the consent of a connect flow and returns the undo that restores the product, for
+     * a flow that fails.
+     */
+    private async recordCoexHistoryConsent(
+        entrypoint: WaCoexEntrypoint,
+        share: boolean
+    ): Promise<() => Promise<void>> {
+        const previous = findCoexProduct((await this.ensureEpoch()).coexProducts ?? [], {
+            entrypoint
+        })
+        await (share
+            ? this.grantCoexHistoryConsent(entrypoint)
+            : this.declineCoexHistoryConsent(entrypoint))
+        return async () => {
+            await this.updateCoexProducts((current) =>
+                restoreCoexProduct(current, { entrypoint }, previous)
+            )
+        }
+    }
+
+    /**
+     * Records that the user refused to share chat history with the coex product at `entrypoint`:
+     * a later history request from its hosted companion is answered `DECLINED_SHARING_HISTORY`.
+     */
+    async declineCoexHistoryConsent(entrypoint: WaCoexEntrypoint): Promise<CoexProductState> {
+        const nowMs = this.now()
+        const products = await this.updateCoexProducts((current) =>
+            declineCoexConsent(current, { entrypoint: assertEntrypoint(entrypoint) }, nowMs)
+        )
+        return this.requireCoexProduct(products, entrypoint)
+    }
+
+    /** Returns the coex products this primary tracks, each with its history consent. */
+    async listCoexProducts(): Promise<readonly CoexProductState[]> {
+        const epoch = await this.ensureEpoch()
+        return epoch.coexProducts ?? []
+    }
+
+    private requireCoexProduct(
+        products: readonly CoexProductState[],
+        entrypoint: number
+    ): CoexProductState {
+        const product = products.find((candidate) => candidate.entrypoint === entrypoint)
+        if (!product) {
+            throw new Error(`coex product ${entrypoint} missing after update`)
+        }
+        return product
+    }
+
+    /**
+     * Applies `update` to the tracked coex products and persists the epoch when it returns a
+     * new array; there is no await between read and write, so updates cannot be lost.
+     */
+    private async updateCoexProducts(
+        update: (products: readonly CoexProductState[]) => readonly CoexProductState[]
+    ): Promise<readonly CoexProductState[]> {
+        const epoch = await this.ensureEpoch()
+        const current = epoch.coexProducts ?? []
+        const next = update(current)
+        if (next !== current) {
+            this.epoch = { ...epoch, coexProducts: next }
+            await this.persist(this.epoch)
+        }
+        return next
+    }
+
+    /**
      * `ClientPairingProps` for the `<client-props>` pair-device element. A
      * LID-native primary declares the chat DB LID-migrated + pure-LID session so
      * the companion runs `setIsLidMigrated` at pair time and does not self-remove
@@ -545,6 +873,11 @@ export class WaMobileCoordinator {
 
     private async completeLink(input: CompleteLinkInput): Promise<LinkCompanionResult> {
         const accountIdentityKeyPair = this.requirePrimaryIdentityKeyPair()
+        const accountType = resolveAdvAccountType(this.authClient.getCurrentCredentials())
+        const isHostedDevice = input.hostedRefCert !== undefined
+        if (isHostedDevice && accountType !== proto.ADVEncryptionType.HOSTED) {
+            throw new Error('a hosted device can only be linked to a hosted account')
+        }
         await this.ensureAccountPushNameAppState().catch((error) => {
             this.logger.warn('failed to seed primary setting_pushName app-state', {
                 message: toError(error).message
@@ -567,7 +900,9 @@ export class WaMobileCoordinator {
             rawId: epoch.rawId,
             keyIndex,
             timestampSeconds,
-            validIndexes
+            validIndexes,
+            accountType,
+            isHostedDevice
         })
         const iq = buildPairDeviceIq({
             ref: input.ref,
@@ -584,44 +919,69 @@ export class WaMobileCoordinator {
                       ),
                       ttlSeconds: PEM_TTL_SECONDS
                   }
-                : undefined
+                : undefined,
+            refCert: input.hostedRefCert
         })
-        this.logger.info('linking companion', { platform: input.platform, keyIndex })
+        this.logger.info('linking companion', {
+            platform: input.platform,
+            keyIndex,
+            hosted: isHostedDevice
+        })
         const result = await this.queryWithContext(
             'companion-host.pair-device',
             iq,
             PAIR_DEVICE_TIMEOUT_MS
         )
+        if (result.tag === WA_NODE_TAGS.IQ && result.attrs.type === WA_IQ_TYPES.ERROR) {
+            throw toPairDeviceError(result, 'companion-host.pair-device')
+        }
         assertIqResult(result, 'companion-host.pair-device')
-        const wrapper = getFirstNodeChild(result)
-        const deviceNode =
-            findNodeChild(result, WA_NODE_TAGS.DEVICE) ??
-            (wrapper ? findNodeChild(wrapper, WA_NODE_TAGS.DEVICE) : undefined)
-        const deviceJid = deviceNode?.attrs.jid
+        const { deviceJid, retryTimestampSeconds } = parsePairDeviceResult(result)
         if (!deviceJid) {
+            if (retryTimestampSeconds !== null) {
+                throw new WaCoexError(
+                    'retry_timestamp',
+                    'pair-device asked for the ADV identity to be signed with a new timestamp',
+                    { retryTimestampSeconds }
+                )
+            }
             throw new Error('pair-device result missing <device jid>')
         }
+        const hosted =
+            isHostedDevice || isHostedDeviceId(parseSignalAddressFromJid(deviceJid).device)
         this.epoch = {
-            rawId: epoch.rawId,
+            ...epoch,
             currentKeyIndex: keyIndex,
-            companions: [...epoch.companions, { ...record, deviceJid }]
+            companions: [
+                ...epoch.companions,
+                {
+                    ...record,
+                    deviceJid,
+                    ...(hosted
+                        ? { hosted: true, platformType: proto.DeviceProps.PlatformType.CLOUD_API }
+                        : {})
+                }
+            ]
         }
         await this.persist(this.epoch)
-        const linked: LinkCompanionResult = { deviceJid, keyIndex }
-        this.logger.info('companion linked', { deviceJid, keyIndex })
+        const linked: LinkCompanionResult = { deviceJid, keyIndex, ...(hosted ? { hosted } : {}) }
+        this.logger.info('companion linked', { deviceJid, keyIndex, hosted })
         this.emitEvent('companion_host_linked', linked)
-        this.provisionLinkedCompanion(deviceJid)
+        this.provisionLinkedCompanion(deviceJid, hosted)
         return linked
     }
 
     /**
-     * Best-effort background provisioning after a companion links: pushes the
-     * history-sync bootstrap and shares the app-state sync key. Fire-and-forget
-     * and retried, because the companion needs a moment to upload prekeys before
-     * the outbound Signal session these peer messages ride on can be established.
+     * Best-effort background provisioning after a companion links, fire-and-forget
+     * and retried: the companion needs a moment to upload prekeys before the
+     * outbound Signal session these peer messages ride on can be established. A
+     * plain companion gets the history-sync bootstrap and the app-state key share.
+     * A hosted (coex) companion gets `NO_HISTORY` plus the key share when no history
+     * consent is recorded, and only the key share when it is (its history waits for
+     * the companion's own request).
      */
-    private provisionLinkedCompanion(deviceJid: string): void {
-        void this.provisionLinkedCompanionWithRetry(deviceJid).catch((error) => {
+    private provisionLinkedCompanion(deviceJid: string, hosted: boolean): void {
+        void this.provisionLinkedCompanionWithRetry(deviceJid, hosted).catch((error) => {
             const normalized = toError(error)
             this.logger.warn('companion provisioning failed', {
                 deviceJid,
@@ -631,20 +991,17 @@ export class WaMobileCoordinator {
         })
     }
 
-    private async provisionLinkedCompanionWithRetry(deviceJid: string): Promise<void> {
+    private async provisionLinkedCompanionWithRetry(
+        deviceJid: string,
+        hosted: boolean
+    ): Promise<void> {
         let lastError: unknown
         for (let attempt = 1; attempt <= COMPANION_PROVISION_ATTEMPTS; attempt += 1) {
             if (attempt > 1) {
                 await delay(COMPANION_PROVISION_RETRY_MS)
             }
             try {
-                await this.sendHistorySyncBootstrap(deviceJid)
-                await this.shareAppStateSyncKeys(deviceJid).catch((error) => {
-                    this.logger.debug('companion app-state key share (best-effort) failed', {
-                        deviceJid,
-                        message: toError(error).message
-                    })
-                })
+                await this.provisionCompanionOnce(deviceJid, hosted)
                 this.logger.info('companion provisioned', { deviceJid, attempts: attempt })
                 return
             } catch (error) {
@@ -659,6 +1016,38 @@ export class WaMobileCoordinator {
         throw toError(lastError)
     }
 
+    private async provisionCompanionOnce(deviceJid: string, hosted: boolean): Promise<void> {
+        if (!hosted) {
+            await this.sendHistorySyncBootstrap(deviceJid)
+            await this.shareAppStateSyncKeysBestEffort(deviceJid)
+            return
+        }
+        if (await this.hostedHistoryIsDeferred()) {
+            await this.shareAppStateSyncKeys(deviceJid)
+            return
+        }
+        await this.sendNoHistorySync(deviceJid)
+        await this.shareAppStateSyncKeysBestEffort(deviceJid)
+    }
+
+    private shareAppStateSyncKeysBestEffort(deviceJid: string): Promise<void> {
+        return this.shareAppStateSyncKeys(deviceJid).catch((error) => {
+            this.logger.debug('companion app-state key share (best-effort) failed', {
+                deviceJid,
+                message: toError(error).message
+            })
+        })
+    }
+
+    /**
+     * `true` when some product holds history consent, so the hosted companion's history is
+     * deferred; the key share is then the only reachability proof, hence retried.
+     */
+    private async hostedHistoryIsDeferred(): Promise<boolean> {
+        const epoch = await this.ensureEpoch()
+        return hasAnyCoexConsent(epoch.coexProducts ?? [])
+    }
+
     private handleNotification(node: BinaryNode): Promise<boolean> {
         if (node.attrs.type === 'account_sync') {
             this.updateAccountKeyIndexes(node)
@@ -667,6 +1056,13 @@ export class WaMobileCoordinator {
                     message: toError(error).message
                 })
             })
+            return Promise.resolve(false)
+        }
+        if (node.attrs.type === WA_NOTIFICATION_TYPES.HOSTED) {
+            return this.handleHostedNotification(node)
+        }
+        if (node.attrs.type === WA_NOTIFICATION_TYPES.DEVICES) {
+            this.handleDevicesNotification(node)
             return Promise.resolve(false)
         }
         const linkCode = findNodeChild(node, WA_NODE_TAGS.LINK_CODE_COMPANION_REG)
@@ -679,6 +1075,240 @@ export class WaMobileCoordinator {
             }
         }
         return Promise.resolve(false)
+    }
+
+    /**
+     * Emits a typed event per known child of a `<notification type="hosted">`
+     * after updating the consent state it implies. Returns `false` so the generic
+     * notification handler still sends the ack.
+     */
+    private async handleHostedNotification(node: BinaryNode): Promise<boolean> {
+        const parsed = parseHostedNotificationEvents(node)
+        for (const unhandled of parsed.unhandled) {
+            this.emitEvent('debug_unhandled_stanza', unhandled)
+        }
+        for (const event of parsed.events) {
+            try {
+                await this.applyHostedEvent(event)
+            } catch (error) {
+                this.logger.warn('failed to apply hosted notification to coex state', {
+                    kind: event.kind,
+                    productSurface: event.productSurface,
+                    message: toError(error).message
+                })
+            }
+            this.emitEvent('hosted_notification', event)
+        }
+        return false
+    }
+
+    /**
+     * Offboarding forgets the product's history consent. A completed onboarding
+     * starts tracking the products the app tracks at that point, without consent;
+     * the others only gain state once the app records a consent or refusal.
+     */
+    private async applyHostedEvent(event: WaHostedNotificationEvent): Promise<void> {
+        if (!this.isMobilePrimary()) {
+            return
+        }
+        if (event.kind === 'offboarding') {
+            const entrypoints = OFFBOARDING_ENTRYPOINTS.get(event.productSurface)
+            if (entrypoints) {
+                await this.updateCoexProducts((current) =>
+                    clearCoexEntrypoints(current, entrypoints)
+                )
+            }
+            return
+        }
+        if (event.kind === 'onboarding_status' && event.status === 'completed') {
+            const entrypoint = ONBOARDING_COMPLETE_ENTRYPOINTS.get(event.productSurface)
+            if (entrypoint !== undefined) {
+                const nowMs = this.now()
+                await this.updateCoexProducts((current) =>
+                    markCoexOnboarded(current, { entrypoint }, nowMs)
+                )
+            }
+        }
+    }
+
+    /** Routes a hosted device's `FULL_HISTORY_SYNC_ON_DEMAND` peer data request; other protocol messages are ignored. */
+    private handleProtocolMessage(event: WaIncomingProtocolMessageEvent): void {
+        const protocolMessage = event.protocolMessage
+        const request = protocolMessage.peerDataOperationRequestMessage
+        if (
+            protocolMessage.type !==
+                proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_MESSAGE ||
+            request?.peerDataOperationRequestType !==
+                proto.Message.PeerDataOperationRequestType.FULL_HISTORY_SYNC_ON_DEMAND
+        ) {
+            return
+        }
+        void this.handleFullHistorySyncOnDemand(event, request).catch((error) => {
+            const normalized = toError(error)
+            this.logger.warn('full history sync on demand failed', {
+                id: event.key.id,
+                message: normalized.message
+            })
+            this.emitEvent('companion_host_error', normalized)
+        })
+    }
+
+    /**
+     * Answers a full-history request from an own device with a response code and, on success,
+     * sends the history window to the hosted device in the background. Malformed requests are
+     * dropped without a reply; a request id already being served is answered but not served twice.
+     */
+    private async handleFullHistorySyncOnDemand(
+        event: WaIncomingProtocolMessageEvent,
+        request: Proto.Message.IPeerDataOperationRequestMessage
+    ): Promise<void> {
+        if (!this.isMobilePrimary()) {
+            return
+        }
+        const log = this.logger.child({ id: event.key.id })
+        const stanzaId = event.key.id
+        const body = request.fullHistorySyncOnDemandRequest
+        const metadata = body?.requestMetadata
+        const requestId = metadata?.requestId
+        if (!stanzaId || !body || !metadata || !requestId) {
+            log.warn('full history request dropped: no request metadata or request id')
+            return
+        }
+        const requesterJid = this.resolveOwnRequesterJid(event)
+        if (!requesterJid) {
+            log.warn('full history request ignored: sender is not an own device')
+            return
+        }
+        const epoch = await this.ensureEpoch()
+        const hostedDeviceJid =
+            epoch.companions.find((companion) => isHostedDeviceJid(companion.deviceJid))
+                ?.deviceJid ?? (isHostedDeviceId(event.key.senderDevice) ? requesterJid : null)
+        const replyTo =
+            isHostedDeviceId(event.key.senderDevice) && hostedDeviceJid !== null
+                ? hostedDeviceJid
+                : requesterJid
+        const businessProduct = metadata.businessProduct || undefined
+        const decision = decideFullHistoryOnDemand({
+            isBusinessPrimary: this.isBusinessPrimary(),
+            hasHostedDevice: hostedDeviceJid !== null,
+            businessProduct,
+            products: epoch.coexProducts ?? [],
+            nowMs: this.now()
+        })
+        const accepted = decision.code === FULL_HISTORY_RESPONSE_SUCCESS
+        const duplicate = accepted && this.inflightCoexHistory.has(requestId)
+        const serve = accepted && !duplicate
+        if (duplicate) {
+            log.debug('full history request already in flight', { requestId })
+        }
+        if (serve) {
+            this.inflightCoexHistory.add(requestId)
+        }
+        try {
+            await this.messageDispatch.publishProtocolMessageToDevice(
+                replyTo,
+                buildFullHistorySyncOnDemandResponse({
+                    stanzaId,
+                    requestId,
+                    responseCode: decision.code
+                })
+            )
+        } catch (error) {
+            if (serve) {
+                this.inflightCoexHistory.delete(requestId)
+            }
+            throw error
+        }
+        log.info('full history request answered', {
+            requestId,
+            businessProduct,
+            responseCode: decision.code
+        })
+        this.emitEvent('coex_history_requested', {
+            requestId,
+            businessProduct,
+            requesterJid,
+            responseCode: decision.code
+        })
+        if (serve && hostedDeviceJid !== null && decision.consentTs !== undefined) {
+            void this.sendCoexHistory({
+                hostedDeviceJid,
+                requestId,
+                sessionId: stanzaId,
+                consentTs: decision.consentTs,
+                body
+            })
+        }
+    }
+
+    /** Own device (user + device id) that sent `event`, or `null` when the sender is not this account. */
+    private resolveOwnRequesterJid(event: WaIncomingProtocolMessageEvent): string | null {
+        if (!event.key.fromMe) {
+            return null
+        }
+        try {
+            return normalizeDeviceJid(
+                applyDeviceToJid(
+                    event.key.participant ?? event.key.remoteJid,
+                    event.key.senderDevice
+                )
+            )
+        } catch (error) {
+            this.logger.warn('full history request has a malformed sender jid', {
+                id: event.key.id,
+                message: toError(error).message
+            })
+            return null
+        }
+    }
+
+    private async sendCoexHistory(input: {
+        readonly hostedDeviceJid: string
+        readonly requestId: string
+        readonly sessionId: string
+        readonly consentTs: number
+        readonly body: Proto.Message.PeerDataOperationRequestMessage.IFullHistorySyncOnDemandRequest
+    }): Promise<void> {
+        const { hostedDeviceJid, requestId, body } = input
+        try {
+            const window = computeCoexHistoryWindow(
+                input.consentTs,
+                body.historySyncConfig?.fullSyncDaysLimit
+            )
+            const conversations = await collectCoexHistory(this.coexHistorySource, window)
+            const result = await sendCoexHistoryChunks(
+                {
+                    logger: this.logger,
+                    publish: (message) =>
+                        this.messageDispatch.publishProtocolMessageToDevice(
+                            hostedDeviceJid,
+                            message
+                        ),
+                    uploadBlob: this.uploadCoexHistoryBlob
+                },
+                {
+                    conversations,
+                    requestMetadata: body.requestMetadata ?? { requestId },
+                    sessionId: input.sessionId
+                }
+            )
+            this.logger.info('coex history sent', {
+                deviceJid: hostedDeviceJid,
+                requestId,
+                chunks: result.chunks,
+                messages: result.messages
+            })
+        } catch (error) {
+            const normalized = toError(error)
+            this.logger.warn('coex history send failed', {
+                deviceJid: hostedDeviceJid,
+                requestId,
+                message: normalized.message
+            })
+            this.emitEvent('companion_host_error', normalized)
+        } finally {
+            this.inflightCoexHistory.delete(requestId)
+        }
     }
 
     /**
@@ -777,6 +1407,121 @@ export class WaMobileCoordinator {
         return getNodeBytesContent(findNodeChild(parent, tag)) ?? null
     }
 
+    private async runCoexOperation<T>(operation: string, task: () => Promise<T>): Promise<T> {
+        try {
+            this.requirePrimaryIdentityKeyPair()
+            return await task()
+        } catch (error) {
+            const normalized = toError(error)
+            this.logger.warn('coex operation failed', { operation, message: normalized.message })
+            this.emitEvent('companion_host_error', normalized)
+            throw normalized
+        }
+    }
+
+    private completeHostedLink(info: ParsedCoexPairingString): Promise<LinkCompanionResult> {
+        return this.completeLink({
+            ref: info.ref,
+            companionIdentityPublicKey: toRawPubKey(info.identityPublicKey),
+            companionNoisePublicKey: info.noisePublicKey,
+            advSecretKey: info.advSecretKey,
+            platform: info.platform,
+            hostedRefCert: info.refCert
+        })
+    }
+
+    /** Sends the `all="true"` removal and returns the `coex_token` of the answer, if any. */
+    private async sendRemoveAllCompanions(
+        reason: string,
+        excludeHostedCompanion?: boolean
+    ): Promise<string | null> {
+        const result = await this.queryWithContext(
+            'companion-host.remove-all-devices',
+            buildRemoveAllCompanionDevicesIq({ reason, excludeHostedCompanion }),
+            REMOVE_DEVICE_TIMEOUT_MS
+        )
+        assertIqResult(result, 'companion-host.remove-all-devices')
+        return parseCoexToken(result)
+    }
+
+    /**
+     * Logs every companion out for an account transition. Unlike
+     * {@link revokeAllCompanions} it does not republish the key-index list: the
+     * ADV epoch restarts under a new identity right after.
+     */
+    private async removeAllCompanionsForTransition(reason: string): Promise<string | null> {
+        const epoch = await this.ensureEpoch()
+        let coexToken: string | null
+        try {
+            coexToken = await this.sendRemoveAllCompanions(reason)
+        } catch (error) {
+            throw new WaCoexError('remove_companions_failed', toError(error).message)
+        }
+        this.epoch = { ...epoch, companions: [] }
+        this.accountKeyIndexes = new Set([0])
+        await this.persist(this.epoch)
+        for (const companion of epoch.companions) {
+            this.emitEvent('companion_host_revoked', { deviceJid: companion.deviceJid })
+        }
+        return coexToken
+    }
+
+    /**
+     * Starts a fresh ADV epoch: new raw id, no companions. `keepCoexProducts` keeps the consent
+     * across a transition into coex; leaving coex forgets it.
+     */
+    private async resetAdvEpoch(options: { readonly keepCoexProducts: boolean }): Promise<void> {
+        const coexProducts = options.keepCoexProducts
+            ? (await this.ensureEpoch()).coexProducts
+            : undefined
+        this.epoch = {
+            rawId: await this.generateRawId(),
+            currentKeyIndex: ADV_EPOCH_RESET_KEY_INDEX,
+            companions: [],
+            ...(coexProducts ? { coexProducts } : {})
+        }
+        this.accountKeyIndexes = new Set([0])
+        await this.persist(this.epoch)
+    }
+
+    /** Device jids of this account as the server lists them now, bypassing the cache. */
+    private async listServerDeviceJids(): Promise<readonly string[]> {
+        const credentials = this.authClient.getCurrentCredentials()
+        if (!credentials?.meJid) {
+            return []
+        }
+        try {
+            for (const jid of [credentials.meJid, credentials.meLid]) {
+                if (jid) {
+                    await this.stores.deviceList.deleteUserDevices(toUserJid(jid))
+                }
+            }
+            const [synced] = await this.deviceSync.syncDeviceList([credentials.meJid])
+            return synced?.deviceJids ?? []
+        } catch (error) {
+            this.logger.debug('own device list lookup failed', { message: toError(error).message })
+            return []
+        }
+    }
+
+    private async hasCompanionDevices(): Promise<boolean> {
+        const epoch = await this.ensureEpoch()
+        if (epoch.companions.length > 0 || this.accountKeyIndexes.size > 1) {
+            return true
+        }
+        const serverJids = await this.listServerDeviceJids()
+        return serverJids.some((jid) => parseSignalAddressFromJid(jid).device !== 0)
+    }
+
+    private async hasHostedDevice(): Promise<boolean> {
+        const epoch = await this.ensureEpoch()
+        if (epoch.companions.some(isHostedCompanion)) {
+            return true
+        }
+        const serverJids = await this.listServerDeviceJids()
+        return serverJids.some((jid) => isHostedDeviceId(parseSignalAddressFromJid(jid).device))
+    }
+
     private requirePrimaryIdentityKeyPair() {
         if (!this.isMobilePrimary()) {
             throw new Error(
@@ -813,4 +1558,11 @@ export class WaMobileCoordinator {
             await this.persistence.save(state)
         }
     }
+}
+
+function assertEntrypoint(entrypoint: number): number {
+    if (!Number.isInteger(entrypoint) || entrypoint <= 0) {
+        throw new Error(`invalid coex entrypoint: ${entrypoint}`)
+    }
+    return entrypoint
 }

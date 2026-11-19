@@ -1,16 +1,28 @@
 import type { WaAuthCredentials } from '@auth/types'
 import type { Logger } from '@infra/log/types'
 import { PromiseDedup } from '@infra/perf/PromiseDedup'
-import { normalizeDeviceJid, splitJid, toUserJid } from '@protocol/jid'
+import {
+    isHostedDeviceJid,
+    isOwnAccountJid,
+    normalizeDeviceJid,
+    splitJid,
+    toUserJid
+} from '@protocol/jid'
 import type { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
 import { toError } from '@util/primitives'
 
 export type DeviceFanoutResolver = {
+    /**
+     * `liveLocation` marks a live-location send, which a hosted primary keeps
+     * off its own hosted device.
+     */
     resolveDirectFanoutDeviceJids(
         recipientJid: string,
-        selfDeviceJid: string
+        selfDeviceJid: string,
+        options?: { readonly liveLocation?: boolean }
     ): Promise<readonly string[]>
 
+    /** A hosted primary's own hosted device is never part of this fanout. */
     resolveGroupParticipantDeviceJids(
         participantUserJids: readonly string[]
     ): Promise<readonly string[]>
@@ -28,14 +40,25 @@ export function createDeviceFanoutResolver(options: {
     readonly signalDeviceSync: SignalDeviceSyncApi
     readonly getCurrentCredentials: () => WaAuthCredentials | null
     readonly logger: Logger
+    /** `true` when this session is a mobile primary whose account is flagged hosted. */
+    readonly isHostedPrimary?: () => boolean
 }): DeviceFanoutResolver {
     const { signalDeviceSync, getCurrentCredentials, logger } = options
+    const isHostedPrimary = options.isHostedPrimary ?? (() => false)
     const dedup = new PromiseDedup()
+
+    const isOwnHostedDeviceJid = (deviceJid: string): boolean => {
+        if (!isHostedDeviceJid(deviceJid)) return false
+        const credentials = getCurrentCredentials()
+        return isOwnAccountJid(deviceJid, credentials?.meJid, credentials?.meLid)
+    }
 
     const resolveDirectFanoutDeviceJids = async (
         recipientJid: string,
-        selfDeviceJidForRecipient: string
+        selfDeviceJidForRecipient: string,
+        directOptions: { readonly liveLocation?: boolean } = {}
     ): Promise<readonly string[]> => {
+        const omitOwnHosted = directOptions.liveLocation === true && isHostedPrimary()
         const recipientUserJid = toUserJid(recipientJid)
         const meUserJid = toUserJid(selfDeviceJidForRecipient)
         const targets =
@@ -64,6 +87,9 @@ export function createDeviceFanoutResolver(options: {
             for (let index = 0; index < meDevices.length; index += 1) {
                 const deviceJid = meDevices[index]
                 if (normalizeDeviceJid(deviceJid) === normalizedMeJid) {
+                    continue
+                }
+                if (omitOwnHosted && isOwnHostedDeviceJid(deviceJid)) {
                     continue
                 }
                 fanout.add(deviceJid)
@@ -108,6 +134,7 @@ export function createDeviceFanoutResolver(options: {
             }
         }
 
+        const omitOwnHosted = isHostedPrimary()
         const candidateUserSet = new Set<string>()
         for (let index = 0; index < participantUserJids.length; index += 1) {
             candidateUserSet.add(participantUserJids[index])
@@ -133,6 +160,9 @@ export function createDeviceFanoutResolver(options: {
                 for (const deviceJid of entry.deviceJids) {
                     const normalizedDeviceJid = normalizeDeviceJid(deviceJid)
                     if (meDeviceJids.has(normalizedDeviceJid)) {
+                        continue
+                    }
+                    if (omitOwnHosted && isOwnHostedDeviceJid(normalizedDeviceJid)) {
                         continue
                     }
                     fanout.add(normalizedDeviceJid)

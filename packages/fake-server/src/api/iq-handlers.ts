@@ -104,6 +104,8 @@ export interface IqHandlerDeps {
     requireMediaHttpsInfo(): { readonly host: string; readonly port: number }
     /** Mobile primary bound to this session, or `null` for a web session. */
     readonly mobilePrimary: FakeMobilePrimaryIdentity | null
+    /** `coex_token` attached to the primary's `remove-companion-device` answers, when set. */
+    readonly removalCoexToken?: string | null
     /**
      * Completes the primary's `pair-device` upload. Resolves `null` when the
      * session has no primary or the ref belongs to no live connection.
@@ -454,7 +456,13 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
                     // sparing it leaves the registry untouched.
                     deps.revokeCompanionDevices(null)
                 }
-                return buildIqResult(iq)
+                return deps.removalCoexToken
+                    ? buildIqResult(iq, {
+                          content: [
+                              { tag: 'coex_token', attrs: {}, content: deps.removalCoexToken }
+                          ]
+                      })
+                    : buildIqResult(iq)
             }
             // Anyone else may only unlink itself: a connection that is not the
             // account's phone must never drop someone else's device. Its own

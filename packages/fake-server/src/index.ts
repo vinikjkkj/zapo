@@ -198,6 +198,7 @@ export { parsePreKeyUploadIq, PreKeyUploadParseError } from './protocol/signal/p
 export type {
     ClientPreKeyBundle,
     ClientPreKeyEntry,
+    ClientPreKeyTransition,
     ClientSignedPreKey
 } from './protocol/signal/prekey-upload'
 export {

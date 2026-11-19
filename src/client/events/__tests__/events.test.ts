@@ -7,6 +7,7 @@ import { parseCallNode } from '@client/events/call'
 import { parseChatstateNode } from '@client/events/chatstate'
 import { handleDirtyBits } from '@client/events/dirty'
 import { parseGroupNotificationEvents } from '@client/events/group'
+import { parseHostedNotificationEvents } from '@client/events/hosted'
 import { parseMexNotification } from '@client/events/mex-notification'
 import { parseOfflineThreadMetadata } from '@client/events/offline'
 import { parsePresenceNode } from '@client/events/presence'
@@ -1399,4 +1400,145 @@ test('account_sync username notification maps modify, set, and delete shapes', (
         null,
         'a notification without a username child is not a username change'
     )
+})
+
+function hostedNode(...children: BinaryNode[]): BinaryNode {
+    return {
+        tag: 'notification',
+        attrs: { type: WA_NOTIFICATION_TYPES.HOSTED, id: 'N1', from: 's.whatsapp.net' },
+        content: children
+    }
+}
+
+test('hosted parser reads an onboarding child with its nonce and provider info', () => {
+    const node = hostedNode({
+        tag: 'onboarding',
+        attrs: { product_surface: 'business_platform' },
+        content: [
+            {
+                tag: 'nonce_info',
+                attrs: {},
+                content: [
+                    {
+                        tag: 'hints',
+                        attrs: { creation_ts_ms: '1700000000000', valid_for_ms: '600000' }
+                    },
+                    { tag: 'nonce', attrs: { request_id: 'REQ', v: '2' }, content: 'NONCE-TEXT' }
+                ]
+            },
+            {
+                tag: 'provider_info',
+                attrs: {},
+                content: [
+                    { tag: 'logo_url', attrs: {}, content: 'https://example.test/logo.png' },
+                    { tag: 'name', attrs: {}, content: 'Acme' }
+                ]
+            }
+        ]
+    })
+
+    const parsed = parseHostedNotificationEvents(node)
+
+    assert.deepEqual(parsed.unhandled, [])
+    assert.equal(parsed.events.length, 1)
+    const event = parsed.events[0]
+    assert.equal(event.kind, 'onboarding')
+    assert.equal(event.productSurface, 'business_platform')
+    assert.equal(event.stanzaId, 'N1')
+    assert.equal(event.rawNode, node)
+    if (event.kind === 'onboarding') {
+        assert.equal(event.creationTimestampMs, 1_700_000_000_000)
+        assert.equal(event.validForMs, 600_000)
+        assert.equal(event.requestId, 'REQ')
+        assert.equal(event.version, 2)
+        assert.equal(event.nonce, 'NONCE-TEXT')
+        assert.equal(event.providerLogoUrl, 'https://example.test/logo.png')
+        assert.equal(event.providerName, 'Acme')
+    }
+})
+
+test('hosted parser reads offboarding, onboarding_status and auth_challenge_metadata', () => {
+    const parsed = parseHostedNotificationEvents(
+        hostedNode(
+            { tag: 'offboarding', attrs: { product_surface: 'ai_from_meta' } },
+            {
+                tag: 'onboarding_status',
+                attrs: { status: 'completed', product_surface: 'automation' }
+            },
+            {
+                tag: 'auth_challenge_metadata',
+                attrs: { product_surface: 'authorized_agent', expiration_ts_ms: '1700000999000' },
+                content: [
+                    { tag: 'server_signed_data', attrs: {}, content: 'SIGNED' },
+                    {
+                        tag: 'logging_context',
+                        attrs: {},
+                        content: [{ tag: 'session_id', attrs: {}, content: 'SESSION' }]
+                    },
+                    {
+                        tag: 'provider_info',
+                        attrs: {},
+                        content: [
+                            { tag: 'id', attrs: {}, content: 'PROVIDER-1' },
+                            { tag: 'name', attrs: {}, content: 'Acme' }
+                        ]
+                    }
+                ]
+            }
+        )
+    )
+
+    assert.deepEqual(parsed.unhandled, [])
+    assert.deepEqual(
+        parsed.events.map((event) => [event.kind, event.productSurface]),
+        [
+            ['offboarding', 'ai_from_meta'],
+            ['onboarding_status', 'automation'],
+            ['auth_challenge_metadata', 'authorized_agent']
+        ]
+    )
+    const status = parsed.events[1]
+    const challenge = parsed.events[2]
+    assert.equal(status.kind === 'onboarding_status' && status.status, 'completed')
+    assert.equal(challenge.kind === 'auth_challenge_metadata' && challenge.sessionId, 'SESSION')
+    assert.equal(
+        challenge.kind === 'auth_challenge_metadata' && challenge.expirationTimestampMs,
+        1_700_000_999_000
+    )
+    assert.equal(challenge.kind === 'auth_challenge_metadata' && challenge.providerId, 'PROVIDER-1')
+    assert.equal(
+        challenge.kind === 'auth_challenge_metadata' && challenge.serverSignedData,
+        'SIGNED'
+    )
+})
+
+test('hosted parser reports a known child missing a field and skips unknown children', () => {
+    const parsed = parseHostedNotificationEvents(
+        hostedNode(
+            { tag: 'onboarding', attrs: { product_surface: 'bb_pro' } },
+            { tag: 'offboarding', attrs: {} },
+            { tag: 'onboarding_status', attrs: { product_surface: 'bb_pro' } },
+            { tag: 'something_new', attrs: { product_surface: 'bb_pro' } }
+        )
+    )
+
+    assert.deepEqual(parsed.events, [])
+    assert.deepEqual(
+        parsed.unhandled.map((entry) => entry.reason),
+        [
+            'notification.hosted.onboarding.parse_failed',
+            'notification.hosted.offboarding.parse_failed',
+            'notification.hosted.onboarding_status.parse_failed'
+        ]
+    )
+})
+
+test('hosted parser ignores notifications of another type', () => {
+    const parsed = parseHostedNotificationEvents({
+        tag: 'notification',
+        attrs: { type: 'picture' },
+        content: [{ tag: 'offboarding', attrs: { product_surface: 'bb_pro' } }]
+    })
+
+    assert.deepEqual(parsed, { events: [], unhandled: [] })
 })

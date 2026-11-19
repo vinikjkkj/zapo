@@ -1,7 +1,9 @@
 import { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
 import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/types'
+import { isHostedAdvAccount } from '@auth/account-type'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
+import { WaMetaGraphClient } from '@client/coex/graph-client'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { WaAbPropsCoordinator } from '@client/coordinators/WaAbPropsCoordinator'
@@ -15,6 +17,7 @@ import {
     createBusinessCoordinator,
     type WaBusinessCoordinator
 } from '@client/coordinators/WaBusinessCoordinator'
+import { WaCoexGraphCoordinator } from '@client/coordinators/WaCoexGraphCoordinator'
 import {
     createEmailCoordinator,
     type WaEmailCoordinator
@@ -64,6 +67,7 @@ import { handleDirtyBits, parseDirtyBits } from '@client/events/dirty'
 import { parseIdentityChangeNotification } from '@client/events/identity'
 import { parsePrivacyTokenNotification } from '@client/events/privacy-token'
 import { parseOwnUsernameNotification } from '@client/events/username'
+import { createStoreCoexHistorySource } from '@client/messaging/coex-history'
 import { createDeviceFanoutResolver } from '@client/messaging/fanout'
 import { createGroupMetadataCache } from '@client/messaging/group-metadata'
 import { createAppStateSyncKeyProtocol } from '@client/messaging/key-protocol'
@@ -71,6 +75,7 @@ import { resolveLinkPreview, type WaLinkPreviewSurface } from '@client/messaging
 import {
     buildMediaMessageContent,
     getMediaConn as getClientMediaConn,
+    uploadMedia,
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import type {
@@ -83,6 +88,7 @@ import type {
     WaNewsletterEventAction
 } from '@client/types'
 import type { Logger } from '@infra/log/types'
+import { MEDIA_UPLOAD_PATHS } from '@media/constants'
 import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
 import { createDefaultLinkPreviewFetcher } from '@message/addons/link-preview/fetcher'
@@ -233,7 +239,11 @@ export interface WaClientDependencies {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly peerDataOperation: PeerDataOperationRequester
     readonly mobileCoordinator: WaMobileCoordinator
+    /** Internal: SMB token and Meta Graph operations of the coexistence onboarding. */
+    readonly coexGraphCoordinator: WaCoexGraphCoordinator
     readonly isMobilePrimary: () => boolean
+    /** `true` for a mobile-primary session whose account is flagged hosted (coex). */
+    readonly isHostedPrimary: () => boolean
 }
 
 function assertProxyTransport(value: unknown, path: string): void {
@@ -655,6 +665,9 @@ export function buildWaClientDependencies(input: {
     const isMobilePrimary = (): boolean =>
         options.mobileTransport !== undefined || Boolean(getCurrentCredentials()?.deviceInfo)
 
+    const isHostedPrimary = (): boolean =>
+        isMobilePrimary() && isHostedAdvAccount(getCurrentCredentials())
+
     const groupCoordinator = createGroupCoordinator({
         queryWithContext: runtime.queryWithContext,
         mexSocket: { query: runtime.query }
@@ -713,7 +726,8 @@ export function buildWaClientDependencies(input: {
     const fanoutResolver = createDeviceFanoutResolver({
         signalDeviceSync,
         getCurrentCredentials,
-        logger
+        logger,
+        isHostedPrimary
     })
     const groupMetadataCache = createGroupMetadataCache({
         groupMetadataStore: sessionStore.groupMetadata,
@@ -814,6 +828,9 @@ export function buildWaClientDependencies(input: {
             }),
         getIcdcHashLength: () => abPropsCoordinator.getConfigValue('md_icdc_hash_length'),
         mobileMessageIdFormat: isMobilePrimary,
+        isHostedPrimary,
+        isCoexSenderIntentEnabled: () =>
+            abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
         serverClock
     })
 
@@ -880,6 +897,9 @@ export function buildWaClientDependencies(input: {
                 .catch((err) => runtime.handleError(toError(err)))
         },
         isMobilePrimary,
+        isHostedPrimary,
+        isCoexSenderIntentEnabled: () =>
+            abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name)
     })
 
@@ -1476,6 +1496,16 @@ export function buildWaClientDependencies(input: {
         defaultIqTimeoutMs: options.iqTimeoutMs
     })
 
+    const coexGraphCoordinator = new WaCoexGraphCoordinator({
+        logger,
+        authClient,
+        queryWithContext: runtime.queryWithContext,
+        sendNode: runtime.sendNode,
+        registerIncomingHandler: (registration) =>
+            incomingNode.registerIncomingHandler(registration),
+        graphClient: new WaMetaGraphClient({ logger, proxy: options.proxy?.ws })
+    })
+
     const mobileCoordinator = new WaMobileCoordinator({
         logger,
         authClient,
@@ -1488,8 +1518,41 @@ export function buildWaClientDependencies(input: {
         registerIncomingHandler: (registration) =>
             incomingNode.registerIncomingHandler(registration),
         isMobilePrimary,
+        isBusinessPrimary: () =>
+            (options.mobileTransport?.deviceInfo ?? getCurrentCredentials()?.deviceInfo)
+                ?.business === true,
+        subscribeProtocolMessage: runtime.subscribeProtocolMessage,
+        stores: sessionStore,
+        waitForPassiveTasks: () => passiveTasks.whenIdle(),
         persistence: options.companionHost?.persistence,
-        includePem: options.companionHost?.includePem
+        includePem: options.companionHost?.includePem,
+        coex: {
+            graph: options.companionHost?.coex?.graph ?? coexGraphCoordinator,
+            parsePairingInfo: options.companionHost?.coex?.parsePairingInfo
+        },
+        coexHistorySource:
+            options.companionHost?.coexHistorySource ??
+            createStoreCoexHistorySource({
+                threads: sessionStore.threads,
+                messages: sessionStore.messages
+            }),
+        uploadCoexHistoryBlob: async (deflated) => {
+            const upload = await uploadMedia(mediaMessageBuildOptions, {
+                source: deflated,
+                cryptoType: 'md-msg-hist',
+                uploadPath: MEDIA_UPLOAD_PATHS['md-msg-hist'],
+                sidecar: false,
+                logLabel: 'coex history blob upload'
+            })
+            return {
+                directPath: upload.directPath,
+                mediaKey: upload.mediaKey,
+                fileSha256: upload.fileSha256,
+                fileEncSha256: upload.fileEncSha256,
+                fileLength: upload.fileLength
+            }
+        },
+        now: () => serverClock.nowMs()
     })
 
     return {
@@ -1534,6 +1597,8 @@ export function buildWaClientDependencies(input: {
         abPropsCoordinator,
         peerDataOperation,
         mobileCoordinator,
-        isMobilePrimary
+        coexGraphCoordinator,
+        isMobilePrimary,
+        isHostedPrimary
     }
 }

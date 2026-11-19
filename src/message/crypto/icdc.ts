@@ -1,5 +1,5 @@
 import { sha256, toRawPubKey } from '@crypto'
-import type { Proto } from '@proto'
+import { proto, type Proto } from '@proto'
 import { parseSignalAddressFromJid } from '@protocol/jid'
 import type { SignalAddress } from '@signal/types'
 import type { WaIdentityStore } from '@store/contracts/identity.store'
@@ -69,15 +69,24 @@ export async function resolveIcdcMeta(
     return { keyHash, timestamp }
 }
 
+/**
+ * Adds the device-list metadata (key hashes and timestamps) to the message
+ * context. `senderIsHosted` also stamps the sender's account type as `HOSTED`;
+ * an `E2EE` sender leaves the field unset, as it always has.
+ */
 export function injectDeviceListMetadata(
     message: Proto.IMessage,
     senderIcdc: IcdcMeta | null,
-    recipientIcdc: IcdcMeta | null
+    recipientIcdc: IcdcMeta | null,
+    senderIsHosted = false
 ): Proto.IMessage {
     if (!senderIcdc && !recipientIcdc) {
         return message
     }
     const deviceListMetadata: Proto.IDeviceListMetadata = {}
+    if (senderIsHosted) {
+        deviceListMetadata.senderAccountType = proto.ADVEncryptionType.HOSTED
+    }
     if (senderIcdc) {
         deviceListMetadata.senderKeyHash = senderIcdc.keyHash
         if (senderIcdc.timestamp !== undefined) {
