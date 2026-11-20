@@ -367,7 +367,10 @@ function createIncomingNodeRuntime(input: {
         handleStreamControlResult: streamControl.handleStreamControlResult,
         persistSuccessAttributes: (attributes) =>
             authClient.persistSuccessAttributes(attributes, { countsAsLogin: true }),
-        emitSuccessNode: (node) => emitEvent('debug_connection_success', { node }),
+        emitSuccessNode: (node) => {
+            connectionManager.markLoginSuccess()
+            emitEvent('debug_connection_success', { node })
+        },
         updateClockSkewFromSuccess: (serverUnixSeconds) =>
             connectionManager.updateClockSkewFromSuccess(serverUnixSeconds),
         shouldWarmupMediaConn: () =>
@@ -1524,6 +1527,9 @@ export function buildWaClientDependencies(input: {
         subscribeProtocolMessage: runtime.subscribeProtocolMessage,
         stores: sessionStore,
         waitForPassiveTasks: () => passiveTasks.whenIdle(),
+        reconnect: async () => {
+            await connectionManager?.restartComms()
+        },
         persistence: options.companionHost?.persistence,
         includePem: options.companionHost?.includePem,
         coex: {

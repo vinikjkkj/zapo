@@ -39,6 +39,7 @@ export type WaCoexErrorCode =
     | 'duplicate_hosted_pairing_request'
     | 'prekey_upload_failed'
     | 'remove_companions_failed'
+    | 'reconnect_failed'
     | 'graph_not_configured'
     | 'missing_pairing_info'
     | 'unknown_onboarding_surface'

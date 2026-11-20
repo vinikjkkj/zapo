@@ -25,7 +25,11 @@ interface Query {
 
 type QueryScript = (query: Query, attempt: number) => Promise<BinaryNode> | BinaryNode
 
-const RESULT: BinaryNode = { tag: 'iq', attrs: { type: 'result' } }
+const RESULT: BinaryNode = {
+    tag: 'iq',
+    attrs: { type: 'result' },
+    content: [{ tag: 'result', attrs: { status: 'Success' } }]
+}
 
 function iqError(code: string, text: string): BinaryNode {
     return {
@@ -247,6 +251,25 @@ test('a nonce that arrives before the nonce request is answered is not lost', as
     })
     const session = await harness.coordinator.getSmbSession()
     assert.equal(session.accessToken, 'token-early')
+})
+
+test('getSmbSession stops when the nonce request answer is not Success', async () => {
+    const harness = createHarness({
+        script: () => ({
+            tag: 'iq',
+            attrs: { type: 'result' },
+            content: [{ tag: 'result', attrs: { status: 'Failure' } }]
+        })
+    })
+    await assert.rejects(
+        () => harness.coordinator.getSmbSession(),
+        (error: unknown) => {
+            assert.ok(error instanceof WaCoexSmbTokenError)
+            assert.equal(error.code, 'invalid_response')
+            return true
+        }
+    )
+    assert.equal(harness.queriesFor('coex.smb-access-token').length, 0)
 })
 
 test('getSmbSession fails with nonce_timeout when no nonce arrives', async () => {

@@ -241,3 +241,151 @@ test('stream:error 515 outside the pairing window is left to the generic path', 
 
     assert.equal(manager.handleServerRestartRequest(), false)
 })
+
+interface RestartHarness {
+    readonly manager: WaConnectionManager
+    readonly log: string[]
+    readonly oldComms: { readonly stopCalls: number }
+    /** Runs while the new login is being started, i.e. before `startCommsWithCredentials` returns. */
+    onStart: () => void
+}
+
+function createRestartHarness(t: TestContext, options: { active?: boolean } = {}): RestartHarness {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const log: string[] = []
+    let stopCalls = 0
+    const oldComms = {
+        stopComms: async () => {
+            stopCalls += 1
+            log.push('stop')
+        }
+    }
+    const harness: RestartHarness = {
+        manager: null as never,
+        log,
+        oldComms: {
+            get stopCalls() {
+                return stopCalls
+            }
+        },
+        onStart: () => undefined
+    }
+    const manager = new WaConnectionManager({
+        logger: createNoopLogger(),
+        options: {} as never,
+        authClient: {
+            clearTransientState: async () => undefined,
+            getCurrentCredentials: () => ({ meJid: '5511999999999@s.whatsapp.net' })
+        } as never,
+        keepAlive: { stop: () => log.push('keepalive stop') } as never,
+        nodeOrchestrator: { clearPending: () => log.push('clear pending') } as never,
+        nodeTransport: { bindComms: () => undefined } as never,
+        getPassiveTasks: () => null,
+        clearStoredCredentials: async () => undefined,
+        onPostPairReconnected: () => log.push('post pair')
+    })
+    const internals = manager as unknown as {
+        comms: unknown
+        frameHandler: unknown
+        startCommsWithCredentials: () => Promise<void>
+    }
+    if (options.active !== false) {
+        internals.comms = oldComms
+        internals.frameHandler = async () => undefined
+    }
+    internals.startCommsWithCredentials = async () => {
+        log.push('login')
+        harness.onStart()
+    }
+    return Object.assign(harness, { manager })
+}
+
+test('restartComms swaps the socket and resolves only once the success is in', async (t) => {
+    const { manager, log, oldComms } = createRestartHarness(t)
+    let settled = false
+
+    const restart = manager.restartComms().then(() => {
+        settled = true
+    })
+    await settle()
+
+    assert.deepEqual(log, ['keepalive stop', 'clear pending', 'stop', 'login'])
+    assert.equal(oldComms.stopCalls, 1)
+    assert.equal(settled, false, 'the new socket is up but its success is not')
+
+    manager.markLoginSuccess()
+    await restart
+
+    assert.equal(settled, true)
+    assert.equal(log.includes('post pair'), false, 'no connection event for an internal restart')
+})
+
+test('restartComms sees a success that arrives while the new login is still starting', async (t) => {
+    const harness = createRestartHarness(t)
+    harness.onStart = () => harness.manager.markLoginSuccess()
+
+    await harness.manager.restartComms()
+
+    assert.deepEqual(harness.log, ['keepalive stop', 'clear pending', 'stop', 'login'])
+})
+
+test('a success from before the restart does not release the wait', async (t) => {
+    const { manager } = createRestartHarness(t)
+    manager.markLoginSuccess()
+    let settled = false
+
+    const restart = manager.restartComms().then(() => {
+        settled = true
+    })
+    await settle()
+
+    assert.equal(settled, false)
+    manager.markLoginSuccess()
+    await restart
+})
+
+test('restartComms fails when no success arrives in time', async (t) => {
+    const { manager } = createRestartHarness(t)
+
+    const restart = manager.restartComms()
+    const failed = assert.rejects(restart, /login success not received after 15000ms/)
+    await settle()
+    t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS)
+
+    await failed
+})
+
+test('disconnecting while the success is pending fails the restart', async (t) => {
+    const { manager } = createRestartHarness(t)
+
+    const restart = manager.restartComms()
+    const failed = assert.rejects(restart, /client disconnected/)
+    await settle()
+    await manager.disconnect()
+
+    await failed
+})
+
+function pendingLoginWaits(manager: WaConnectionManager): number {
+    return (manager as unknown as { loginSuccessWaiters: Set<unknown> }).loginSuccessWaiters.size
+}
+
+test('restartComms needs an active connection and arms no wait when it fails', async (t) => {
+    const { manager, log } = createRestartHarness(t, { active: false })
+
+    await assert.rejects(() => manager.restartComms(), /active, registered connection/)
+
+    assert.deepEqual(log, [])
+    assert.equal(pendingLoginWaits(manager), 0)
+})
+
+test('a failed login cancels the wait for its success', async (t) => {
+    const harness = createRestartHarness(t)
+    harness.onStart = () => {
+        throw new Error('socket refused')
+    }
+
+    await assert.rejects(() => harness.manager.restartComms(), /socket refused/)
+
+    assert.equal(pendingLoginWaits(harness.manager), 0)
+})

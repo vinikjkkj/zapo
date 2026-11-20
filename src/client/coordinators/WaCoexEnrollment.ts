@@ -78,7 +78,7 @@ export interface WaCoexGraphClient {
     reportPairingStatus(input: WaCoexPairingStatusCallbackInput): Promise<WaCoexGraphData>
 }
 
-/** Graph client plus the decoder of the `CAPI_` pairing string it returns. */
+/** Graph client plus the decoder of the pairing string it returns. */
 export interface WaCoexPlatformOptions {
     /** Defaults to the client's SMB-token Graph coordinator. */
     readonly graph?: WaCoexGraphClient
@@ -127,6 +127,8 @@ export interface WaCoexEnrollmentDeps {
     readonly platform?: WaCoexPlatformOptions
     /** Resolves once the post-connect tasks, which hold a prefetched key bundle, are done. */
     readonly waitForPassiveTasks?: () => Promise<void>
+    /** Restarts the socket with a fresh login, resolving once the server's `success` is in. */
+    readonly reconnect?: () => Promise<void>
 }
 
 /**
@@ -142,6 +144,7 @@ export class WaCoexEnrollment {
     private readonly host: WaCoexHost
     private readonly platform: WaCoexPlatformOptions
     private readonly waitForPassiveTasks: () => Promise<void>
+    private readonly reconnect: () => Promise<void>
     private readonly lock = new StoreLock()
     private running = 0
     private coexToken: string | null = null
@@ -154,6 +157,7 @@ export class WaCoexEnrollment {
         this.host = deps.host
         this.platform = deps.platform ?? {}
         this.waitForPassiveTasks = deps.waitForPassiveTasks ?? (() => Promise.resolve())
+        this.reconnect = deps.reconnect ?? (() => Promise.resolve())
     }
 
     /** `true` while a transition or hosted pairing is in flight. */
@@ -399,6 +403,7 @@ export class WaCoexEnrollment {
         await this.uploadPreKeys('hosted_transition')
         await this.host.resetAdvEpoch({ keepCoexProducts: true })
         await this.authClient.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+        await this.loginAgain()
     }
 
     /** Rolling back a failed pairing keeps the coex products; really leaving coex forgets them. */
@@ -413,6 +418,20 @@ export class WaCoexEnrollment {
         await this.uploadPreKeys('e2ee_transition')
         await this.host.resetAdvEpoch({ keepCoexProducts: reason === 'pair_request_failure' })
         await this.authClient.persistAdvAccountType(proto.ADVEncryptionType.E2EE)
+        await this.loginAgain()
+    }
+
+    /** The server stops acking messages on the socket whose identity was rotated. */
+    private async loginAgain(): Promise<void> {
+        try {
+            await this.reconnect()
+        } catch (error) {
+            throw new WaCoexError(
+                'reconnect_failed',
+                `reconnecting after the identity rotation failed: ${toError(error).message}`
+            )
+        }
+        await this.waitForPassiveTasks()
     }
 
     /**

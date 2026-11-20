@@ -94,6 +94,14 @@ test('parseProcessAuthChallengeData reads the pairing strings and is_critical', 
     })
 })
 
+test('parseProcessAuthChallengeData hands a bare pairing string through untouched', () => {
+    const bare = `2@${'Zz9_'.repeat(25)},pub,identity,adv,j,dW51c2Vk`
+    const data = {
+        xfb_whatsapp_coexistence_process_auth_challenge: { companion_pairing_info: [bare] }
+    }
+    assert.deepEqual(parseProcessAuthChallengeData(data).companionPairingInfo, [bare])
+})
+
 test('parseProcessAuthChallengeData defaults is_critical to false', () => {
     const data = {
         xfb_whatsapp_coexistence_process_auth_challenge: {

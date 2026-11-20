@@ -4,12 +4,13 @@ import {
     WA_COEX_PAIRING_PLATFORM,
     WA_COEX_QR_PREFIX
 } from '@protocol/coex-graph'
-import { decodeBase64Url } from '@util/bytes'
+import { assertByteLength, decodeBase64Url } from '@util/bytes'
 import { PROTO_WIRE_TYPES, type ProtoScanField, scanProtoFields } from '@util/protoscan'
 
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true })
 const PAIRING_PREFIX_PATTERN = /^CAPI(?:-(\d+))?_/
 const PAIRING_TRAILING_FIELDS = 5
+const PAIRING_KEY_LENGTH = 32
 
 export interface ParsedCoexProviderQr {
     readonly nonce: string
@@ -41,7 +42,7 @@ export interface ParsedCoexPairingString extends ParsedCompanionQr {
     readonly refCert: string
     /**
      * `n` of a `CAPI-<n>_` string (1 business platform, 2 AI, 4 automation,
-     * 8 authorized agent); absent for the plain `CAPI_` form.
+     * 8 authorized agent); absent for the plain `CAPI_` form and the bare string.
      */
     readonly onboardingVariant?: number
 }
@@ -97,17 +98,18 @@ export function parseCoexProviderQr(qr: string): ParsedCoexProviderQr {
 }
 
 /**
- * Parses the hosted pairing string `CAPI_ref,pub,identity,adv,platform,refCert` (or
- * `CAPI-<n>_...`); the five trailing fields are taken from the end, as `ref` may hold commas.
+ * Parses the hosted pairing string `ref,pub,identity,adv,platform,refCert`, bare as the Graph
+ * answers it or behind a `CAPI_` / `CAPI-<n>_` prefix; the five trailing fields are taken from
+ * the end, as `ref` may hold commas.
  *
- * @throws when the shape, a key, `ref` / `refCert` or the platform is invalid.
+ * @throws when the prefix, shape, a key, `ref` / `refCert` or the platform is invalid.
  */
 export function parseCoexPairingString(value: string): ParsedCoexPairingString {
     const prefix = PAIRING_PREFIX_PATTERN.exec(value)
-    if (!prefix) {
-        throw new Error('coex pairing string must start with CAPI_ or CAPI-<n>_')
+    if (!prefix && value.startsWith('CAPI')) {
+        throw new Error('coex pairing string prefix must be CAPI_ or CAPI-<n>_')
     }
-    const parts = value.slice(prefix[0].length).split(',')
+    const parts = (prefix ? value.slice(prefix[0].length) : value).split(',')
     if (parts.length < PAIRING_TRAILING_FIELDS + 1) {
         throw new Error(
             `coex pairing string must have at least 6 comma-separated parts, got ${parts.length}`
@@ -132,13 +134,23 @@ export function parseCoexPairingString(value: string): ParsedCoexPairingString {
     }
     return {
         ref,
-        noisePublicKey: decodeBase64Url(noisePubB64, 'coexPairing.noisePublicKey'),
-        identityPublicKey: decodeBase64Url(identityPubB64, 'coexPairing.identityPublicKey'),
-        advSecretKey: decodeBase64Url(advSecretB64, 'coexPairing.advSecretKey'),
+        noisePublicKey: decodePairingKey(noisePubB64, 'coexPairing.noisePublicKey'),
+        identityPublicKey: decodePairingKey(identityPubB64, 'coexPairing.identityPublicKey'),
+        advSecretKey: decodePairingKey(advSecretB64, 'coexPairing.advSecretKey'),
         platform: WA_COEX_PAIRING_PLATFORM,
         refCert,
-        ...(prefix[1] === undefined ? {} : { onboardingVariant: Number.parseInt(prefix[1], 10) })
+        ...(prefix?.[1] === undefined ? {} : { onboardingVariant: Number.parseInt(prefix[1], 10) })
     }
+}
+
+function decodePairingKey(value: string, field: string): Uint8Array {
+    const key = decodeBase64Url(value, field)
+    assertByteLength(
+        key,
+        PAIRING_KEY_LENGTH,
+        `${field} must be ${PAIRING_KEY_LENGTH} bytes, got ${key.length}`
+    )
+    return key
 }
 
 function parseLoggingContext(

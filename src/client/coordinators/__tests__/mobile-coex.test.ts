@@ -117,6 +117,7 @@ interface HarnessConfig {
     readonly serverDeviceJids?: readonly string[]
     readonly respond?: (context: string, node: BinaryNode) => BinaryNode | undefined
     readonly coex?: WaMobileCoordinatorDeps['coex']
+    readonly reconnect?: () => Promise<void>
 }
 
 interface PeerMessageLog {
@@ -142,12 +143,14 @@ async function createHarness(config: HarnessConfig = {}) {
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
     const saved: CompanionHostEpochState[] = []
     const log: PeerMessageLog = { peerMessages: [], keyShares: [] }
+    const order: string[] = []
     const deps = {
         logger: createNoopLogger(),
         authClient,
         messageDispatch: {
             sendAppStateSyncKeyShare: (deviceJid: string) => {
                 log.keyShares.push(deviceJid)
+                order.push('key share')
                 return Promise.resolve()
             },
             publishProtocolMessageToDevice: (
@@ -155,6 +158,7 @@ async function createHarness(config: HarnessConfig = {}) {
                 message: Proto.Message.IProtocolMessage
             ) => {
                 log.peerMessages.push({ deviceJid, message })
+                order.push('peer message')
                 return Promise.resolve({})
             }
         },
@@ -167,6 +171,7 @@ async function createHarness(config: HarnessConfig = {}) {
         stores,
         queryWithContext: (context: string, node: BinaryNode) => {
             queries.push({ context, node })
+            order.push(context)
             const custom = config.respond?.(context, node)
             if (custom) {
                 return Promise.resolve(custom)
@@ -197,6 +202,14 @@ async function createHarness(config: HarnessConfig = {}) {
             save: (state: CompanionHostEpochState) => void saved.push(state)
         },
         coex: config.coex,
+        waitForPassiveTasks: () => {
+            order.push('passive tasks')
+            return Promise.resolve()
+        },
+        reconnect: () => {
+            order.push('reconnect')
+            return config.reconnect ? config.reconnect() : Promise.resolve()
+        },
         now: () => NOW_MS
     } as unknown as WaMobileCoordinatorDeps
     const coordinator = new WaMobileCoordinator(deps)
@@ -209,6 +222,8 @@ async function createHarness(config: HarnessConfig = {}) {
         incomingHandlers,
         saved,
         log,
+        /** Queries, reconnects and passive-task waits in the order they happened. */
+        order,
         epoch: () => saved.at(-1),
         contexts: () => queries.map((query) => query.context),
         query: (context: string) => queries.filter((entry) => entry.context === context),
@@ -1294,4 +1309,218 @@ test('the hosted device never gets the history bootstrap: NO_HISTORY without con
 
     assert.deepEqual(withConsent.log.peerMessages, [])
     assert.deepEqual(withConsent.log.keyShares, [HOSTED_JID])
+})
+
+function deferred() {
+    let release!: () => void
+    const promise = new Promise<void>((resolve) => {
+        release = resolve
+    })
+    return { promise, release }
+}
+
+async function idle(ms = 20): Promise<void> {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+test('the transition logs in again after the upload and pairs only once the success is in', async () => {
+    const reconnecting = deferred()
+    const harness = await createHarness({ reconnect: () => reconnecting.promise })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+    const { info } = await makeHostedInfo()
+
+    const linking = harness.coordinator.linkHostedDevice(info)
+    await until(() => harness.order.includes('reconnect'))
+    await idle()
+
+    assert.deepEqual(
+        harness.order,
+        ['passive tasks', 'coex.prekeys-upload', 'reconnect'],
+        'nothing else goes out while the login is pending'
+    )
+    assert.equal(harness.coordinator.isHostedAccount(), true, 'the state is final before the login')
+    assert.equal(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore),
+        false,
+        'the new login starts from the rotated identity'
+    )
+
+    reconnecting.release()
+    await linking
+
+    assert.deepEqual(harness.order.slice(0, 5), [
+        'passive tasks',
+        'coex.prekeys-upload',
+        'reconnect',
+        'passive tasks',
+        'companion-host.pair-device'
+    ])
+})
+
+test('a failed hosted pairing logs in again after the rollback upload as well', async () => {
+    const harness = await createHarness({
+        respond: (context) => (context === 'companion-host.pair-device' ? errorIq(419) : undefined)
+    })
+    const { info } = await makeHostedInfo()
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info))
+
+    assert.deepEqual(
+        harness.order.filter((entry) => entry !== 'passive tasks'),
+        [
+            'coex.prekeys-upload',
+            'reconnect',
+            'companion-host.pair-device',
+            'coex.prekeys-upload',
+            'reconnect'
+        ]
+    )
+    assert.deepEqual(harness.order.slice(-2), ['reconnect', 'passive tasks'])
+})
+
+test('disconnecting the Business Platform logs in again once the account is E2EE', async () => {
+    const reconnecting = deferred()
+    const harness = await createHarness({
+        hosted: true,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 1,
+            companions: [record(HOSTED_JID, 1, true)]
+        },
+        reconnect: () => reconnecting.promise
+    })
+
+    const disconnecting = harness.coordinator.disconnectBusinessPlatform()
+    await until(() => harness.order.includes('reconnect'))
+    await idle()
+
+    assert.deepEqual(harness.order, [
+        'passive tasks',
+        'companion-host.remove-all-devices',
+        'coex.prekeys-upload',
+        'reconnect'
+    ])
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+    reconnecting.release()
+    await disconnecting
+    assert.equal(harness.order.at(-1), 'passive tasks')
+})
+
+test('a hosted device the server dropped is unpaired on a new login', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 1,
+            companions: [record(HOSTED_JID, 1, true)]
+        }
+    })
+
+    await harness.incomingHandlers[0]({
+        tag: 'notification',
+        attrs: { type: 'devices', id: 'n1', from: ME_JID },
+        content: [
+            {
+                tag: 'remove',
+                attrs: {},
+                content: [{ tag: 'device', attrs: { jid: HOSTED_JID } }]
+            }
+        ]
+    })
+    await until(() => harness.order.filter((entry) => entry === 'reconnect').length === 1)
+
+    assert.deepEqual(
+        harness.order.filter((entry) => entry !== 'passive tasks'),
+        ['companion-host.remove-all-devices', 'coex.prekeys-upload', 'reconnect']
+    )
+})
+
+test('no login of its own without a transition', async () => {
+    const plain = await createHarness()
+    const { qr } = await makePlainQr()
+    await plain.coordinator.linkCompanion(qr)
+    assert.deepEqual(plain.order, ['companion-host.pair-device'])
+
+    const notHosted = await createHarness()
+    await notHosted.coordinator.disconnectBusinessPlatform()
+    assert.deepEqual(notHosted.order, [])
+
+    const duplicate = await createHarness({
+        hosted: true,
+        epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(HOSTED_JID, 1, true)] }
+    })
+    const { info } = await makeHostedInfo()
+    await assert.rejects(() => duplicate.coordinator.linkHostedDevice(info))
+    assert.deepEqual(duplicate.order, [])
+})
+
+test('a failed login stops the transition before any pairing', async () => {
+    const harness = await createHarness({
+        reconnect: () => Promise.reject(new Error('socket refused'))
+    })
+    const { info } = await makeHostedInfo()
+
+    await assert.rejects(
+        () => harness.coordinator.linkHostedDevice(info),
+        (error: unknown) =>
+            error instanceof WaCoexError &&
+            error.code === 'reconnect_failed' &&
+            /socket refused/.test(error.message)
+    )
+
+    assert.equal(harness.order.includes('companion-host.pair-device'), false)
+    assert.ok(harness.emitted.some(([event]) => event === 'companion_host_error'))
+})
+
+test('the hosted device is provisioned on the new login, never before it', async () => {
+    const harness = await createHarness()
+    const { info } = await makeHostedInfo()
+
+    await harness.coordinator.linkHostedDevice(info)
+    await until(() => harness.log.keyShares.length > 0)
+
+    const reconnect = harness.order.indexOf('reconnect')
+    const pairing = harness.order.indexOf('companion-host.pair-device')
+    assert.equal(harness.order.filter((entry) => entry === 'reconnect').length, 1)
+    assert.ok(reconnect >= 0 && pairing > reconnect)
+    assert.ok(harness.order.indexOf('peer message') > pairing)
+    assert.ok(harness.order.indexOf('key share') > harness.order.indexOf('peer message'))
+})
+
+test('a failed pairing never reaches the provisioning', async () => {
+    const harness = await createHarness({
+        respond: (context) => (context === 'companion-host.pair-device' ? errorIq(419) : undefined)
+    })
+    const { info } = await makeHostedInfo()
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info))
+    await idle(50)
+
+    assert.equal(harness.order.includes('peer message'), false)
+    assert.equal(harness.order.includes('key share'), false)
+})
+
+test('connectBusinessPlatform parses the bare pairing string the Graph answers', async () => {
+    const { info } = await makeHostedInfo(`2@${'Zz9_'.repeat(25)}`)
+    const bare = [
+        info.ref,
+        bytesToBase64(info.noisePublicKey),
+        bytesToBase64(info.identityPublicKey),
+        bytesToBase64(info.advSecretKey),
+        'j',
+        'dW51c2Vk'
+    ].join(',')
+    const graph = fakeGraph(info, { pairingInfo: [bare] })
+    const harness = await createHarness({ coex: { graph: graph.platform.graph } })
+
+    const linked = await harness.coordinator.connectBusinessPlatform(CHALLENGE)
+
+    assert.equal(linked.hosted, true)
+    const children = pairDeviceChildren(harness.query('companion-host.pair-device')[0].node)
+    assert.equal(children.find((child) => child.tag === 'ref')?.content, info.ref)
+    assert.equal(children.at(-1)?.content, 'dW51c2Vk')
+    assert.deepEqual(
+        graph.calls.map((call) => call.kind),
+        ['setup', 'process', 'report']
+    )
 })

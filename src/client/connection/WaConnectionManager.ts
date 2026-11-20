@@ -23,6 +23,17 @@ interface WaConnectionManagerOptions {
     readonly onPostPairReconnected: () => void
 }
 
+interface LoginSuccessWait {
+    readonly wait: Promise<void>
+    readonly cancel: () => void
+}
+
+interface LoginSuccessWaiter {
+    readonly resolve: () => void
+    readonly reject: (error: Error) => void
+    readonly timer: ReturnType<typeof setTimeout>
+}
+
 export class WaConnectionManager {
     private readonly logger: Logger
     private readonly options: Readonly<WaClientOptions>
@@ -43,6 +54,7 @@ export class WaConnectionManager {
     private pendingComms: WaComms | null
     private lifecycleGeneration: number
     private lifecycleQueue: Promise<void>
+    private readonly loginSuccessWaiters = new Set<LoginSuccessWaiter>()
 
     public constructor(options: WaConnectionManagerOptions) {
         this.logger = options.logger
@@ -120,7 +132,29 @@ export class WaConnectionManager {
         return this.pairingReconnectPromise !== null
     }
 
+    /**
+     * Replaces the socket with a fresh login under the current credentials and resolves once
+     * the server's `success` for it is in. No connection events are emitted.
+     *
+     * @throws when there is no active connection, the login fails, or no `success` arrives
+     * in time.
+     */
+    public async restartComms(): Promise<void> {
+        const loggedIn = await this.runLifecycleOperation(() => this.restartCommsInternal())
+        await loggedIn.wait
+    }
+
+    /** Called when the `success` stanza that closes a login is received. */
+    public markLoginSuccess(): void {
+        for (const waiter of this.loginSuccessWaiters) {
+            clearTimeout(waiter.timer)
+            waiter.resolve()
+        }
+        this.loginSuccessWaiters.clear()
+    }
+
     public async disconnect(): Promise<void> {
+        this.rejectLoginSuccessWaiters(new Error('client disconnected'))
         this.clearPairRestartTimer()
         const lifecycleGeneration = this.nextLifecycleGeneration()
         this.invalidatePendingComms('failed to stop pending comms during disconnect')
@@ -284,16 +318,104 @@ export class WaConnectionManager {
         this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
 
         this.logger.info('pairing completed, restarting comms as registered')
-        this.keepAlive.stop()
-        this.nodeOrchestrator.clearPending(new Error('restarting comms after pairing'))
-        this.clearCommsBinding(currentComms)
-        await this.stopCommsQuietly(currentComms, 'failed to stop pre-registration comms')
-        this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
-
-        await this.startCommsWithCredentials(credentials, frameHandler, lifecycleGeneration)
-        this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
+        await this.replaceComms({
+            currentComms,
+            credentials,
+            frameHandler,
+            lifecycleGeneration,
+            context: 'pairing reconnect',
+            stopWarning: 'failed to stop pre-registration comms',
+            pendingError: 'restarting comms after pairing'
+        })
 
         this.onPostPairReconnected()
+    }
+
+    /** Swaps the socket and returns the wait for its `success`, armed before the new login starts. */
+    private async restartCommsInternal(): Promise<LoginSuccessWait> {
+        const frameHandler = this.frameHandler
+        const currentComms = this.comms
+        const credentials = this.authClient.getCurrentCredentials()
+        if (!frameHandler || !currentComms || !credentials?.meJid) {
+            throw new Error('comms restart requires an active, registered connection')
+        }
+
+        const lifecycleGeneration = this.nextLifecycleGeneration()
+        this.logger.info('restarting comms with a fresh login')
+        const loggedIn = this.waitForLoginSuccess(
+            this.options.iqTimeoutMs ?? WA_DEFAULTS.IQ_TIMEOUT_MS
+        )
+        loggedIn.wait.catch(() => undefined)
+        try {
+            await this.replaceComms({
+                currentComms,
+                credentials,
+                frameHandler,
+                lifecycleGeneration,
+                context: 'comms restart',
+                stopWarning: 'failed to stop comms before restart',
+                pendingError: 'restarting comms with a fresh login'
+            })
+        } catch (error) {
+            loggedIn.cancel()
+            throw error
+        }
+        return loggedIn
+    }
+
+    private async replaceComms(input: {
+        readonly currentComms: WaComms
+        readonly credentials: WaAuthCredentials
+        readonly frameHandler: (frame: Uint8Array) => Promise<void>
+        readonly lifecycleGeneration: number
+        readonly context: string
+        readonly stopWarning: string
+        readonly pendingError: string
+    }): Promise<void> {
+        const { currentComms, lifecycleGeneration, context } = input
+        this.keepAlive.stop()
+        this.nodeOrchestrator.clearPending(new Error(input.pendingError))
+        this.clearCommsBinding(currentComms)
+        await this.stopCommsQuietly(currentComms, input.stopWarning)
+        this.assertLifecycleCurrent(lifecycleGeneration, context)
+
+        await this.startCommsWithCredentials(
+            input.credentials,
+            input.frameHandler,
+            lifecycleGeneration
+        )
+        this.assertLifecycleCurrent(lifecycleGeneration, context)
+    }
+
+    private waitForLoginSuccess(timeoutMs: number): LoginSuccessWait {
+        let waiter: LoginSuccessWaiter | null = null
+        const wait = new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(() => {
+                if (waiter) {
+                    this.loginSuccessWaiters.delete(waiter)
+                }
+                reject(new Error(`login success not received after ${timeoutMs}ms`))
+            }, timeoutMs)
+            waiter = { resolve, reject, timer }
+            this.loginSuccessWaiters.add(waiter)
+        })
+        return {
+            wait,
+            cancel: () => {
+                if (waiter) {
+                    clearTimeout(waiter.timer)
+                    this.loginSuccessWaiters.delete(waiter)
+                }
+            }
+        }
+    }
+
+    private rejectLoginSuccessWaiters(error: Error): void {
+        for (const waiter of this.loginSuccessWaiters) {
+            clearTimeout(waiter.timer)
+            waiter.reject(error)
+        }
+        this.loginSuccessWaiters.clear()
     }
 
     private async disconnectInternal(lifecycleGeneration: number): Promise<void> {

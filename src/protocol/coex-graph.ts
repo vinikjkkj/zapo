@@ -3,6 +3,7 @@ export const WA_COEX_SMB_IQ = Object.freeze({
     XMLNS: 'fb:thrift_iq',
     SMAX_ID_NONCE_REQUEST: '118',
     SMAX_ID_ACCESS_TOKEN: '104',
+    NONCE_REQUEST_ACCEPTED_STATUS: 'Success',
     NONCE_MIN_LENGTH: 4,
     NONCE_MAX_LENGTH: 64
 } as const)
@@ -10,6 +11,7 @@ export const WA_COEX_SMB_IQ = Object.freeze({
 export const WA_COEX_SMB_NODE_TAGS = Object.freeze({
     AD_ACCOUNT_NONCE: 'wa_ad_account_nonce',
     RECOVERY_NONCE: 'recovery_nonce',
+    RESULT: 'result',
     PARAMETERS: 'parameters',
     CODE: 'code',
     BUSINESS_PERSON: 'business_person',

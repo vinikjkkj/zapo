@@ -162,11 +162,47 @@ test('parseCoexPairingString keeps commas inside the ref', () => {
     assert.ok(uint8Equal(parsed.noisePublicKey, PUB))
 })
 
+const MEASURED_REF = `2@${'Zz9_'.repeat(25)}`
+const MEASURED_REF_CERT = 'dW51c2Vk'
+
+test('parseCoexPairingString parses the bare string the Graph answers, without a prefix', () => {
+    const bare = pairingString('', MEASURED_REF, 'j', MEASURED_REF_CERT)
+    assert.equal(MEASURED_REF.length, 102)
+    assert.equal(bare.split(',').length, 6)
+
+    const parsed = parseCoexPairingString(bare)
+
+    assert.equal(parsed.ref, MEASURED_REF)
+    assert.ok(uint8Equal(parsed.noisePublicKey, PUB))
+    assert.ok(uint8Equal(parsed.identityPublicKey, IDENTITY))
+    assert.ok(uint8Equal(parsed.advSecretKey, ADV))
+    assert.equal(parsed.platform, 'j')
+    assert.equal(parsed.refCert, MEASURED_REF_CERT)
+    assert.equal(parsed.onboardingVariant, undefined)
+})
+
+test('the bare and the CAPI_ forms of one string parse to the same pairing', () => {
+    const bare = parseCoexPairingString(pairingString('', MEASURED_REF, 'j', MEASURED_REF_CERT))
+    const prefixed = parseCoexPairingString(
+        pairingString('CAPI_', MEASURED_REF, 'j', MEASURED_REF_CERT)
+    )
+    assert.deepEqual(bare, prefixed)
+})
+
+test('parseCoexPairingString keeps commas inside the ref of a bare string', () => {
+    const parsed = parseCoexPairingString(pairingString('', '2@part1,part2,part3'))
+    assert.equal(parsed.ref, '2@part1,part2,part3')
+    assert.ok(uint8Equal(parsed.advSecretKey, ADV))
+})
+
 test('parseCoexPairingString validates prefix, shape and fields', () => {
-    assert.throws(() => parseCoexPairingString(pairingString('XAPI_', 'r')), /start with CAPI_/)
-    assert.throws(() => parseCoexPairingString(pairingString('CAPI-x_', 'r')), /start with CAPI_/)
+    assert.throws(() => parseCoexPairingString(pairingString('CAPI-x_', 'r')), /prefix must be/)
+    assert.throws(() => parseCoexPairingString(pairingString('CAPI', 'r')), /prefix must be/)
     assert.throws(() => parseCoexPairingString('CAPI_a,b,c,d,e'), /at least 6/)
+    assert.throws(() => parseCoexPairingString('2@ref,a,b,c,j'), /at least 6/)
+    assert.throws(() => parseCoexPairingString(''), /at least 6/)
     assert.throws(() => parseCoexPairingString(pairingString('CAPI_', '')), /empty ref/)
+    assert.throws(() => parseCoexPairingString(pairingString('', '')), /empty ref/)
     assert.throws(
         () => parseCoexPairingString(pairingString('CAPI_', 'r', 'k')),
         /platform must be j/
@@ -176,8 +212,33 @@ test('parseCoexPairingString validates prefix, shape and fields', () => {
         /empty refCert/
     )
     assert.throws(
+        () => parseCoexPairingString(pairingString('', 'r', 'k', MEASURED_REF_CERT)),
+        /platform must be j/
+    )
+    assert.throws(() => parseCoexPairingString(pairingString('', 'r', 'j', '')), /empty refCert/)
+    assert.throws(
         () => parseCoexPairingString('CAPI_r,,AAAA,AAAA,j,cert'),
         /coexPairing.noisePublicKey/
     )
     assert.throws(() => parseCoexPairingString('CAPI_r,AAAA,AAAA,@@@@,j,cert'))
+})
+
+test('parseCoexPairingString requires 32-byte keys in both forms', () => {
+    const short = bytesToBase64(PUB.subarray(0, 31))
+    const long = bytesToBase64(new Uint8Array(33))
+    const key = bytesToBase64(PUB)
+    for (const prefix of ['', 'CAPI_']) {
+        assert.throws(
+            () => parseCoexPairingString(`${prefix}2@r,${short},${key},${key},j,cert`),
+            /noisePublicKey must be 32 bytes, got 31/
+        )
+        assert.throws(
+            () => parseCoexPairingString(`${prefix}2@r,${key},${long},${key},j,cert`),
+            /identityPublicKey must be 32 bytes, got 33/
+        )
+        assert.throws(
+            () => parseCoexPairingString(`${prefix}2@r,${key},${key},${short},j,cert`),
+            /advSecretKey must be 32 bytes, got 31/
+        )
+    }
 })

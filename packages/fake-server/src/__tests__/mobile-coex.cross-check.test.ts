@@ -13,13 +13,18 @@ import {
 import { toRawPubKey, X25519 } from 'zapo-js/crypto'
 import {
     ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE,
+    buildPreKeyUploadIq,
     computeAdvIdentityHmac,
+    generatePreKeyPair,
+    generateRegistrationInfo,
+    generateSignedPreKey,
     verifyDeviceIdentityAccountSignature,
     verifyKeyIndexListSignature
 } from 'zapo-js/signal'
 import { bytesToBase64, concatBytes, uint8Equal } from 'zapo-js/util'
 
 import { FakeWaServer } from '../api/FakeWaServer'
+import type { WaFakeConnectionPipeline } from '../infra/WaFakeConnectionPipeline'
 import { buildIqError } from '../protocol/iq/router'
 
 import { createZapoMobileClient } from './helpers/zapo-mobile-client'
@@ -137,6 +142,46 @@ function identityPublicKey(client: WaClient): Uint8Array {
 
 function transitionUploads(server: FakeWaServer) {
     return server.capturedPreKeyUploadsSnapshot().filter((upload) => upload.transition)
+}
+
+/**
+ * Records every login the server authenticates and the connection that carried each of the
+ * stanzas that matter to a coexistence transition.
+ */
+function trackConnections(server: FakeWaServer) {
+    const pipelines: WaFakeConnectionPipeline[] = []
+    const arrivals: Array<{ readonly kind: string; readonly connection: unknown }> = []
+    server.onAuthenticatedPipeline((pipeline) => {
+        pipelines.push(pipeline)
+    })
+    server.registerIqHandler({ xmlns: 'encrypt', type: 'set' }, (iq, context) => {
+        const op = Array.isArray(iq.content) ? iq.content.find((child) => child.tag === 'op') : null
+        arrivals.push({
+            kind: `upload:${op?.attrs.reason ?? 'plain'}`,
+            connection: context?.connection
+        })
+        return null
+    })
+    server.registerIqHandler(
+        { xmlns: 'md', type: 'set', childTag: 'pair-device' },
+        (iq, context) => {
+            arrivals.push({ kind: 'pair-device', connection: context?.connection })
+            return null
+        }
+    )
+    return {
+        pipelines,
+        connectionOf: (kind: string) =>
+            arrivals.find((arrival) => arrival.kind === kind)?.connection
+    }
+}
+
+/** A message the server acks on a healthy connection and ignores on a stale one. */
+function probeMessage(primary: WaClient, timeoutMs = 3_000) {
+    return primary.lowlevel.query(
+        { tag: 'message', attrs: { to: `${PHONE}9@s.whatsapp.net`, type: 'text' } },
+        timeoutMs
+    )
 }
 
 async function until(condition: () => boolean, timeoutMs = 10_000): Promise<void> {
@@ -335,21 +380,30 @@ test('the server dropping the hosted device from account_sync unpairs the accoun
         phoneNumber: PHONE
     })
 
+    const seen = trackConnections(server)
+
     try {
         await primary.connect()
-        const pipeline = await server.waitForAuthenticatedPipeline(5_000)
+        await until(() => seen.pipelines.length === 1)
         await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
         const hostedIdentity = identityPublicKey(primary)
-        const uploadsBefore = server.capturedPreKeyUploadsSnapshot().length
+        assert.equal(seen.pipelines.length, 2, 'the hosted transition logged in again')
 
-        await server.pushAccountSyncDevices(pipeline, {
+        await server.pushAccountSyncDevices(seen.pipelines[1], {
             devices: [{ deviceJid: `${PHONE}@s.whatsapp.net`, keyIndex: 0 }]
         })
         await until(() => !primary.mobile.isHostedAccount())
+        await until(() => seen.pipelines.length === 3)
 
         assert.equal(uint8Equal(identityPublicKey(primary), hostedIdentity), false)
-        assert.equal(server.capturedPreKeyUploadsSnapshot().length, uploadsBefore + 1)
+        const learned = server.capturedPreKeyUploadsSnapshot().at(-1)!.identityKey
+        assert.ok(
+            uint8Equal(learned, identityPublicKey(primary)),
+            'the server learned the identity'
+        )
+        await until(() => !seen.pipelines[1].isAuthenticated())
         assert.deepEqual(await primary.mobile.listCompanions(), [])
+        assert.equal((await probeMessage(primary)).tag, 'ack', 'the unpairing login acks')
     } finally {
         await primary.disconnect().catch(() => undefined)
         await server.stop()
@@ -508,6 +562,176 @@ test('connectBusinessPlatform goes through the SMB token of the session when no 
         assert.equal(primary.mobile.isHostedAccount(), false)
         assert.deepEqual(await primary.mobile.listCoexProducts(), [])
         assert.equal(transitionUploads(server).length, 0)
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('after the identity rotation the primary logs in again and pairs on the new connection', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const seen = trackConnections(server)
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-relogin',
+        phoneNumber: PHONE
+    })
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        assert.equal((await probeMessage(primary)).tag, 'ack', 'a healthy connection acks')
+
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+
+        assert.equal(seen.pipelines.length, 2)
+        const [stale, fresh] = seen.pipelines
+        assert.equal(seen.connectionOf('upload:hosted_transition'), stale)
+        assert.equal(seen.connectionOf('pair-device'), fresh, 'nothing but the login goes after')
+        await until(() => !stale.isAuthenticated())
+        assert.equal(fresh.isAuthenticated(), true)
+        assert.equal((await probeMessage(primary)).tag, 'ack', 'the new connection acks')
+        assert.equal(primary.mobile.isHostedAccount(), true)
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('a rolled back pairing logs in again after each rotation', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const seen = trackConnections(server)
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-relogin-rollback',
+        phoneNumber: PHONE
+    })
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        const { info } = await hostedPairing(server, { refCert: 'not-the-certificate' })
+
+        await assert.rejects(
+            () => primary.mobile.linkHostedDevice(info),
+            (error: unknown) => error instanceof WaCoexError
+        )
+
+        assert.equal(seen.pipelines.length, 3)
+        const [first, second, third] = seen.pipelines
+        assert.equal(seen.connectionOf('upload:hosted_transition'), first)
+        assert.equal(seen.connectionOf('pair-device'), second)
+        assert.equal(seen.connectionOf('upload:e2ee_transition'), second)
+        assert.equal(third.isAuthenticated(), true)
+        assert.equal((await probeMessage(primary)).tag, 'ack')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('disconnecting the Business Platform logs in again once the account is E2EE', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const seen = trackConnections(server)
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-relogin-disconnect',
+        phoneNumber: PHONE
+    })
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+        assert.equal(seen.pipelines.length, 2)
+        server.companionHost.setRemovalCoexToken('removal-token')
+
+        await primary.mobile.disconnectBusinessPlatform()
+
+        assert.equal(seen.pipelines.length, 3)
+        assert.equal(seen.connectionOf('upload:e2ee_transition'), seen.pipelines[1])
+        assert.equal(primary.mobile.isHostedAccount(), false)
+        assert.equal((await probeMessage(primary)).tag, 'ack')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('the hosted device is provisioned once, on the connection that paired it', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const simulated = simulatedGraph(server)
+    const seen = trackConnections(server)
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-relogin-provision',
+        phoneNumber: PHONE,
+        companionHost: { coex: { graph: simulated.graph } }
+    })
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        const delivery = observeHostedDelivery(primary)
+
+        await primary.mobile.connectBusinessPlatform(providerQr(3, 'provider-session'), {
+            shareHistory: false
+        })
+        await until(() => delivery.keyShares.length > 0)
+        await new Promise((resolve) => setTimeout(resolve, 100))
+
+        assert.equal(
+            seen.pipelines.length,
+            2,
+            'one login for the transition, none for provisioning'
+        )
+        assert.deepEqual(delivery.keyShares, [HOSTED_JID])
+        assert.deepEqual(delivery.history, [
+            { deviceJid: HOSTED_JID, syncType: proto.Message.HistorySyncType.NO_HISTORY }
+        ])
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('the server stops acking messages on the connection whose identity was rotated', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-stale-socket',
+        phoneNumber: PHONE
+    })
+
+    try {
+        await primary.connect()
+        await server.waitForAuthenticatedPipeline(5_000)
+        const credentials = primary.auth.getCurrentCredentials()!
+        const preKeys = [await generatePreKeyPair(9_000)]
+        const sameIdentity = buildPreKeyUploadIq(
+            credentials.registrationInfo,
+            credentials.signedPreKey,
+            preKeys
+        )
+        const rotated = await generateRegistrationInfo()
+        const rotatedUpload = buildPreKeyUploadIq(
+            rotated,
+            await generateSignedPreKey(1, rotated.identityKeyPair.privKey),
+            preKeys
+        )
+        assert.equal((await probeMessage(primary)).tag, 'ack')
+
+        await primary.lowlevel.query(sameIdentity, 3_000)
+        assert.equal((await probeMessage(primary)).tag, 'ack', 'a re-upload is no rotation')
+
+        const uploaded = await primary.lowlevel.query(rotatedUpload, 3_000)
+
+        assert.equal(uploaded.attrs.type, 'result')
+        await assert.rejects(() => probeMessage(primary, 300), /query timeout/)
+        const iq = await primary.lowlevel.query(
+            {
+                tag: 'iq',
+                attrs: { xmlns: 'passive', type: 'set', to: 's.whatsapp.net' },
+                content: [{ tag: 'active', attrs: {} }]
+            },
+            3_000
+        )
+        assert.equal(iq.attrs.type, 'result', 'IQs keep working on that connection')
     } finally {
         await primary.disconnect().catch(() => undefined)
         await server.stop()

@@ -77,7 +77,7 @@ function createRouterWithDefaults(overrides: Partial<IqHandlerDeps> = {}): WaFak
         notifyDirtyBitsClear: () => undefined,
         notifyPrivacySet: () => undefined,
         notifyBlocklistChange: () => undefined,
-        capturePreKeyBundle: () => undefined,
+        capturePreKeyBundle: () => false,
         countServerPreKeys: () => 0,
         consumeOutboundAppStatePatches: async () => undefined,
         appStateCollectionProviders: new Map(),

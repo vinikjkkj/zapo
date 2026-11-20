@@ -29,7 +29,7 @@ export interface WaCoexProcessAuthChallengeInput {
 }
 
 export interface WaCoexProcessAuthChallengeResult {
-    /** Hosted pairing strings (`CAPI_...`); see `parseCoexPairingString`. */
+    /** Hosted pairing strings, bare or `CAPI_`-prefixed; see `parseCoexPairingString`. */
     readonly companionPairingInfo: readonly string[]
     readonly isCritical: boolean
 }

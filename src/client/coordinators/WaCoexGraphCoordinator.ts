@@ -12,6 +12,7 @@ import {
 } from '@client/coex/graph-operations'
 import { buildInboundAck, sendSafeAck } from '@client/events/incoming'
 import {
+    isSmbNonceRequestAccepted,
     parseSmbNonceNotification,
     parseSmbRecoveryNonceBulletin,
     parseSmbSessionResult,
@@ -19,7 +20,7 @@ import {
 } from '@client/events/smb-token'
 import type { WaClientPluginContext } from '@client/plugins/types'
 import type { WaClientDependencies } from '@client/WaClientFactory'
-import { LOG_LEVEL_PRIORITY, type Logger } from '@infra/log/types'
+import type { Logger } from '@infra/log/types'
 import { WA_COEX_GRAPH_DOC_IDS } from '@protocol/coex-graph'
 import { toUserJid } from '@protocol/jid'
 import { WA_IQ_TYPES, WA_NODE_TAGS } from '@protocol/nodes'
@@ -221,10 +222,11 @@ export class WaCoexGraphCoordinator {
                 'coex.smb-nonce-request',
                 buildSmbNonceRequestIq({ selfJid })
             )
-            if (LOG_LEVEL_PRIORITY[this.logger.level] <= LOG_LEVEL_PRIORITY.debug) {
-                this.logger.debug('smb nonce request accepted', {
-                    xml: formatBinaryNodeAsXml(accepted)
-                })
+            if (!isSmbNonceRequestAccepted(accepted)) {
+                throw new WaCoexSmbTokenError(
+                    'invalid_response',
+                    `nonce request not accepted: ${formatBinaryNodeAsXml(accepted)}`
+                )
             }
             waiter.arm()
             const nonce = await waiter.promise

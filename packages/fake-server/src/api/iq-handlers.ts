@@ -94,7 +94,8 @@ export interface IqHandlerDeps {
     notifyDirtyBitsClear(op: CapturedDirtyBitsClear): void
     notifyPrivacySet(change: CapturedPrivacySet): void
     notifyBlocklistChange(change: CapturedBlocklistChange): void
-    capturePreKeyBundle(bundle: ClientPreKeyBundle): void
+    /** Returns `true` when the upload replaced the account's identity key. */
+    capturePreKeyBundle(bundle: ClientPreKeyBundle): boolean
     countServerPreKeys(): number
     consumeOutboundAppStatePatches(iq: BinaryNode): Promise<void>
     readonly appStateCollectionProviders: ReadonlyMap<
@@ -209,10 +210,12 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
     router.register({
         label: 'prekey-upload',
         matcher: { xmlns: 'encrypt', type: 'set' },
-        respond: (iq) => {
+        respond: (iq, context) => {
             try {
                 const bundle = parsePreKeyUploadIq(iq)
-                deps.capturePreKeyBundle(bundle)
+                if (deps.capturePreKeyBundle(bundle)) {
+                    context?.connection.markIdentityRotated?.()
+                }
             } catch {
                 /* ignore */
             }

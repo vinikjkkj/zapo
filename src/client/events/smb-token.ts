@@ -1,4 +1,8 @@
-import { WA_COEX_SMB_NODE_TAGS, WA_COEX_SMB_RECOVERY_NONCE_USE_CASE } from '@protocol/coex-graph'
+import {
+    WA_COEX_SMB_IQ,
+    WA_COEX_SMB_NODE_TAGS,
+    WA_COEX_SMB_RECOVERY_NONCE_USE_CASE
+} from '@protocol/coex-graph'
 import { WA_NODE_TAGS } from '@protocol/nodes'
 import { WA_NOTIFICATION_TYPES } from '@protocol/notification'
 import { findNodeChild, getFirstNodeChild, getNodeTextContent } from '@transport/node/helpers'
@@ -14,6 +18,12 @@ export interface WaSmbSession {
     readonly businessPersonId: string
     readonly accessToken: string
     readonly sessionCookies: string
+}
+
+/** True when the nonce request answer is `<result status="Success"/>`. */
+export function isSmbNonceRequestAccepted(node: BinaryNode): boolean {
+    const result = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.RESULT)
+    return result?.attrs.status === WA_COEX_SMB_IQ.NONCE_REQUEST_ACCEPTED_STATUS
 }
 
 /**

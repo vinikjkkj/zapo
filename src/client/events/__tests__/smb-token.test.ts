@@ -2,11 +2,29 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    isSmbNonceRequestAccepted,
     parseSmbNonceNotification,
     parseSmbRecoveryNonceBulletin,
     parseSmbSessionResult
 } from '@client/events/smb-token'
 import type { BinaryNode } from '@transport/types'
+
+test('isSmbNonceRequestAccepted requires <result status="Success"/>', () => {
+    const answer = (content?: BinaryNode[]): BinaryNode => ({
+        tag: 'iq',
+        attrs: { type: 'result' },
+        ...(content ? { content } : {})
+    })
+    assert.equal(
+        isSmbNonceRequestAccepted(answer([{ tag: 'result', attrs: { status: 'Success' } }])),
+        true
+    )
+    assert.equal(
+        isSmbNonceRequestAccepted(answer([{ tag: 'result', attrs: { status: 'Failure' } }])),
+        false
+    )
+    assert.equal(isSmbNonceRequestAccepted(answer()), false)
+})
 
 function businessNotification(children: readonly BinaryNode[], type = 'business'): BinaryNode {
     return {

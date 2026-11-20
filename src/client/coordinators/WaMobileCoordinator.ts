@@ -188,6 +188,8 @@ export interface WaMobileCoordinatorDeps {
     readonly coex?: WaCoexPlatformOptions
     /** Resolves once the post-connect tasks are done; a coex transition waits on it. */
     readonly waitForPassiveTasks?: () => Promise<void>
+    /** Restarts the socket with a fresh login, resolving once the server's `success` is in. */
+    readonly reconnect?: () => Promise<void>
     /** History a hosted device may ask for; yields nothing when omitted. */
     readonly coexHistorySource?: WaCoexHistorySource
     /** Uploads a history chunk too large to ride inline; without it such a chunk fails to send. */
@@ -256,6 +258,7 @@ export class WaMobileCoordinator {
             queryWithContext: deps.queryWithContext,
             platform: deps.coex,
             waitForPassiveTasks: deps.waitForPassiveTasks,
+            reconnect: deps.reconnect,
             host: {
                 hasCompanionDevices: () => this.hasCompanionDevices(),
                 hasHostedDevice: () => this.hasHostedDevice(),
@@ -497,7 +500,8 @@ export class WaMobileCoordinator {
     /**
      * Links the number to the Cloud API as a hosted device from the provider's pairing
      * string. An `E2EE` account transitions to `HOSTED` first, and a failed pairing rolls it
-     * back. Use {@link connectBusinessPlatform} to start from the provider's QR.
+     * back; the socket logs in again after each transition, without connection events. Use
+     * {@link connectBusinessPlatform} to start from the provider's QR.
      *
      * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already
      * linked, or the typed code of the server's `pair-device` error.
@@ -527,8 +531,8 @@ export class WaMobileCoordinator {
 
     /**
      * Disconnects the Business Platform: rotates the Signal identity, logs out every companion
-     * (the hosted device included) and flags the account `E2EE` again. A no-op when the account
-     * is not hosted.
+     * (the hosted device included) and flags the account `E2EE` again, then logs the socket in
+     * again. A no-op when the account is not hosted.
      */
     async disconnectBusinessPlatform(): Promise<void> {
         await this.runCoexOperation('disconnect business platform', () =>
