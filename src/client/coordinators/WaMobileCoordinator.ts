@@ -504,7 +504,8 @@ export class WaMobileCoordinator {
      * {@link connectBusinessPlatform} to start from the provider's QR.
      *
      * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already
-     * linked, or the typed code of the server's `pair-device` error.
+     * linked, `identity_diverged` when the prekey upload that follows the identity rotation kept
+     * failing, or the typed code of the server's `pair-device` error.
      */
     async linkHostedDevice(info: ParsedCoexPairingString): Promise<LinkCompanionResult> {
         return this.runCoexOperation('link hosted device', () => this.coex.linkHosted(info))
@@ -517,8 +518,8 @@ export class WaMobileCoordinator {
      * in {@link linkHostedDevice}, and reports the outcome. A failed flow reverts its consent.
      * The Meta calls use this session's SMB token unless `options.graph` replaces them.
      *
-     * @throws {WaCoexError} `graph_not_configured`, `missing_pairing_info`, or the typed code of
-     * the server's `pair-device` error.
+     * @throws {WaCoexError} `graph_not_configured`, `missing_pairing_info`, `identity_diverged`
+     * (see {@link linkHostedDevice}), or the typed code of the server's `pair-device` error.
      */
     async connectBusinessPlatform(
         source: string | WaCoexAuthChallenge,
@@ -533,6 +534,10 @@ export class WaMobileCoordinator {
      * Disconnects the Business Platform: rotates the Signal identity, logs out every companion
      * (the hosted device included) and flags the account `E2EE` again, then logs the socket in
      * again. A no-op when the account is not hosted.
+     *
+     * @throws {WaCoexError} `identity_diverged` when the prekey upload that follows the rotation
+     * kept failing: the local identity is then new while the server still holds the old one, the
+     * account stays flagged `HOSTED`, and calling this again runs the unpairing once more.
      */
     async disconnectBusinessPlatform(): Promise<void> {
         await this.runCoexOperation('disconnect business platform', () =>
@@ -633,15 +638,24 @@ export class WaMobileCoordinator {
     }
 
     /**
+     * Keeps the `coex_token` a notification carries (`devices` > `coex_token` on an
+     * `account_sync`, or inside the action child of a `devices` one). It runs before the
+     * reconcile that may start the unpairing, which needs the token for its upload.
+     */
+    private noteCoexToken(node: BinaryNode): void {
+        const coexToken = parseCoexToken(node)
+        if (coexToken) {
+            this.coex.noteCoexToken(coexToken)
+        }
+    }
+
+    /**
      * Reads a `devices` notification: keeps the `coex_token` it may carry, and
      * treats the removal of the account's own hosted device as the server ending
      * the coexistence.
      */
     private handleDevicesNotification(node: BinaryNode): void {
-        const coexToken = parseCoexToken(node)
-        if (coexToken) {
-            this.coex.noteCoexToken(coexToken)
-        }
+        this.noteCoexToken(node)
         const parsed = parseDeviceNotification(node)
         if (
             !parsed ||
@@ -1054,6 +1068,7 @@ export class WaMobileCoordinator {
 
     private handleNotification(node: BinaryNode): Promise<boolean> {
         if (node.attrs.type === 'account_sync') {
+            this.noteCoexToken(node)
             this.updateAccountKeyIndexes(node)
             void this.reconcileFromAccountSync(node).catch((error) => {
                 this.logger.debug('companion reconcile on account_sync failed', {

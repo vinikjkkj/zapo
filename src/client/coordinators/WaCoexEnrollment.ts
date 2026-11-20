@@ -34,10 +34,13 @@ import {
     generateSignedPreKey
 } from '@signal/registration/keygen'
 import type { WaStoreSession } from '@store/types'
+import type { BinaryNode } from '@transport/types'
+import { delay } from '@util/async'
 import { toError } from '@util/primitives'
 
 const COEX_IQ_TIMEOUT_MS = 32_000
 const ENROLLMENT_LOCK_KEY = 'coex-enrollment'
+const DEFAULT_PREKEY_UPLOAD_RETRY: WaCoexPrekeyUploadRetry = { attempts: 5, delayMs: 1_000 }
 
 /** Why a hosted account goes back to `E2EE`. */
 export type WaCoexUnpairReason = 'user_initiated' | 'server_initiated' | 'pair_request_failure'
@@ -78,12 +81,20 @@ export interface WaCoexGraphClient {
     reportPairingStatus(input: WaCoexPairingStatusCallbackInput): Promise<WaCoexGraphData>
 }
 
-/** Graph client plus the decoder of the pairing string it returns. */
+/** How often the prekey upload that follows an identity rotation is tried, and the wait between tries. */
+export interface WaCoexPrekeyUploadRetry {
+    readonly attempts: number
+    readonly delayMs: number
+}
+
+/** Graph client, the decoder of the pairing string it returns, and the upload retry policy. */
 export interface WaCoexPlatformOptions {
     /** Defaults to the client's SMB-token Graph coordinator. */
     readonly graph?: WaCoexGraphClient
     /** Defaults to {@link parseCoexPairingString}. */
     readonly parsePairingInfo?: (pairingInfo: string) => ParsedCoexPairingString
+    /** Defaults to 5 attempts, 1 s apart, the app's own policy. */
+    readonly prekeyUploadRetry?: WaCoexPrekeyUploadRetry
 }
 
 /** Options of `connectBusinessPlatform`. */
@@ -145,6 +156,7 @@ export class WaCoexEnrollment {
     private readonly platform: WaCoexPlatformOptions
     private readonly waitForPassiveTasks: () => Promise<void>
     private readonly reconnect: () => Promise<void>
+    private readonly uploadRetry: WaCoexPrekeyUploadRetry
     private readonly lock = new StoreLock()
     private running = 0
     private coexToken: string | null = null
@@ -158,6 +170,7 @@ export class WaCoexEnrollment {
         this.platform = deps.platform ?? {}
         this.waitForPassiveTasks = deps.waitForPassiveTasks ?? (() => Promise.resolve())
         this.reconnect = deps.reconnect ?? (() => Promise.resolve())
+        this.uploadRetry = this.platform.prekeyUploadRetry ?? DEFAULT_PREKEY_UPLOAD_RETRY
     }
 
     /** `true` while a transition or hosted pairing is in flight. */
@@ -165,7 +178,7 @@ export class WaCoexEnrollment {
         return this.running > 0
     }
 
-    /** Keeps the `coex_token` a `devices` notification carried for the next upload. */
+    /** Keeps the `coex_token` a `devices` or `account_sync` notification carried for the next upload. */
     public noteCoexToken(token: string): void {
         this.coexToken = token
     }
@@ -363,7 +376,10 @@ export class WaCoexEnrollment {
 
     /**
      * Takes a hosted account back to `E2EE`. A no-op for an account that is not
-     * hosted, so it can never rotate the identity of a plain one.
+     * hosted, so it can never rotate the identity of a plain one. A failed unpairing keeps
+     * the `coex_token`: the server sends it once, and the next attempt needs it.
+     *
+     * @throws {WaCoexError} `identity_diverged` when the prekey upload failed after the rotation.
      */
     public disconnect(reason: WaCoexUnpairReason = 'user_initiated'): Promise<void> {
         return this.exclusive(async () => {
@@ -371,11 +387,8 @@ export class WaCoexEnrollment {
                 this.logger.debug('disconnect skipped: account is not hosted', { reason })
                 return
             }
-            try {
-                await this.unpair(reason)
-            } finally {
-                this.coexToken = null
-            }
+            await this.unpair(reason)
+            this.coexToken = null
         })
     }
 
@@ -458,6 +471,11 @@ export class WaCoexEnrollment {
         })
     }
 
+    /**
+     * Uploads the rotated identity with fresh prekeys, retrying a transient failure. When the
+     * upload still fails the server keeps the previous identity while the local one is already
+     * new, which surfaces as `identity_diverged`.
+     */
     private async uploadPreKeys(reason: 'hosted_transition' | 'e2ee_transition'): Promise<void> {
         const { signal, preKey } = this.stores
         const [registrationInfo, signedPreKey] = await Promise.all([
@@ -473,20 +491,40 @@ export class WaCoexEnrollment {
         )
         const lastPreKeyId = preKeys[preKeys.length - 1].keyId
         const transition = this.coexToken ? { reason, coexToken: this.coexToken } : undefined
-        const response = await this.queryWithContext(
-            'coex.prekeys-upload',
-            buildPreKeyUploadIq(registrationInfo, signedPreKey, preKeys, transition),
-            COEX_IQ_TIMEOUT_MS,
-            { count: preKeys.length, reason, withToken: transition !== undefined },
-            { useSystemId: true }
-        )
-        if (response.attrs.type !== 'result') {
-            const failure = parsePreKeyUploadFailure(response)
-            throw new WaCoexError(
-                'prekey_upload_failed',
-                `coex prekey upload failed (${failure.errorCode ?? 'unknown'}: ${failure.errorText})`,
-                failure.errorCode !== undefined ? { iqCode: failure.errorCode } : {}
-            )
+        const attempts = Math.max(1, this.uploadRetry.attempts)
+        for (let attempt = 1; ; attempt += 1) {
+            try {
+                await this.sendPreKeyUpload(
+                    buildPreKeyUploadIq(registrationInfo, signedPreKey, preKeys, transition),
+                    { count: preKeys.length, reason, withToken: transition !== undefined }
+                )
+                break
+            } catch (error) {
+                const failure = toError(error)
+                if (attempt < attempts && isTransientUploadFailure(failure)) {
+                    this.logger.warn('coex prekey upload failed, retrying', {
+                        reason,
+                        attempt,
+                        attempts,
+                        message: failure.message
+                    })
+                    await delay(this.uploadRetry.delayMs)
+                    continue
+                }
+                const iqCode = failure instanceof WaCoexError ? failure.iqCode : undefined
+                this.logger.error('coex prekey upload failed after the identity rotation', {
+                    reason,
+                    attempts: attempt,
+                    withToken: transition !== undefined,
+                    message: failure.message,
+                    ...(iqCode !== undefined ? { iqCode } : {})
+                })
+                throw new WaCoexError(
+                    'identity_diverged',
+                    `the local signal identity no longer matches the server: the ${reason} prekey upload failed after ${attempt} attempt(s) (${failure.message})`,
+                    iqCode !== undefined ? { iqCode } : {}
+                )
+            }
         }
         await preKey.markKeyAsUploaded(lastPreKeyId)
         await Promise.all([
@@ -499,6 +537,27 @@ export class WaCoexEnrollment {
         })
     }
 
+    private async sendPreKeyUpload(
+        iq: BinaryNode,
+        context: Readonly<Record<string, unknown>>
+    ): Promise<void> {
+        const response = await this.queryWithContext(
+            'coex.prekeys-upload',
+            iq,
+            COEX_IQ_TIMEOUT_MS,
+            context,
+            { useSystemId: true }
+        )
+        if (response.attrs.type !== 'result') {
+            const failure = parsePreKeyUploadFailure(response)
+            throw new WaCoexError(
+                'prekey_upload_failed',
+                `coex prekey upload failed (${failure.errorCode ?? 'unknown'}: ${failure.errorText})`,
+                failure.errorCode !== undefined ? { iqCode: failure.errorCode } : {}
+            )
+        }
+    }
+
     private async exclusive<T>(task: () => Promise<T>): Promise<T> {
         this.running += 1
         try {
@@ -507,4 +566,13 @@ export class WaCoexEnrollment {
             this.running -= 1
         }
     }
+}
+
+/** A server-side or timing failure may clear on its own; any other 4xx answers the same again. */
+function isTransientUploadFailure(error: Error): boolean {
+    if (!(error instanceof WaCoexError)) {
+        return true
+    }
+    const code = error.iqCode
+    return code === undefined || code >= 500 || code === 408 || code === 429
 }

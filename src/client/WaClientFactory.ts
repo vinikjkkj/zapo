@@ -1534,7 +1534,8 @@ export function buildWaClientDependencies(input: {
         includePem: options.companionHost?.includePem,
         coex: {
             graph: options.companionHost?.coex?.graph ?? coexGraphCoordinator,
-            parsePairingInfo: options.companionHost?.coex?.parsePairingInfo
+            parsePairingInfo: options.companionHost?.coex?.parsePairingInfo,
+            prekeyUploadRetry: options.companionHost?.coex?.prekeyUploadRetry
         },
         coexHistorySource:
             options.companionHost?.coexHistorySource ??

@@ -122,8 +122,9 @@ export interface WaClientOptions extends WaAuthClientOptions, WaAuthSocketOption
         /**
          * Replaces parts of the Business Platform enrollment run by
          * `client.mobile.connectBusinessPlatform`: the Meta Graph client (by default
-         * the client's own, authenticated with the session's SMB token) and the
-         * decoder of the hosted pairing string. Meant for tests and custom backends.
+         * the client's own, authenticated with the session's SMB token), the
+         * decoder of the hosted pairing string, and the retry policy of the prekey
+         * upload that follows an identity rotation. Meant for tests and custom backends.
          */
         readonly coex?: WaCoexPlatformOptions
     }
@@ -972,6 +973,8 @@ export interface WaHostedOffboardingEvent extends WaHostedNotificationBaseFields
 export interface WaHostedOnboardingStatusEvent extends WaHostedNotificationBaseFields {
     readonly kind: 'onboarding_status'
     readonly status: string
+    /** Id of the provider the status is about, when the stanza names it in `<provider_info>`. */
+    readonly providerId?: string
 }
 
 /** Server-signed metadata for an authentication challenge raised by a provider. */
@@ -985,11 +988,21 @@ export interface WaHostedAuthChallengeMetadataEvent extends WaHostedNotification
     readonly providerName: string
 }
 
+/**
+ * The server sent an empty `<sync/>` child. It carries no fields and no product surface;
+ * the event only tells the application that it arrived.
+ */
+export interface WaHostedSyncEvent extends WaIncomingBaseEvent {
+    readonly kind: 'sync'
+    readonly productSurface?: undefined
+}
+
 export type WaHostedNotificationEvent =
     | WaHostedOnboardingEvent
     | WaHostedOffboardingEvent
     | WaHostedOnboardingStatusEvent
     | WaHostedAuthChallengeMetadataEvent
+    | WaHostedSyncEvent
 
 /** A hosted (coex) companion asked the primary for its full history. */
 export interface WaCoexHistoryRequestedEvent {
@@ -1770,9 +1783,10 @@ export interface WaClientEventMap {
     readonly companion_host_error: (error: Error) => void
     /**
      * `<notification type="hosted">` child: a coex provider was onboarded,
-     * offboarded, changed onboarding status, or raised an auth challenge. For
-     * `offboarding` and a completed `onboarding_status` the primary's history
-     * consent state is already updated when this fires.
+     * offboarded, changed onboarding status, raised an auth challenge, or the
+     * server sent an empty `sync`. For `offboarding` and a completed
+     * `onboarding_status` the primary's history consent state is already
+     * updated when this fires.
      */
     readonly hosted_notification: (event: WaHostedNotificationEvent) => void
     /**

@@ -340,6 +340,8 @@ export class FakeServerSession {
                 }
             },
             capturePreKeyBundle: (bundle) => preKey.captureBundle(bundle),
+            preKeyUploadRejection: (bundle) =>
+                companionHost.screenPreKeyUpload(bundle, preKey.replacesIdentity(bundle)),
             countServerPreKeys: () => preKey.preKeysAvailable(),
             consumeOutboundAppStatePatches: (iq) => appState.consumeOutboundAppStatePatches(iq),
             get appStateCollectionProviders() {
@@ -447,7 +449,8 @@ export class FakeServerSession {
         }
     }
 
-    private revokeCompanionDevices(deviceJids: readonly string[] | null): readonly string[] {
+    /** Unlinks the given companions, or every one of them when passed `null`. */
+    public revokeCompanionDevices(deviceJids: readonly string[] | null): readonly string[] {
         const removed = deviceJids
             ? this.companionHost.removeCompanions(deviceJids)
             : this.companionHost.removeAllCompanions()

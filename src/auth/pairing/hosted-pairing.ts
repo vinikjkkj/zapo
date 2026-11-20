@@ -38,6 +38,7 @@ export type WaCoexErrorCode =
     | 'retry_timestamp'
     | 'duplicate_hosted_pairing_request'
     | 'prekey_upload_failed'
+    | 'identity_diverged'
     | 'remove_companions_failed'
     | 'reconnect_failed'
     | 'graph_not_configured'

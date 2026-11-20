@@ -93,6 +93,71 @@ function createRouterWithDefaults(overrides: Partial<IqHandlerDeps> = {}): WaFak
     return router
 }
 
+function buildPreKeyUploadIq(): BinaryNode {
+    return {
+        tag: 'iq',
+        attrs: { id: 'upload-1', type: 'set', xmlns: 'encrypt', to: 's.whatsapp.net' },
+        content: [
+            { tag: 'identity', attrs: {}, content: new Uint8Array(32) },
+            { tag: 'registration', attrs: {}, content: Uint8Array.of(0, 0, 0, 1) },
+            {
+                tag: 'list',
+                attrs: {},
+                content: [
+                    {
+                        tag: 'key',
+                        attrs: {},
+                        content: [
+                            { tag: 'id', attrs: {}, content: Uint8Array.of(0, 0, 1) },
+                            { tag: 'value', attrs: {}, content: new Uint8Array(32) }
+                        ]
+                    }
+                ]
+            },
+            {
+                tag: 'skey',
+                attrs: {},
+                content: [
+                    { tag: 'id', attrs: {}, content: Uint8Array.of(0, 0, 1) },
+                    { tag: 'value', attrs: {}, content: new Uint8Array(32) },
+                    { tag: 'signature', attrs: {}, content: new Uint8Array(64) }
+                ]
+            }
+        ]
+    }
+}
+
+test('a prekey upload the rejection hook refuses is answered with its error and never captured', async () => {
+    const captured: unknown[] = []
+    const router = createRouterWithDefaults({
+        capturePreKeyBundle: (bundle) => captured.push(bundle) === 0,
+        preKeyUploadRejection: () => ({ code: 503, text: 'service-unavailable' })
+    })
+
+    const response = await router.route(buildPreKeyUploadIq())
+
+    assert.ok(response)
+    assert.equal(response.attrs.type, 'error')
+    assert.equal(response.attrs.id, 'upload-1')
+    const error = (response.content as BinaryNode[])[0]
+    assert.equal(error.tag, 'error')
+    assert.deepEqual(error.attrs, { code: '503', text: 'service-unavailable' })
+    assert.equal(captured.length, 0)
+})
+
+test('a prekey upload the rejection hook lets through is captured and answered with a result', async () => {
+    const captured: unknown[] = []
+    const router = createRouterWithDefaults({
+        capturePreKeyBundle: (bundle) => captured.push(bundle) === 0,
+        preKeyUploadRejection: () => null
+    })
+
+    const response = await router.route(buildPreKeyUploadIq())
+
+    assert.equal(response?.attrs.type, 'result')
+    assert.equal(captured.length, 1)
+})
+
 test('passive set iq is answered with a plain result from s.whatsapp.net', async () => {
     const router = createRouterWithDefaults()
     const inbound: BinaryNode = {

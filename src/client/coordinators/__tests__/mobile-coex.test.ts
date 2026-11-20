@@ -16,7 +16,7 @@ import type {
     CompanionRecord
 } from '@client/persistence/companion-host'
 import { toRawPubKey, X25519 } from '@crypto'
-import { createNoopLogger } from '@infra/log/types'
+import { createNoopLogger, type Logger } from '@infra/log/types'
 import { proto, type Proto } from '@proto'
 import {
     ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE,
@@ -32,7 +32,13 @@ import { SenderKeyMemoryStore } from '@store/memory/sender-key.store'
 import { WaSessionMemoryStore } from '@store/memory/session.store'
 import { WaSignalMemoryStore } from '@store/memory/signal.store'
 import { type BinaryNode, findNodeChild, getFirstNodeChild, getNodeChildren } from '@transport'
-import { bytesToBase64, bytesToBase64UrlSafe, concatBytes, uint8Equal } from '@util/bytes'
+import {
+    bytesToBase64,
+    bytesToBase64UrlSafe,
+    concatBytes,
+    TEXT_ENCODER,
+    uint8Equal
+} from '@util/bytes'
 
 const PHONE = '5511999999999'
 const ME_JID = `${PHONE}@s.whatsapp.net`
@@ -118,6 +124,7 @@ interface HarnessConfig {
     readonly respond?: (context: string, node: BinaryNode) => BinaryNode | undefined
     readonly coex?: WaMobileCoordinatorDeps['coex']
     readonly reconnect?: () => Promise<void>
+    readonly logger?: Logger
 }
 
 interface PeerMessageLog {
@@ -145,7 +152,7 @@ async function createHarness(config: HarnessConfig = {}) {
     const log: PeerMessageLog = { peerMessages: [], keyShares: [] }
     const order: string[] = []
     const deps = {
-        logger: createNoopLogger(),
+        logger: config.logger ?? createNoopLogger(),
         authClient,
         messageDispatch: {
             sendAppStateSyncKeyShare: (deviceJid: string) => {
@@ -1523,4 +1530,232 @@ test('connectBusinessPlatform parses the bare pairing string the Graph answers',
         graph.calls.map((call) => call.kind),
         ['setup', 'process', 'report']
     )
+})
+
+interface LogRecord {
+    readonly level: 'warn' | 'error'
+    readonly message: string
+    readonly context: Record<string, unknown> | undefined
+}
+
+function recordingLogger() {
+    const records: LogRecord[] = []
+    const logger: Logger = {
+        ...createNoopLogger(),
+        warn: (message, context) => void records.push({ level: 'warn', message, context }),
+        error: (message, context) => void records.push({ level: 'error', message, context }),
+        child: () => logger
+    }
+    return { logger, records }
+}
+
+const RETRY = { attempts: 3, delayMs: 1 }
+/** The `<coex_token>` of a live `account_sync`: 100 ASCII base64 characters. */
+const ACCOUNT_SYNC_TOKEN = `${'AbCd0123+/'.repeat(9)}AbCd012345`
+
+function accountSyncDroppingHosted(): BinaryNode {
+    return {
+        tag: 'notification',
+        attrs: { type: 'account_sync', id: 'sync-1', t: '1700000000', from: HOSTED_JID },
+        content: [
+            {
+                tag: 'devices',
+                attrs: { dhash: '2:abcdef' },
+                content: [
+                    {
+                        tag: 'coex_token',
+                        attrs: {},
+                        content: TEXT_ENCODER.encode(ACCOUNT_SYNC_TOKEN)
+                    },
+                    { tag: 'device', attrs: { jid: ME_JID } },
+                    {
+                        tag: 'key-index-list',
+                        attrs: { ts: '1700000000' },
+                        content: new Uint8Array(4)
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+const HOSTED_EPOCH: CompanionHostEpochState = {
+    rawId: 5,
+    currentKeyIndex: 1,
+    companions: [record(HOSTED_JID, 1, true)]
+}
+
+function failUploads(times: number, build: () => BinaryNode = () => errorIq(503)) {
+    let remaining = times
+    const respond: NonNullable<HarnessConfig['respond']> = (context) =>
+        context === 'coex.prekeys-upload' && remaining-- > 0 ? build() : undefined
+    return respond
+}
+
+test('an account_sync carrying the coex_token unpairs with that token on the upload', async () => {
+    assert.equal(ACCOUNT_SYNC_TOKEN.length, 100)
+    const harness = await createHarness({ hosted: true, epoch: HOSTED_EPOCH })
+
+    await harness.incomingHandlers[0](accountSyncDroppingHosted())
+    await until(() => !harness.coordinator.isHostedAccount())
+
+    assert.deepEqual(harness.contexts(), ['coex.prekeys-upload'])
+    const op = uploadOp(harness.query('coex.prekeys-upload')[0].node)
+    assert.deepEqual(op?.attrs, { mode: 'set', reason: 'e2ee_transition' })
+    assert.equal(opToken(op), ACCOUNT_SYNC_TOKEN, 'the same text goes back')
+})
+
+test('a transient upload failure is retried with the same keys and the unpairing completes', async () => {
+    const { logger, records } = recordingLogger()
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        logger,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: failUploads(2)
+    })
+
+    await harness.incomingHandlers[0](accountSyncDroppingHosted())
+    await until(() => !harness.coordinator.isHostedAccount())
+
+    const uploads = harness.query('coex.prekeys-upload').map((entry) => entry.node)
+    assert.equal(uploads.length, 3)
+    const [first] = uploads
+    for (const upload of uploads) {
+        assert.equal(opToken(uploadOp(upload)), ACCOUNT_SYNC_TOKEN)
+        assert.deepEqual(
+            findNodeChild(upload, 'identity')?.content,
+            findNodeChild(first, 'identity')?.content
+        )
+        assert.deepEqual(findNodeChild(upload, 'list'), findNodeChild(first, 'list'))
+    }
+    assert.equal(harness.credentials().serverHasPreKeys, true)
+    assert.equal(records.filter((entry) => entry.level === 'error').length, 0)
+    assert.deepEqual(
+        records.map((entry) => [entry.message, entry.context?.attempt]),
+        [
+            ['coex prekey upload failed, retrying', 1],
+            ['coex prekey upload failed, retrying', 2]
+        ]
+    )
+})
+
+test('a query that times out is retried like a 503', async () => {
+    let calls = 0
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: (context) => {
+            if (context === 'coex.prekeys-upload' && (calls += 1) === 1) {
+                throw new Error('query timeout')
+            }
+            return undefined
+        }
+    })
+
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    assert.equal(harness.query('coex.prekeys-upload').length, 2)
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('an upload that keeps failing reports the diverged identity and keeps the account hosted', async () => {
+    const { logger, records } = recordingLogger()
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        logger,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: failUploads(Infinity)
+    })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        (error: unknown) =>
+            error instanceof WaCoexError &&
+            error.code === 'identity_diverged' &&
+            error.iqCode === 503 &&
+            /no longer matches the server/.test(error.message)
+    )
+
+    assert.equal(harness.query('coex.prekeys-upload').length, RETRY.attempts)
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore),
+        false,
+        'the local identity was rotated'
+    )
+    const errors = records.filter((entry) => entry.level === 'error')
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].context?.attempts, RETRY.attempts)
+    assert.equal(errors[0].context?.iqCode, 503)
+    assert.equal(
+        records.filter((entry) => entry.message === 'coex prekey upload failed, retrying').length,
+        RETRY.attempts - 1
+    )
+    assert.ok(harness.emitted.some(([event]) => event === 'companion_host_error'))
+})
+
+test('a 4xx the retry cannot change fails on the first attempt', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: failUploads(Infinity, () => errorIq(403))
+    })
+
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        (error: unknown) =>
+            error instanceof WaCoexError &&
+            error.code === 'identity_diverged' &&
+            error.iqCode === 403
+    )
+
+    assert.equal(harness.query('coex.prekeys-upload').length, 1)
+})
+
+test('a server-initiated unpairing that diverges emits the error and keeps the token for the next try', async () => {
+    let failing = true
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: (context) =>
+            context === 'coex.prekeys-upload' && failing ? errorIq(503) : undefined
+    })
+
+    await harness.incomingHandlers[0](accountSyncDroppingHosted())
+    await until(() => harness.emitted.some(([event]) => event === 'companion_host_error'))
+
+    const [, [error]] = harness.emitted.find(([event]) => event === 'companion_host_error')!
+    assert.ok(error instanceof WaCoexError && error.code === 'identity_diverged')
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(harness.query('coex.prekeys-upload').length, RETRY.attempts)
+
+    failing = false
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    const last = harness.query('coex.prekeys-upload').at(-1)!.node
+    assert.equal(opToken(uploadOp(last)), ACCOUNT_SYNC_TOKEN, 'the token outlived the failure')
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a hosted transition whose upload keeps failing never pairs and reports the divergence', async () => {
+    const harness = await createHarness({
+        coex: { prekeyUploadRetry: RETRY },
+        respond: failUploads(Infinity)
+    })
+    const { info } = await makeHostedInfo()
+
+    await assert.rejects(
+        () => harness.coordinator.linkHostedDevice(info),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'identity_diverged'
+    )
+
+    assert.equal(harness.query('companion-host.pair-device').length, 0)
+    assert.equal(harness.query('coex.prekeys-upload').length, RETRY.attempts)
+    assert.equal(harness.coordinator.isHostedAccount(), false)
 })

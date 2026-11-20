@@ -96,6 +96,11 @@ export interface IqHandlerDeps {
     notifyBlocklistChange(change: CapturedBlocklistChange): void
     /** Returns `true` when the upload replaced the account's identity key. */
     capturePreKeyBundle(bundle: ClientPreKeyBundle): boolean
+    /** The error to answer a prekey upload with, or `null` to accept it. */
+    preKeyUploadRejection?(bundle: ClientPreKeyBundle): {
+        readonly code: number
+        readonly text: string
+    } | null
     countServerPreKeys(): number
     consumeOutboundAppStatePatches(iq: BinaryNode): Promise<void>
     readonly appStateCollectionProviders: ReadonlyMap<
@@ -213,6 +218,10 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
         respond: (iq, context) => {
             try {
                 const bundle = parsePreKeyUploadIq(iq)
+                const rejection = deps.preKeyUploadRejection?.(bundle)
+                if (rejection) {
+                    return buildIqError(iq, rejection)
+                }
                 if (deps.capturePreKeyBundle(bundle)) {
                     context?.connection.markIdentityRotated?.()
                 }

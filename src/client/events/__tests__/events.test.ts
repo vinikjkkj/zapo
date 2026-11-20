@@ -25,6 +25,7 @@ import {
     WA_REGISTRATION_NOTIFICATION_TAGS
 } from '@protocol/constants'
 import type { BinaryNode } from '@transport/types'
+import { TEXT_ENCODER } from '@util/bytes'
 
 test('appstate mutation parser decodes Mute schema', () => {
     const parsed = parseAppStateMutationEvent({
@@ -1530,6 +1531,102 @@ test('hosted parser reports a known child missing a field and skips unknown chil
             'notification.hosted.offboarding.parse_failed',
             'notification.hosted.onboarding_status.parse_failed'
         ]
+    )
+})
+
+test('hosted parser reads the provider id of an onboarding_status from its bytes', () => {
+    const node = hostedNode({
+        tag: 'onboarding_status',
+        attrs: { product_surface: 'business_platform', status: 'completed' },
+        content: [
+            {
+                tag: 'provider_info',
+                attrs: {},
+                content: [{ tag: 'id', attrs: {}, content: TEXT_ENCODER.encode('988372223287391') }]
+            }
+        ]
+    })
+
+    const parsed = parseHostedNotificationEvents(node)
+
+    assert.deepEqual(parsed.unhandled, [])
+    assert.equal(parsed.events.length, 1)
+    const [event] = parsed.events
+    assert.equal(event.kind, 'onboarding_status')
+    assert.equal(event.productSurface, 'business_platform')
+    if (event.kind === 'onboarding_status') {
+        assert.equal(event.status, 'completed')
+        assert.equal(event.providerId, '988372223287391')
+    }
+})
+
+test('hosted parser reads the provider id of an onboarding_status given as text and skips an empty one', () => {
+    const parsed = parseHostedNotificationEvents(
+        hostedNode(
+            {
+                tag: 'onboarding_status',
+                attrs: { product_surface: 'business_platform', status: 'completed' },
+                content: [
+                    {
+                        tag: 'provider_info',
+                        attrs: {},
+                        content: [{ tag: 'id', attrs: {}, content: '42' }]
+                    }
+                ]
+            },
+            {
+                tag: 'onboarding_status',
+                attrs: { product_surface: 'business_platform', status: 'completed' },
+                content: [
+                    {
+                        tag: 'provider_info',
+                        attrs: {},
+                        content: [{ tag: 'id', attrs: {}, content: new Uint8Array(0) }]
+                    }
+                ]
+            },
+            { tag: 'onboarding_status', attrs: { product_surface: 'bb_pro', status: 'started' } }
+        )
+    )
+
+    assert.deepEqual(parsed.unhandled, [])
+    assert.deepEqual(
+        parsed.events.map((event) =>
+            event.kind === 'onboarding_status' ? event.providerId : null
+        ),
+        ['42', undefined, undefined]
+    )
+    assert.equal('providerId' in parsed.events[2], false, 'no key when the stanza has no provider')
+})
+
+test('hosted parser turns an empty sync child into a sync event without a product surface', () => {
+    const node = hostedNode({ tag: 'sync', attrs: {} })
+
+    const parsed = parseHostedNotificationEvents(node)
+
+    assert.deepEqual(parsed.unhandled, [])
+    assert.equal(parsed.events.length, 1)
+    const [event] = parsed.events
+    assert.equal(event.kind, 'sync')
+    assert.equal(event.productSurface, undefined)
+    assert.equal(event.stanzaId, 'N1')
+    assert.equal(event.chatJid, 's.whatsapp.net')
+    assert.equal(event.stanzaType, WA_NOTIFICATION_TYPES.HOSTED)
+    assert.equal(event.offline, false)
+    assert.equal(event.rawNode, node)
+})
+
+test('hosted parser emits one event per child of a mixed notification, sync included', () => {
+    const parsed = parseHostedNotificationEvents(
+        hostedNode(
+            { tag: 'sync', attrs: {} },
+            { tag: 'offboarding', attrs: { product_surface: 'ai_from_meta' } }
+        )
+    )
+
+    assert.deepEqual(
+        parsed.events.map((event) => event.kind),
+        ['sync', 'offboarding']
     )
 })
 

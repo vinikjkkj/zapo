@@ -20,10 +20,16 @@ export class PreKeyDispenser {
     private nextPreKeyNotificationId = 1
     private readonly preKeyBundleWaiters = new Set<PendingPreKeyBundleWaiter>()
 
+    /** `true` when the upload carries an identity key other than the last accepted one. */
+    public replacesIdentity(bundle: ClientPreKeyBundle): boolean {
+        return (
+            this.lastIdentityKey !== null && !uint8Equal(this.lastIdentityKey, bundle.identityKey)
+        )
+    }
+
     /** Records an upload; `true` when it replaced the identity key of an earlier one. */
     public captureBundle(bundle: ClientPreKeyBundle): boolean {
-        const identityRotated =
-            this.lastIdentityKey !== null && !uint8Equal(this.lastIdentityKey, bundle.identityKey)
+        const identityRotated = this.replacesIdentity(bundle)
         this.lastIdentityKey = bundle.identityKey
         this.capturedPreKeyBundle = bundle
         this.uploads.push(bundle)

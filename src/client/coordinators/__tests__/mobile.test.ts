@@ -1414,6 +1414,46 @@ test('a hosted onboarding_status for business_platform is reported but starts no
     assert.equal(emitted.filter(([event]) => event === 'hosted_notification').length, 1)
 })
 
+test('a hosted sync child is emitted and an onboarding_status carries the provider id', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps, emitted, incomingHandlers } = mockDeps({ meJid: ME_JID, primaryIdentity })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: { load: () => null, save: () => undefined }
+    })
+
+    assert.equal(await incomingHandlers[0](hostedNotification({ tag: 'sync', attrs: {} })), false)
+    await incomingHandlers[0](
+        hostedNotification({
+            tag: 'onboarding_status',
+            attrs: { status: 'completed', product_surface: 'business_platform' },
+            content: [
+                {
+                    tag: 'provider_info',
+                    attrs: {},
+                    content: [{ tag: 'id', attrs: {}, content: new Uint8Array([57, 56]) }]
+                }
+            ]
+        })
+    )
+
+    const events = emitted
+        .filter(([event]) => event === 'hosted_notification')
+        .map(([, args]) => args[0] as { kind: string; providerId?: string })
+    assert.deepEqual(
+        events.map((event) => [event.kind, event.providerId]),
+        [
+            ['sync', undefined],
+            ['onboarding_status', '98']
+        ]
+    )
+    assert.deepEqual(await coordinator.listCoexProducts(), [])
+    assert.equal(
+        emitted.some(([event]) => event === 'debug_unhandled_stanza'),
+        false
+    )
+})
+
 test('a malformed hosted child is reported as unhandled and never touches state', async () => {
     const primaryIdentity = await X25519.generateKeyPair()
     const { deps, emitted, incomingHandlers } = mockDeps({ meJid: ME_JID, primaryIdentity })

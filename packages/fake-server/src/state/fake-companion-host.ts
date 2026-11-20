@@ -1,5 +1,6 @@
 /** Per-session account state for a mobile primary hosting companion devices. */
 
+import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
 import { proto } from '../transport/protos'
 
 /** Identity of the mobile primary that owns this session's account. */
@@ -38,6 +39,7 @@ export class FakeCompanionHostState {
     private keyIndexList: FakePublishedKeyIndexList | null = null
     private readonly hostedOffers = new Map<string, string>()
     private coexTokenForRemoval: string | null = null
+    private requiredTeardownToken: string | null = null
     private readonly linkListeners = new Set<(companion: FakeLinkedCompanion) => void>()
     private readonly revokeListeners = new Set<(deviceJids: readonly string[]) => void>()
 
@@ -90,6 +92,34 @@ export class FakeCompanionHostState {
 
     public setRemovalCoexToken(token: string | null): void {
         this.coexTokenForRemoval = token
+    }
+
+    /**
+     * Arms a coexistence teardown: while armed, a prekey upload that replaces the account's
+     * identity is refused with 503 unless it is an `e2ee_transition` carrying `coexToken`.
+     */
+    public requireCoexTokenForTeardown(coexToken: string | null): void {
+        this.requiredTeardownToken = coexToken
+    }
+
+    /**
+     * Screens a prekey upload against the armed teardown. Returns the error the server
+     * answers with, or `null` to accept; an accepted transition disarms the teardown.
+     */
+    public screenPreKeyUpload(
+        bundle: ClientPreKeyBundle,
+        replacesIdentity: boolean
+    ): { readonly code: number; readonly text: string } | null {
+        const required = this.requiredTeardownToken
+        if (required === null || !replacesIdentity) {
+            return null
+        }
+        const { transition } = bundle
+        if (transition?.reason === 'e2ee_transition' && transition.coexToken === required) {
+            this.requiredTeardownToken = null
+            return null
+        }
+        return { code: 503, text: 'service-unavailable' }
     }
 
     /** Companions linked from this account, in link order. */

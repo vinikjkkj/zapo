@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import type { ClientPreKeyBundle } from '../../protocol/signal/prekey-upload'
 import { proto } from '../../transport/protos'
 import { FakeCompanionHostState, readCompanionKeyIndex } from '../fake-companion-host'
 
@@ -144,4 +145,63 @@ test('bindPrimary keeps the account that claimed the session first', () => {
     state.bindPrimary({ username: '5511888888888', jid: '5511888888888@s.whatsapp.net' })
 
     assert.deepEqual(state.primary, PRIMARY, 'a later login must not retarget device jids')
+})
+
+function transitionBundle(reason: string | null, coexToken: string | null): ClientPreKeyBundle {
+    return {
+        registrationId: 1,
+        identityKey: new Uint8Array(32),
+        signedPreKey: {
+            keyId: 1,
+            publicKey: new Uint8Array(32),
+            signature: new Uint8Array(64)
+        },
+        preKeys: [],
+        ...(reason !== null ? { transition: { reason, coexToken } } : {})
+    }
+}
+
+test('screenPreKeyUpload accepts every upload while no teardown is armed', () => {
+    const state = new FakeCompanionHostState()
+
+    assert.equal(state.screenPreKeyUpload(transitionBundle(null, null), true), null)
+})
+
+test('an armed teardown refuses an identity replacing upload without the token with 503', () => {
+    const state = new FakeCompanionHostState()
+    state.requireCoexTokenForTeardown('teardown-token')
+
+    const refused = { code: 503, text: 'service-unavailable' }
+    assert.deepEqual(state.screenPreKeyUpload(transitionBundle(null, null), true), refused)
+    assert.deepEqual(
+        state.screenPreKeyUpload(transitionBundle('e2ee_transition', 'other-token'), true),
+        refused
+    )
+    assert.deepEqual(
+        state.screenPreKeyUpload(transitionBundle('hosted_transition', 'teardown-token'), true),
+        refused,
+        'the token only counts on an e2ee_transition'
+    )
+    assert.deepEqual(
+        state.screenPreKeyUpload(transitionBundle('e2ee_transition', null), true),
+        refused
+    )
+})
+
+test('an armed teardown lets a routine upload with the same identity through', () => {
+    const state = new FakeCompanionHostState()
+    state.requireCoexTokenForTeardown('teardown-token')
+
+    assert.equal(state.screenPreKeyUpload(transitionBundle(null, null), false), null)
+})
+
+test('the e2ee_transition carrying the token is accepted once and disarms the teardown', () => {
+    const state = new FakeCompanionHostState()
+    state.requireCoexTokenForTeardown('teardown-token')
+
+    assert.equal(
+        state.screenPreKeyUpload(transitionBundle('e2ee_transition', 'teardown-token'), true),
+        null
+    )
+    assert.equal(state.screenPreKeyUpload(transitionBundle(null, null), true), null)
 })

@@ -9,19 +9,27 @@ interface WaParseHostedNotificationResult {
     readonly unhandled: readonly WaIncomingUnhandledStanzaEvent[]
 }
 
-type WaHostedChildParser = (
-    child: BinaryNode,
-    base: ReturnType<typeof buildBase>
-) => WaHostedNotificationEvent | null
+type WaHostedChildParser = (child: BinaryNode, node: BinaryNode) => WaHostedNotificationEvent | null
 
-function buildBase(node: BinaryNode, productSurface: string) {
+type WaHostedSurfaceBase = ReturnType<typeof buildBase> & { readonly productSurface: string }
+
+function buildBase(node: BinaryNode) {
     return {
         rawNode: node,
         stanzaId: node.attrs.id,
         chatJid: node.attrs.from,
         stanzaType: node.attrs.type,
-        offline: node.attrs.offline !== undefined,
-        productSurface
+        offline: node.attrs.offline !== undefined
+    }
+}
+
+/** Wraps a parser of a child that names its product surface; a child without one is malformed. */
+function surfaceBound(
+    parse: (child: BinaryNode, base: WaHostedSurfaceBase) => WaHostedNotificationEvent | null
+): WaHostedChildParser {
+    return (child, node) => {
+        const productSurface = child.attrs.product_surface
+        return productSurface ? parse(child, { ...buildBase(node), productSurface }) : null
     }
 }
 
@@ -32,7 +40,7 @@ function nonEmptyText(node: BinaryNode | undefined): string | null {
 
 function parseOnboarding(
     child: BinaryNode,
-    base: ReturnType<typeof buildBase>
+    base: WaHostedSurfaceBase
 ): WaHostedNotificationEvent | null {
     const nonceInfo = findNodeChild(child, WA_HOSTED_NOTIFICATION_TAGS.NONCE_INFO)
     const hints = nonceInfo && findNodeChild(nonceInfo, WA_HOSTED_NOTIFICATION_TAGS.HINTS)
@@ -74,9 +82,28 @@ function parseOnboarding(
     }
 }
 
+function parseOnboardingStatus(
+    child: BinaryNode,
+    base: WaHostedSurfaceBase
+): WaHostedNotificationEvent | null {
+    if (!child.attrs.status) {
+        return null
+    }
+    const provider = findNodeChild(child, WA_HOSTED_NOTIFICATION_TAGS.PROVIDER_INFO)
+    const providerId = provider
+        ? nonEmptyText(findNodeChild(provider, WA_HOSTED_NOTIFICATION_TAGS.ID))
+        : null
+    return {
+        ...base,
+        kind: 'onboarding_status',
+        status: child.attrs.status,
+        ...(providerId !== null ? { providerId } : {})
+    }
+}
+
 function parseAuthChallengeMetadata(
     child: BinaryNode,
-    base: ReturnType<typeof buildBase>
+    base: WaHostedSurfaceBase
 ): WaHostedNotificationEvent | null {
     const signed = nonEmptyText(
         findNodeChild(child, WA_HOSTED_NOTIFICATION_TAGS.SERVER_SIGNED_DATA)
@@ -114,23 +141,21 @@ function parseAuthChallengeMetadata(
 }
 
 const HOSTED_CHILD_PARSERS: ReadonlyMap<string, WaHostedChildParser> = new Map([
-    [WA_HOSTED_NOTIFICATION_TAGS.ONBOARDING, parseOnboarding],
-    [WA_HOSTED_NOTIFICATION_TAGS.OFFBOARDING, (_child, base) => ({ ...base, kind: 'offboarding' })],
+    [WA_HOSTED_NOTIFICATION_TAGS.ONBOARDING, surfaceBound(parseOnboarding)],
     [
-        WA_HOSTED_NOTIFICATION_TAGS.ONBOARDING_STATUS,
-        (child, base) =>
-            child.attrs.status
-                ? { ...base, kind: 'onboarding_status', status: child.attrs.status }
-                : null
+        WA_HOSTED_NOTIFICATION_TAGS.OFFBOARDING,
+        surfaceBound((_child, base) => ({ ...base, kind: 'offboarding' }))
     ],
-    [WA_HOSTED_NOTIFICATION_TAGS.AUTH_CHALLENGE_METADATA, parseAuthChallengeMetadata]
+    [WA_HOSTED_NOTIFICATION_TAGS.ONBOARDING_STATUS, surfaceBound(parseOnboardingStatus)],
+    [WA_HOSTED_NOTIFICATION_TAGS.AUTH_CHALLENGE_METADATA, surfaceBound(parseAuthChallengeMetadata)],
+    [WA_HOSTED_NOTIFICATION_TAGS.SYNC, (_child, node) => ({ ...buildBase(node), kind: 'sync' })]
 ])
 
 /**
  * Parses a `<notification type="hosted">` into one typed event per known child
- * (`onboarding`, `offboarding`, `onboarding_status`, `auth_challenge_metadata`).
- * A known child missing a required field is reported as unhandled; unknown
- * children are skipped and stay readable on the stanza's `rawNode`.
+ * (`onboarding`, `offboarding`, `onboarding_status`, `auth_challenge_metadata`,
+ * `sync`). A known child missing a required field is reported as unhandled;
+ * unknown children are skipped and stay readable on the stanza's `rawNode`.
  */
 export function parseHostedNotificationEvents(node: BinaryNode): WaParseHostedNotificationResult {
     if (node.attrs.type !== WA_NOTIFICATION_TYPES.HOSTED) {
@@ -143,8 +168,7 @@ export function parseHostedNotificationEvents(node: BinaryNode): WaParseHostedNo
         if (!parse) {
             continue
         }
-        const productSurface = child.attrs.product_surface
-        const event = productSurface ? parse(child, buildBase(node, productSurface)) : null
+        const event = parse(child, node)
         if (event) {
             events.push(event)
         } else {

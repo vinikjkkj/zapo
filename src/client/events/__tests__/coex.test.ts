@@ -36,6 +36,32 @@ test('parseCoexToken reads the token from the stanza or one level down', () => {
     )
 })
 
+test('parseCoexToken reads the ASCII token an account_sync carries inside <devices>', () => {
+    const token = `${'AbCd0123+/'.repeat(9)}AbCd012345`
+    const accountSync: BinaryNode = {
+        tag: 'notification',
+        attrs: { type: 'account_sync', id: 'n1', from: '5511999999999:99@hosted' },
+        content: [
+            {
+                tag: 'devices',
+                attrs: { dhash: '2:abc' },
+                content: [
+                    { tag: 'coex_token', attrs: {}, content: TEXT_ENCODER.encode(token) },
+                    { tag: 'device', attrs: { jid: '5511999999999@s.whatsapp.net' } },
+                    { tag: 'key-index-list', attrs: { ts: '1' }, content: new Uint8Array(3) }
+                ]
+            }
+        ]
+    }
+
+    assert.equal(token.length, 100)
+    assert.equal(parseCoexToken(accountSync), token)
+    assert.deepEqual(
+        [...TEXT_ENCODER.encode(parseCoexToken(accountSync)!)],
+        [...TEXT_ENCODER.encode(token)]
+    )
+})
+
 test('parsePairDeviceResult finds the device, its props and a retry timestamp', () => {
     const props = new Uint8Array([1, 2, 3])
     const direct = parsePairDeviceResult({

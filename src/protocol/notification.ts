@@ -37,6 +37,7 @@ export const WA_HOSTED_NOTIFICATION_TAGS = Object.freeze({
     OFFBOARDING: 'offboarding',
     ONBOARDING_STATUS: 'onboarding_status',
     AUTH_CHALLENGE_METADATA: 'auth_challenge_metadata',
+    SYNC: 'sync',
     NONCE_INFO: 'nonce_info',
     HINTS: 'hints',
     NONCE: 'nonce',

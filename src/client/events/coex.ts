@@ -11,8 +11,9 @@ import { parseOptionalInt } from '@util/primitives'
 
 /**
  * Reads the `<coex_token>` the server attaches to a `remove-companion-device`
- * result or a `devices` notification. The node may sit on the stanza itself or
- * one level down, inside the action child.
+ * result, a `devices` notification or an `account_sync`. The node may sit on the
+ * stanza itself or one level down, inside the action child or the `<devices>` list.
+ * Its content is ASCII text, returned as is so the upload sends the same bytes back.
  */
 export function parseCoexToken(node: BinaryNode): string | null {
     const direct = readToken(node)

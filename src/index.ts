@@ -44,6 +44,7 @@ export type {
     WaHostedOffboardingEvent,
     WaHostedOnboardingEvent,
     WaHostedOnboardingStatusEvent,
+    WaHostedSyncEvent,
     WaIgnoreKey,
     WaIgnoreKeyContext,
     WaIgnoreKeyPredicate,
@@ -167,7 +168,8 @@ export type {
     WaCoexAuthChallenge,
     WaCoexConnectOptions,
     WaCoexGraphClient,
-    WaCoexPlatformOptions
+    WaCoexPlatformOptions,
+    WaCoexPrekeyUploadRetry
 } from '@client/coordinators/WaCoexEnrollment'
 export { WaCoexSmbTokenError } from '@client/coordinators/WaCoexGraphCoordinator'
 export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaCoexGraphCoordinator'

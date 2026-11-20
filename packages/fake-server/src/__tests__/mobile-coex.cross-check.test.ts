@@ -402,6 +402,7 @@ test('the server dropping the hosted device from account_sync unpairs the accoun
             'the server learned the identity'
         )
         await until(() => !seen.pipelines[1].isAuthenticated())
+        await until(() => primary.getState().connected)
         assert.deepEqual(await primary.mobile.listCompanions(), [])
         assert.equal((await probeMessage(primary)).tag, 'ack', 'the unpairing login acks')
     } finally {
@@ -732,6 +733,248 @@ test('the server stops acking messages on the connection whose identity was rota
             3_000
         )
         assert.equal(iq.attrs.type, 'result', 'IQs keep working on that connection')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('the provider removing the hosted device delivers the coex_token and the unpairing goes through', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-provider-removal',
+        phoneNumber: PHONE
+    })
+    const seen = trackConnections(server)
+    const errors: Error[] = []
+    primary.on('companion_host_error', (error) => errors.push(error))
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+        const hostedIdentity = identityPublicKey(primary)
+        assert.equal(seen.pipelines.length, 2, 'the hosted transition logged in again')
+
+        const token = await server.removeHostedDeviceByProvider(seen.pipelines[1])
+        await until(() => !primary.mobile.isHostedAccount())
+        await until(() => seen.pipelines.length === 3)
+
+        assert.equal(token.length, 100)
+        const teardown = transitionUploads(server).at(-1)!
+        assert.deepEqual(teardown.transition, { reason: 'e2ee_transition', coexToken: token })
+        assert.ok(uint8Equal(teardown.identityKey, identityPublicKey(primary)))
+        assert.equal(uint8Equal(identityPublicKey(primary), hostedIdentity), false)
+        assert.deepEqual(server.companionHost.linkedCompanions(), [])
+        assert.deepEqual(await primary.mobile.listCompanions(), [])
+        assert.deepEqual(errors, [])
+        await until(() => primary.getState().connected)
+        assert.equal((await probeMessage(primary)).tag, 'ack', 'the E2EE login acks')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('an armed teardown answers an identity replacing upload without the token with 503 and takes it with the token', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-teardown-gate',
+        phoneNumber: PHONE
+    })
+
+    try {
+        await primary.connect()
+        await server.waitForAuthenticatedPipeline(5_000)
+        server.companionHost.requireCoexTokenForTeardown('teardown-token')
+        const credentials = primary.auth.getCurrentCredentials()!
+        const preKeys = [await generatePreKeyPair(9_000)]
+        const rotated = await generateRegistrationInfo()
+        const signedPreKey = await generateSignedPreKey(1, rotated.identityKeyPair.privKey)
+        const rotatedUpload = (transition?: { reason: string; coexToken: string }) =>
+            primary.lowlevel.query(
+                buildPreKeyUploadIq(rotated, signedPreKey, preKeys, transition),
+                3_000
+            )
+
+        const routine = await primary.lowlevel.query(
+            buildPreKeyUploadIq(credentials.registrationInfo, credentials.signedPreKey, preKeys),
+            3_000
+        )
+        assert.equal(routine.attrs.type, 'result', 'a top-up with the same identity is fine')
+
+        for (const transition of [
+            undefined,
+            { reason: 'e2ee_transition', coexToken: 'not-the-token' }
+        ]) {
+            const refused = await rotatedUpload(transition)
+            assert.equal(refused.attrs.type, 'error')
+            const error = Array.isArray(refused.content) ? refused.content[0] : undefined
+            assert.deepEqual(error?.attrs, { code: '503', text: 'service-unavailable' })
+        }
+        const rotatedKey = toRawPubKey(rotated.identityKeyPair.pubKey)
+        assert.equal(
+            server
+                .capturedPreKeyUploadsSnapshot()
+                .some((upload) => uint8Equal(upload.identityKey, rotatedKey)),
+            false,
+            'a refused upload is not learned'
+        )
+
+        const accepted = await rotatedUpload({
+            reason: 'e2ee_transition',
+            coexToken: 'teardown-token'
+        })
+
+        assert.equal(accepted.attrs.type, 'result')
+        assert.ok(
+            uint8Equal(server.capturedPreKeyUploadsSnapshot().at(-1)!.identityKey, rotatedKey)
+        )
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+/** Answers 503 to the `e2ee_transition` uploads the client sends while `refuse()` says so. */
+function refuseTeardownUploads(server: FakeWaServer, refuse: () => boolean) {
+    const attempts: string[] = []
+    server.registerIqHandler({ xmlns: 'encrypt', type: 'set' }, (iq) => {
+        const op = Array.isArray(iq.content) ? iq.content.find((child) => child.tag === 'op') : null
+        if (op?.attrs.reason !== 'e2ee_transition') {
+            return null
+        }
+        attempts.push(iq.attrs.id)
+        return refuse() ? buildIqError(iq, { code: 503, text: 'service-unavailable' }) : null
+    })
+    return attempts
+}
+
+test('a 503 on the unpairing upload is retried until the server accepts it', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-upload-retry',
+        phoneNumber: PHONE,
+        companionHost: { coex: { prekeyUploadRetry: { attempts: 5, delayMs: 10 } } }
+    })
+    let refusals = 2
+    const attempts = refuseTeardownUploads(server, () => refusals-- > 0)
+
+    try {
+        await primary.connect()
+        await server.waitForAuthenticatedPipeline(5_000)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+        server.companionHost.setRemovalCoexToken('removal-token')
+
+        await primary.mobile.disconnectBusinessPlatform()
+
+        assert.equal(attempts.length, 3, 'two refusals, then the accepted upload')
+        assert.equal(primary.mobile.isHostedAccount(), false)
+        const [accepted] = transitionUploads(server).filter(
+            (upload) => upload.transition?.reason === 'e2ee_transition'
+        )
+        assert.equal(accepted.transition?.coexToken, 'removal-token')
+        assert.ok(uint8Equal(accepted.identityKey, identityPublicKey(primary)))
+        assert.equal((await probeMessage(primary)).tag, 'ack')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('an unpairing upload that keeps failing reports the diverged identity, and a second try recovers it', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-identity-diverged',
+        phoneNumber: PHONE,
+        companionHost: { coex: { prekeyUploadRetry: { attempts: 3, delayMs: 10 } } }
+    })
+    let refusing = true
+    const attempts = refuseTeardownUploads(server, () => refusing)
+    const errors: Error[] = []
+    primary.on('companion_host_error', (error) => errors.push(error))
+
+    try {
+        await primary.connect()
+        await server.waitForAuthenticatedPipeline(5_000)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+        const learnedByServer = server.capturedPreKeyUploadsSnapshot().at(-1)!.identityKey
+        server.companionHost.setRemovalCoexToken('removal-token')
+
+        await assert.rejects(
+            () => primary.mobile.disconnectBusinessPlatform(),
+            (error: unknown) =>
+                error instanceof WaCoexError &&
+                error.code === 'identity_diverged' &&
+                error.iqCode === 503
+        )
+
+        assert.equal(attempts.length, 3)
+        assert.equal(primary.mobile.isHostedAccount(), true)
+        assert.equal(
+            uint8Equal(identityPublicKey(primary), learnedByServer),
+            false,
+            'the local identity moved on'
+        )
+        assert.ok(
+            uint8Equal(server.capturedPreKeyUploadsSnapshot().at(-1)!.identityKey, learnedByServer),
+            'the server still holds the previous one'
+        )
+        assert.ok(errors.some((error) => error instanceof WaCoexError))
+
+        refusing = false
+        await primary.mobile.disconnectBusinessPlatform()
+
+        assert.equal(primary.mobile.isHostedAccount(), false)
+        const recovered = transitionUploads(server).at(-1)!
+        assert.deepEqual(recovered.transition, {
+            reason: 'e2ee_transition',
+            coexToken: 'removal-token'
+        })
+        assert.ok(uint8Equal(recovered.identityKey, identityPublicKey(primary)))
+        assert.equal((await probeMessage(primary)).tag, 'ack')
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('hosted notifications with a provider id and an empty sync reach the app as typed events', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-hosted-events',
+        phoneNumber: PHONE
+    })
+    const events: Array<{ kind: string; productSurface?: string; providerId?: string }> = []
+    primary.on('hosted_notification', (event) => events.push(event))
+
+    try {
+        await primary.connect()
+        const pipeline = await server.waitForAuthenticatedPipeline(5_000)
+
+        await server.pushHostedNotification(pipeline, [
+            {
+                tag: 'onboarding_status',
+                attrs: { product_surface: 'business_platform', status: 'completed' },
+                content: [
+                    {
+                        tag: 'provider_info',
+                        attrs: {},
+                        content: [{ tag: 'id', attrs: {}, content: TEXT.encode('988372223287391') }]
+                    }
+                ]
+            }
+        ])
+        await server.pushHostedNotification(pipeline, [{ tag: 'sync', attrs: {} }])
+        await until(() => events.length === 2)
+
+        assert.deepEqual(
+            events.map((event) => [event.kind, event.productSurface, event.providerId]),
+            [
+                ['onboarding_status', 'business_platform', '988372223287391'],
+                ['sync', undefined, undefined]
+            ]
+        )
     } finally {
         await primary.disconnect().catch(() => undefined)
         await server.stop()
