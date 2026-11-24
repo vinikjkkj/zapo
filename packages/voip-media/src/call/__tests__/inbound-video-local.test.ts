@@ -177,3 +177,19 @@ test('the rotation is null until the stream carries one, and streams do not shar
         ]
     )
 })
+
+test('requestKeyFrames asks every seen stream, paced at 500 ms, false before any stream', () => {
+    const asked: number[] = []
+    const video = new WaInboundVideo({
+        logger: createNoopLogger(),
+        requestKeyFrame: (ssrc) => asked.push(ssrc)
+    })
+    assert.equal(video.requestKeyFrames(1000), false)
+    video.push(header(0x44, 1), IDR, 0, undefined)
+    video.push(header(0x55, 1), IDR, 0, undefined)
+    asked.length = 0
+    assert.equal(video.requestKeyFrames(1000), true)
+    assert.deepEqual(asked.sort(), [0x44, 0x55])
+    assert.equal(video.requestKeyFrames(1400), false)
+    assert.equal(video.requestKeyFrames(1500), true)
+})
