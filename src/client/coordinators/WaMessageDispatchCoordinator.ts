@@ -234,9 +234,10 @@ export function restrictGroupHistoryTargets(
 
 /**
  * Resolves the stanza `type` and `enc.mediatype` of an outbound message. A
- * `<biz>` companion rides a type=text stanza with no mediatype, except on a
- * group list: there the server nacks with 479 (SMAX_INVALID) unless
- * type=media, mediatype=list and `<biz><list>` travel together.
+ * `<biz>` companion rides a type=text stanza with no mediatype, except for
+ * lists: a direct list keeps mediatype=list, and on a group list the server
+ * nacks with 479 (SMAX_INVALID) unless type=media, mediatype=list and
+ * `<biz><list>` travel together.
  */
 export function resolveOutboundStanzaShape(
     attrs: Pick<WaOutboundMessageAttrs, 'buttonAddonKind' | 'typeAttr' | 'mediatype'>,
@@ -245,7 +246,8 @@ export function resolveOutboundStanzaShape(
     const flattensForAddon =
         attrs.buttonAddonKind !== null && !(isGroup && attrs.buttonAddonKind === 'list')
     if (flattensForAddon) {
-        return { type: 'text', mediatype: undefined }
+        const mediatype = attrs.buttonAddonKind === 'list' ? 'list' : undefined
+        return { type: 'text', mediatype }
     }
     return { type: attrs.typeAttr, mediatype: attrs.mediatype ?? undefined }
 }
