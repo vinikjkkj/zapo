@@ -316,9 +316,35 @@ test('mailbox persist does not read the stanza from for an own status broadcast'
                 isBroadcast: true,
                 fromMe: true
             },
-            rawNode: { tag: 'message', attrs: { from: 'status@broadcast' } }
+            rawNode: { tag: 'message', attrs: { from: '111111111111111@lid' } }
         })
     })
 
     assert.equal(captured.messages[0].senderJid, 'status@broadcast')
+})
+
+test('mailbox persist attributes an own 1:1 message to the own account with PN addressing', () => {
+    const { captured, writeBehind } = captureWriteBehind()
+    persistIncomingMailboxEntities({
+        logger: createNoopLogger(),
+        writeBehind: writeBehind as never,
+        messageSecretStore: { set: async () => undefined } as never,
+        event: baseEvent({
+            keyOverrides: {
+                id: 'own-pn',
+                remoteJid: '5511888888888@s.whatsapp.net',
+                isGroup: false,
+                fromMe: true
+            },
+            rawNode: {
+                tag: 'message',
+                attrs: {
+                    from: '5511999999999@s.whatsapp.net',
+                    recipient: '5511888888888@s.whatsapp.net'
+                }
+            }
+        })
+    })
+
+    assert.equal(captured.messages[0].senderJid, '5511999999999@s.whatsapp.net')
 })

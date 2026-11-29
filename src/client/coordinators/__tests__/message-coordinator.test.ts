@@ -293,6 +293,7 @@ test('syncSignalSession does not fail when the tc token reissue fails', async ()
 
 const OWN_LID = '111111111111111@lid'
 const PEER_LID = '222222222222222@lid'
+const OWN_PN = '5511999999999@s.whatsapp.net'
 
 test('tryDecryptAddon decrypts an edit of our own 1:1 message even when the parent was stored with the peer as author', async () => {
     const messageSecret = new Uint8Array(32).fill(5)
@@ -352,4 +353,63 @@ test('tryDecryptAddon decrypts an edit of our own 1:1 message even when the pare
     })
 
     assert.deepEqual(emitted, [{ kind: 'message_edit', targetMessageId: 'parent-1' }])
+})
+
+test('tryDecryptAddon still tries the stored parent author alongside our own jids', async () => {
+    const messageSecret = new Uint8Array(32).fill(6)
+    const iv = new Uint8Array(12).fill(4)
+    const encPayload = await encryptAddonPayload({
+        messageSecret,
+        stanzaId: 'parent-2',
+        parentMsgOriginalSender: OWN_PN,
+        modificationSender: PEER_LID,
+        modificationType: WA_USE_CASE_SECRET_MODIFICATION_TYPES.MESSAGE_EDIT,
+        payload: proto.Message.encode({ conversation: 'edited' }).finish(),
+        iv
+    })
+
+    const emitted: string[] = []
+    const coordinator = new WaMessageCoordinator({
+        messageDispatch: {} as never,
+        mediaTransfer: {} as never,
+        mediaRetry: {} as never,
+        mediaUploadOptions: {} as never,
+        logger: createNoopLogger(),
+        messageStore: {} as never,
+        messageSecretStore: {
+            get: async () => ({ secret: messageSecret, senderJid: OWN_PN })
+        } as never,
+        trustedContactToken: {} as never,
+        emitAddon: (event) => {
+            emitted.push(event.targetMessageId)
+        },
+        mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
+        peerDataOperation: createFakePdo().requester,
+        isGroupHistorySendEnabled: () => true,
+        getAbPropNumber: () => 100,
+        getOwnJids: () => [OWN_LID, OWN_PN]
+    })
+
+    await coordinator.tryDecryptAddon({
+        key: {
+            remoteJid: PEER_LID,
+            id: 'edit-2',
+            fromMe: false,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: 0
+        },
+        rawNode: { tag: 'message', attrs: { from: PEER_LID } },
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { remoteJid: PEER_LID, fromMe: true, id: 'parent-2' },
+                encPayload,
+                encIv: iv,
+                secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+            }
+        }
+    })
+
+    assert.deepEqual(emitted, ['parent-2'])
 })

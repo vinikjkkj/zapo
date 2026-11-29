@@ -971,12 +971,7 @@ export class WaMessageCoordinator {
         const modificationSenderRaw = event.key.participant ?? event.key.remoteJid
         if (!modificationSenderRaw) return
 
-        // Our own JIDs lead the candidate lists when we authored the edit or
-        // the parent, so the pair builder tries them before anything derived
-        // from the stanza or from what was stored with the parent.
-        const ownJids = this.getOwnJids()
         const modificationSenderCandidates = collectUniqueUserJids(
-            ...(event.key.fromMe ? ownJids : []),
             event.key.fromMe ? event.rawNode.attrs.from : undefined,
             modificationSenderRaw,
             event.key.participantAlt,
@@ -992,14 +987,43 @@ export class WaMessageCoordinator {
             event.key.isGroup
         )
         const parentMsgOriginalSenderCandidates = collectUniqueUserJids(
-            ...(addon.targetMessageKey.fromMe ? ownJids : []),
             keyParentSender,
             parentEntry.senderJid
         )
-        const senderPairs = buildAddonSenderPairs({
-            parentCandidates: parentMsgOriginalSenderCandidates,
-            modificationCandidates: modificationSenderCandidates
-        })
+        const senderPairs = [
+            ...buildAddonSenderPairs({
+                parentCandidates: parentMsgOriginalSenderCandidates,
+                modificationCandidates: modificationSenderCandidates
+            })
+        ]
+
+        // When this account authored the parent or the edit, also try its own
+        // JIDs as the author. They are appended after the pairs above, so
+        // nothing tried before is dropped or reordered; this only adds pairs,
+        // for parents stored with the wrong author.
+        const parentIsOurs = addon.targetMessageKey.fromMe
+        if (parentIsOurs || event.key.fromMe) {
+            const ownJids = this.getOwnJids()
+            const pairKey = (pair: (typeof senderPairs)[number]): string =>
+                `${pair.parentMsgOriginalSender}\u0000${pair.modificationSender}`
+            const seen = new Set(senderPairs.map(pairKey))
+            const ownLedPairs = buildAddonSenderPairs({
+                parentCandidates: collectUniqueUserJids(
+                    ...(parentIsOurs ? ownJids : []),
+                    ...parentMsgOriginalSenderCandidates
+                ),
+                modificationCandidates: collectUniqueUserJids(
+                    ...(event.key.fromMe ? ownJids : []),
+                    ...modificationSenderCandidates
+                )
+            })
+            for (const pair of ownLedPairs) {
+                const key = pairKey(pair)
+                if (seen.has(key)) continue
+                seen.add(key)
+                senderPairs.push(pair)
+            }
+        }
 
         const plaintext = await decryptAddonPayloadWithSenderFallback({
             messageSecret: parentEntry.secret,
