@@ -3,6 +3,8 @@ import test from 'node:test'
 
 import { WaMessageCoordinator } from '@client/coordinators/WaMessageCoordinator'
 import { createNoopLogger } from '@infra/log/types'
+import { encryptAddonPayload } from '@message/crypto/addon-crypto'
+import { WA_USE_CASE_SECRET_MODIFICATION_TYPES } from '@message/crypto/use-case-secret'
 import type { WaMediaRetryRequest, WaMediaRetryRequester } from '@message/primitives/media-retry'
 import type { PeerDataOperationRequester } from '@message/primitives/peer-data-operation'
 import { proto, type Proto } from '@proto'
@@ -49,7 +51,8 @@ function createCoordinator(
         mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
         peerDataOperation,
         isGroupHistorySendEnabled: () => true,
-        getAbPropNumber: () => 100
+        getAbPropNumber: () => 100,
+        getOwnJids: () => []
     })
 }
 
@@ -218,7 +221,8 @@ function createSyncSessionCoordinator(options: { readonly reissueFails?: boolean
         mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
         peerDataOperation: createFakePdo().requester,
         isGroupHistorySendEnabled: () => true,
-        getAbPropNumber: () => 100
+        getAbPropNumber: () => 100,
+        getOwnJids: () => []
     })
     return { coordinator, dispatched, reissued }
 }
@@ -285,4 +289,189 @@ test('syncSignalSession does not fail when the tc token reissue fails', async ()
     const { coordinator } = createSyncSessionCoordinator({ reissueFails: true })
 
     await coordinator.syncSignalSession(SYNC_JID, { reasonIdentity: true })
+})
+
+const OWN_LID = '111111111111111@lid'
+const PEER_LID = '222222222222222@lid'
+const PEER_PN = '5511888888888@s.whatsapp.net'
+const OWN_PN = '5511999999999@s.whatsapp.net'
+
+test('tryDecryptAddon decrypts an edit of our own 1:1 message even when the parent was stored with the peer as author', async () => {
+    const messageSecret = new Uint8Array(32).fill(5)
+    const iv = new Uint8Array(12).fill(9)
+    const encPayload = await encryptAddonPayload({
+        messageSecret,
+        stanzaId: 'parent-1',
+        parentMsgOriginalSender: OWN_LID,
+        modificationSender: OWN_LID,
+        modificationType: WA_USE_CASE_SECRET_MODIFICATION_TYPES.MESSAGE_EDIT,
+        payload: proto.Message.encode({ conversation: 'edited' }).finish(),
+        iv
+    })
+
+    const emitted: { readonly kind: string; readonly targetMessageId: string }[] = []
+    const coordinator = new WaMessageCoordinator({
+        messageDispatch: {} as never,
+        mediaTransfer: {} as never,
+        mediaRetry: {} as never,
+        mediaUploadOptions: {} as never,
+        logger: createNoopLogger(),
+        messageStore: {} as never,
+        // Stored the way older versions persisted it: the chat peer as author
+        messageSecretStore: {
+            get: async () => ({ secret: messageSecret, senderJid: PEER_LID })
+        } as never,
+        trustedContactToken: {} as never,
+        emitAddon: (event) => {
+            emitted.push({ kind: event.kind, targetMessageId: event.targetMessageId })
+        },
+        mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
+        peerDataOperation: createFakePdo().requester,
+        isGroupHistorySendEnabled: () => true,
+        getAbPropNumber: () => 100,
+        getOwnJids: () => [OWN_LID, undefined]
+    })
+
+    await coordinator.tryDecryptAddon({
+        key: {
+            remoteJid: PEER_LID,
+            id: 'edit-1',
+            fromMe: true,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: 0
+        },
+        rawNode: { tag: 'message', attrs: { from: OWN_LID, recipient: PEER_LID } },
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { remoteJid: PEER_LID, fromMe: true, id: 'parent-1' },
+                encPayload,
+                encIv: iv,
+                secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+            }
+        }
+    })
+
+    assert.deepEqual(emitted, [{ kind: 'message_edit', targetMessageId: 'parent-1' }])
+})
+
+test('tryDecryptAddon keeps the stored parent author pair when own jids are added', async () => {
+    const messageSecret = new Uint8Array(32).fill(6)
+    const iv = new Uint8Array(12).fill(4)
+    const encPayload = await encryptAddonPayload({
+        messageSecret,
+        stanzaId: 'parent-2',
+        parentMsgOriginalSender: OWN_PN,
+        modificationSender: PEER_LID,
+        modificationType: WA_USE_CASE_SECRET_MODIFICATION_TYPES.MESSAGE_EDIT,
+        payload: proto.Message.encode({ conversation: 'edited' }).finish(),
+        iv
+    })
+
+    const emitted: string[] = []
+    const coordinator = new WaMessageCoordinator({
+        messageDispatch: {} as never,
+        mediaTransfer: {} as never,
+        mediaRetry: {} as never,
+        mediaUploadOptions: {} as never,
+        logger: createNoopLogger(),
+        messageStore: {} as never,
+        messageSecretStore: {
+            get: async () => ({ secret: messageSecret, senderJid: OWN_PN })
+        } as never,
+        trustedContactToken: {} as never,
+        emitAddon: (event) => {
+            emitted.push(event.targetMessageId)
+        },
+        mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
+        peerDataOperation: createFakePdo().requester,
+        isGroupHistorySendEnabled: () => true,
+        getAbPropNumber: () => 100,
+        getOwnJids: () => [OWN_LID, OWN_PN]
+    })
+
+    await coordinator.tryDecryptAddon({
+        key: {
+            remoteJid: PEER_LID,
+            id: 'edit-2',
+            fromMe: false,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: 0
+        },
+        rawNode: { tag: 'message', attrs: { from: PEER_LID } },
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { remoteJid: PEER_LID, fromMe: true, id: 'parent-2' },
+                encPayload,
+                encIv: iv,
+                secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+            }
+        }
+    })
+
+    assert.deepEqual(emitted, ['parent-2'])
+})
+
+test('tryDecryptAddon resolves a PN-addressed edit of our own message through our own jids when the stored author is wrong', async () => {
+    const messageSecret = new Uint8Array(32).fill(8)
+    const iv = new Uint8Array(12).fill(2)
+    const encPayload = await encryptAddonPayload({
+        messageSecret,
+        stanzaId: 'parent-3',
+        parentMsgOriginalSender: OWN_PN,
+        modificationSender: OWN_PN,
+        modificationType: WA_USE_CASE_SECRET_MODIFICATION_TYPES.MESSAGE_EDIT,
+        payload: proto.Message.encode({ conversation: 'edited' }).finish(),
+        iv
+    })
+
+    const emitted: string[] = []
+    const coordinator = new WaMessageCoordinator({
+        messageDispatch: {} as never,
+        mediaTransfer: {} as never,
+        mediaRetry: {} as never,
+        mediaUploadOptions: {} as never,
+        logger: createNoopLogger(),
+        messageStore: {} as never,
+        // Stored with the peer as author, so only a pair built from our own
+        // jids can authenticate
+        messageSecretStore: {
+            get: async () => ({ secret: messageSecret, senderJid: PEER_PN })
+        } as never,
+        trustedContactToken: {} as never,
+        emitAddon: (event) => {
+            emitted.push(event.targetMessageId)
+        },
+        mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
+        peerDataOperation: createFakePdo().requester,
+        isGroupHistorySendEnabled: () => true,
+        getAbPropNumber: () => 100,
+        getOwnJids: () => [OWN_LID, OWN_PN]
+    })
+
+    await coordinator.tryDecryptAddon({
+        key: {
+            remoteJid: PEER_PN,
+            id: 'edit-3',
+            fromMe: true,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: 0
+        },
+        rawNode: { tag: 'message', attrs: { from: OWN_PN, recipient: PEER_PN } },
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { remoteJid: PEER_PN, fromMe: true, id: 'parent-3' },
+                encPayload,
+                encIv: iv,
+                secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+            }
+        }
+    })
+
+    assert.deepEqual(emitted, ['parent-3'])
 })
