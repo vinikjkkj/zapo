@@ -79,6 +79,21 @@ function persistContacts(
     }
 }
 
+/**
+ * Author of an incoming message. In a 1:1 chat `key.remoteJid` is always the
+ * other side of the chat, so for a message our own account sent from another
+ * device the author is the stanza's `from`, not `remoteJid`.
+ */
+function resolveIncomingSenderJid(event: WaIncomingMessageEvent): string {
+    const { key, rawNode } = event
+    const explicit = key.participant ?? rawNode.attrs.participant
+    if (explicit) return explicit
+    if (key.fromMe && !key.isGroup && !key.isBroadcast && rawNode.attrs.from) {
+        return rawNode.attrs.from
+    }
+    return key.remoteJid
+}
+
 export function persistIncomingMailboxEntities(options: WaPersistIncomingMailboxOptions): void {
     const { logger, writeBehind, messageSecretStore, persistAllSecrets, event } = options
     const stanzaId = event.key.id
@@ -95,8 +110,7 @@ export function persistIncomingMailboxEntities(options: WaPersistIncomingMailbox
         writeBehind.persistMessage({
             id: stanzaId,
             threadJid: chatJid,
-            senderJid:
-                event.key.participant ?? event.rawNode.attrs.participant ?? event.key.remoteJid,
+            senderJid: resolveIncomingSenderJid(event),
             participantJid: event.rawNode.attrs.participant,
             fromMe: event.key.fromMe,
             timestampMs:
@@ -111,8 +125,7 @@ export function persistIncomingMailboxEntities(options: WaPersistIncomingMailbox
             event.message &&
             (persistAllSecrets || needsSecretPersistence(event.message))
         ) {
-            const rawSender =
-                event.key.participant ?? event.rawNode.attrs.participant ?? event.key.remoteJid
+            const rawSender = resolveIncomingSenderJid(event)
             const senderJid = rawSender ? toUserJid(rawSender) : ''
             void messageSecretStore
                 .set(stanzaId, { secret: rawSecret, senderJid })
