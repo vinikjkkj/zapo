@@ -90,6 +90,13 @@ export interface WaMessageCoordinatorDeps {
      * server-side change takes effect without a release.
      */
     readonly getAbPropNumber: (name: WaAbPropName) => number
+    /**
+     * This account's own LID and phone-number JIDs, either of which may be
+     * unknown. When the parent of an add-on (or the add-on itself) was sent
+     * by this account, its author is always one of them, whatever author was
+     * stored with the parent.
+     */
+    readonly getOwnJids: () => readonly (string | undefined)[]
 }
 
 /** MIME type the group-history bundle is uploaded and advertised under. */
@@ -307,6 +314,7 @@ export class WaMessageCoordinator {
     private readonly peerDataOperation: PeerDataOperationRequester
     private readonly isGroupHistorySendEnabled: () => boolean
     private readonly getAbPropNumber: (name: WaAbPropName) => number
+    private readonly getOwnJids: () => readonly (string | undefined)[]
 
     public constructor(deps: WaMessageCoordinatorDeps) {
         this.messageDispatch = deps.messageDispatch
@@ -322,6 +330,7 @@ export class WaMessageCoordinator {
         this.peerDataOperation = deps.peerDataOperation
         this.isGroupHistorySendEnabled = deps.isGroupHistorySendEnabled
         this.getAbPropNumber = deps.getAbPropNumber
+        this.getOwnJids = deps.getOwnJids
     }
 
     /**
@@ -962,7 +971,12 @@ export class WaMessageCoordinator {
         const modificationSenderRaw = event.key.participant ?? event.key.remoteJid
         if (!modificationSenderRaw) return
 
+        // Our own JIDs lead the candidate lists when we authored the edit or
+        // the parent, so the pair builder tries them before anything derived
+        // from the stanza or from what was stored with the parent.
+        const ownJids = this.getOwnJids()
         const modificationSenderCandidates = collectUniqueUserJids(
+            ...(event.key.fromMe ? ownJids : []),
             event.key.fromMe ? event.rawNode.attrs.from : undefined,
             modificationSenderRaw,
             event.key.participantAlt,
@@ -978,6 +992,7 @@ export class WaMessageCoordinator {
             event.key.isGroup
         )
         const parentMsgOriginalSenderCandidates = collectUniqueUserJids(
+            ...(addon.targetMessageKey.fromMe ? ownJids : []),
             keyParentSender,
             parentEntry.senderJid
         )
