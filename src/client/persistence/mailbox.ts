@@ -89,7 +89,7 @@ function resolveIncomingSenderJid(event: WaIncomingMessageEvent): string {
     const explicit = key.participant ?? rawNode.attrs.participant
     if (explicit) return explicit
     if (key.fromMe && !key.isGroup && !key.isBroadcast && rawNode.attrs.from) {
-        return rawNode.attrs.from
+        return toUserJid(rawNode.attrs.from)
     }
     return key.remoteJid
 }

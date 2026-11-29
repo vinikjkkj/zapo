@@ -293,6 +293,7 @@ test('syncSignalSession does not fail when the tc token reissue fails', async ()
 
 const OWN_LID = '111111111111111@lid'
 const PEER_LID = '222222222222222@lid'
+const PEER_PN = '5511888888888@s.whatsapp.net'
 const OWN_PN = '5511999999999@s.whatsapp.net'
 
 test('tryDecryptAddon decrypts an edit of our own 1:1 message even when the parent was stored with the peer as author', async () => {
@@ -355,7 +356,7 @@ test('tryDecryptAddon decrypts an edit of our own 1:1 message even when the pare
     assert.deepEqual(emitted, [{ kind: 'message_edit', targetMessageId: 'parent-1' }])
 })
 
-test('tryDecryptAddon still tries the stored parent author alongside our own jids', async () => {
+test('tryDecryptAddon keeps the stored parent author pair when own jids are added', async () => {
     const messageSecret = new Uint8Array(32).fill(6)
     const iv = new Uint8Array(12).fill(4)
     const encPayload = await encryptAddonPayload({
@@ -412,4 +413,65 @@ test('tryDecryptAddon still tries the stored parent author alongside our own jid
     })
 
     assert.deepEqual(emitted, ['parent-2'])
+})
+
+test('tryDecryptAddon resolves a PN-addressed edit of our own message through our own jids when the stored author is wrong', async () => {
+    const messageSecret = new Uint8Array(32).fill(8)
+    const iv = new Uint8Array(12).fill(2)
+    const encPayload = await encryptAddonPayload({
+        messageSecret,
+        stanzaId: 'parent-3',
+        parentMsgOriginalSender: OWN_PN,
+        modificationSender: OWN_PN,
+        modificationType: WA_USE_CASE_SECRET_MODIFICATION_TYPES.MESSAGE_EDIT,
+        payload: proto.Message.encode({ conversation: 'edited' }).finish(),
+        iv
+    })
+
+    const emitted: string[] = []
+    const coordinator = new WaMessageCoordinator({
+        messageDispatch: {} as never,
+        mediaTransfer: {} as never,
+        mediaRetry: {} as never,
+        mediaUploadOptions: {} as never,
+        logger: createNoopLogger(),
+        messageStore: {} as never,
+        // Stored with the peer as author, so only a pair built from our own
+        // jids can authenticate
+        messageSecretStore: {
+            get: async () => ({ secret: messageSecret, senderJid: PEER_PN })
+        } as never,
+        trustedContactToken: {} as never,
+        emitAddon: (event) => {
+            emitted.push(event.targetMessageId)
+        },
+        mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
+        peerDataOperation: createFakePdo().requester,
+        isGroupHistorySendEnabled: () => true,
+        getAbPropNumber: () => 100,
+        getOwnJids: () => [OWN_LID, OWN_PN]
+    })
+
+    await coordinator.tryDecryptAddon({
+        key: {
+            remoteJid: PEER_PN,
+            id: 'edit-3',
+            fromMe: true,
+            isGroup: false,
+            isBroadcast: false,
+            isNewsletter: false,
+            senderDevice: 0
+        },
+        rawNode: { tag: 'message', attrs: { from: OWN_PN, recipient: PEER_PN } },
+        message: {
+            secretEncryptedMessage: {
+                targetMessageKey: { remoteJid: PEER_PN, fromMe: true, id: 'parent-3' },
+                encPayload,
+                encIv: iv,
+                secretEncType: proto.Message.SecretEncryptedMessage.SecretEncType.MESSAGE_EDIT
+            }
+        }
+    })
+
+    assert.deepEqual(emitted, ['parent-3'])
 })
