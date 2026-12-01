@@ -346,7 +346,17 @@ test('resolveOutboundMessageAttrs matches the individual resolvers', () => {
 
 test('resolveNativeFlowExtensionsMetadata reads the first galaxy_message button like Android', () => {
     const flow = (name: string, buttonParamsJson?: string): Proto.IMessage => ({
-        interactiveMessage: { nativeFlowMessage: { buttons: [{ name, buttonParamsJson }] } }
+        interactiveMessage: {
+            nativeFlowMessage: {
+                buttons: [
+                    { name, buttonParamsJson },
+                    {
+                        name: 'galaxy_message',
+                        buttonParamsJson: '{"well_version":"v9","flow_message_version":"9"}'
+                    }
+                ]
+            }
+        }
     })
     assert.deepEqual(
         resolveNativeFlowExtensionsMetadata(
@@ -359,5 +369,9 @@ test('resolveNativeFlowExtensionsMetadata reads the first galaxy_message button 
         flow_message_version: ''
     })
     assert.equal(resolveNativeFlowExtensionsMetadata(flow('quick_reply', '{}')), null)
+    assert.deepEqual(resolveNativeFlowExtensionsMetadata(flow('galaxy_message', '{bad')), {
+        well_version: '',
+        flow_message_version: ''
+    })
     assert.equal(resolveNativeFlowExtensionsMetadata({ conversation: 'hi' }), null)
 })
