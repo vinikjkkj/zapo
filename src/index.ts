@@ -482,8 +482,9 @@ export type {
 export { proto } from '@proto'
 export type { Proto } from '@proto'
 
-export { WaCatalogError } from '@client'
+export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client'
 export type {
+    WaCatalogErrorCode,
     WaCatalogImage,
     WaCatalogVideo,
     WaCatalogProduct,

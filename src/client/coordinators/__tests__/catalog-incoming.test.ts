@@ -125,7 +125,7 @@ for (const fails of [false, true]) {
     })
 }
 
-test('failed recovery dispatch is consumed even without recognized bulletin children', async () => {
+test('failed recovery dispatch is consumed and unrecognized siblings are still reported', async () => {
     const { runtime, unhandled } = createIncomingRuntime()
     const coordinator = new WaIncomingNodeCoordinator({
         logger: createNoopLogger(),
@@ -149,5 +149,7 @@ test('failed recovery dispatch is consumed even without recognized bulletin chil
         ]
     })
     assert.equal(calls, 1)
-    assert.deepEqual(unhandled, [])
+    assert.equal(unhandled.length, 1)
+    assert.match(JSON.stringify(unhandled), /unknown_bulletin/)
+    assert.doesNotMatch(JSON.stringify(unhandled), /private-nonce|recovery_nonce/)
 })

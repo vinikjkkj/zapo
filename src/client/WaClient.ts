@@ -665,8 +665,8 @@ class WaClientImpl extends EventEmitter {
         return this.deps.profileCoordinator
     }
     /**
-     * Business coordinator: business profile, verified-name lookups. Reads
-     * work from any account; **writes (`editBusinessProfile`,
+     * Business coordinator: business profile, verified-name lookups and catalog
+     * reads (`getCatalog`, `getProduct`). Reads work from any account; **writes (`editBusinessProfile`,
      * `updateCoverPhoto`, `deleteCoverPhoto`) are business-only** and throw
      * on regular accounts. See {@link WaBusinessCoordinator}.
      */

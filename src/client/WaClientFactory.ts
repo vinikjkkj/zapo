@@ -2,6 +2,7 @@ import { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
 import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/types'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
+import { createCatalogHttpRequest } from '@client/catalog-query'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { WaAbPropsCoordinator } from '@client/coordinators/WaAbPropsCoordinator'
@@ -259,10 +260,12 @@ function validateProxyOptions(options: WaClientOptions): void {
         readonly ws?: unknown
         readonly mediaUpload?: unknown
         readonly mediaDownload?: unknown
+        readonly catalog?: unknown
     }
     assertProxyTransport(proxy?.ws, 'proxy.ws')
     assertProxyTransport(proxy?.mediaUpload, 'proxy.mediaUpload')
     assertProxyTransport(proxy?.mediaDownload, 'proxy.mediaDownload')
+    assertProxyTransport(proxy?.catalog, 'proxy.catalog')
 }
 
 export function resolveWaClientBase(options: WaClientOptions, logger: Logger): WaClientBase {
@@ -697,6 +700,12 @@ export function buildWaClientDependencies(input: {
             abPropsCoordinator.getConfigValue<number>(
                 'ctwa_ad_account_nonce_push_wait_timeout_web'
             ) * 1_000,
+        catalogRequest: createCatalogHttpRequest(
+            options.proxy?.catalog ??
+                options.proxy?.ws ??
+                options.proxy?.mediaUpload ??
+                options.proxy?.mediaDownload
+        ),
         queryWithContext: runtime.queryWithContext,
         mediaTransfer,
         getMediaConn: () => getClientMediaConn(mediaMessageBuildOptions),

@@ -5,34 +5,30 @@ import {
     type WaCatalogProduct,
     type WaCatalogQueryOptions
 } from '@client/catalog'
-import { queryCatalogGraphql } from '@client/catalog-query'
+import { queryCatalogGraphql, type WaCatalogHttpRequest } from '@client/catalog-query'
 import {
     parseCatalogNonceNotification,
     parseCatalogNonceResult,
-    parseCatalogProduct,
-    parseCatalogTokenResult,
-    requireCatalogRecord
+    parseCatalogPage,
+    parseCatalogProductResponse,
+    parseCatalogTokenResult
 } from '@client/events/catalog'
+import { buildInboundAck, sendSafeAck } from '@client/events/incoming'
 import type { Logger } from '@infra/log/types'
-import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
+import type { WaMexOperationVariables } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
 import { isLidJid, isUserJid, normalizeRecipientJid, toUserJid } from '@protocol/jid'
 import { buildCatalogNonceIq, buildCatalogTokenIq } from '@transport/node/builders/catalog'
-import { buildAckNode } from '@transport/node/builders/global'
 import type { BinaryNode } from '@transport/types'
 
-/** Catalog reads exposed through client.business. Account-owner reads authenticate internally.
- * @example `const page = await client.business.getCatalog(businessJid)`
- */
+/** Catalog reads exposed through client.business. Account-owner reads authenticate internally. */
 export interface WaBusinessCatalogOperations {
-    /** Reads one catalog page, using the owner view for the current account.
+    /** Reads one catalog page (owner view for the current account); empty when there is no catalog.
      * @throws WaCatalogError on query, authentication, recovery or malformed-response failures.
-     * @example `const next = await client.business.getCatalog(jid, { after: page.after ?? undefined })`
      */
     readonly getCatalog: (jid: string, options?: WaCatalogPageOptions) => Promise<WaCatalogPage>
-    /** Reads a product, or null when the server reports it missing.
+    /** Reads a product, or null when the product or the catalog does not exist.
      * @throws WaCatalogError on other query/authentication failures.
-     * @example `const product = await client.business.getProduct(jid, '123')`
      */
     readonly getProduct: (
         jid: string,
@@ -49,7 +45,7 @@ interface CatalogDependencies {
         timeoutMs?: number
     ) => Promise<BinaryNode>
     readonly sendNode: (node: BinaryNode) => Promise<void>
-    readonly mediaTransfer: WaMediaTransferClient
+    readonly catalogRequest: WaCatalogHttpRequest
     readonly isOwnJid: (jid: string) => boolean
     readonly isConnected: () => boolean
     readonly getNonceWaitMs?: () => number
@@ -69,12 +65,20 @@ function productId(value: string): string {
     return value
 }
 
-/** Normalizes optional catalog metadata and rejects non-string values. */
-function nullableText(value: unknown): string | null {
-    if (value === null || value === undefined || value === '') return null
-    if (typeof value !== 'string')
-        throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog text is invalid')
-    return value
+/** Auth failures that end with a cooldown instead of repeating IQ 118 + 104 on every call. */
+const AUTH_COOLDOWN_CODES: ReadonlySet<string> = new Set([
+    'CATALOG_THROTTLED',
+    'CATALOG_RECOVERY_REQUIRED',
+    'CATALOG_NONCE_TIMEOUT'
+])
+
+/** True for GraphQL errors meaning the business has no catalog or the product is missing. */
+function isNotFound(error: unknown, codes: readonly number[]): boolean {
+    return (
+        error instanceof WaCatalogError &&
+        error.remoteCode !== null &&
+        codes.includes(error.remoteCode)
+    )
 }
 
 /** Prevents work from a disconnected session from completing on a new connection. */
@@ -83,12 +87,14 @@ function assertActive(signal: AbortSignal): void {
         throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog connection closed')
 }
 
-/** Creates catalog operations and private connection-scoped authentication state.
- * @example `const catalog = createBusinessCatalogCoordinator(dependencies)`
+/** Creates catalog operations and private owner-authentication state.
+ * The token is dropped on a `connection` close event or a server rejection (190/400);
+ * transparent socket reconnects keep it.
  */
 export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
     let controller = new AbortController()
     let cachedToken: string | null = null
+    let cooldown: { readonly until: number; readonly error: WaCatalogError } | null = null
     let tokenPromise: Promise<string> | null = null
     let pendingNonce: {
         readonly resolve: (nonce: string) => void
@@ -148,16 +154,28 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
         throw new WaCatalogError('CATALOG_AUTH_FAILED', 'catalog authentication failed')
     }
 
-    /** Shares one authentication exchange and caches its token only for the active connection. */
+    /** Shares one authentication exchange, caches its token and fails fast during a cooldown. */
     function getToken(signal: AbortSignal): Promise<string> {
         if (cachedToken) return Promise.resolve(cachedToken)
         if (tokenPromise) return tokenPromise
+        if (cooldown && Date.now() < cooldown.until) {
+            const { code, message, remoteCode } = cooldown.error
+            return Promise.reject(new WaCatalogError(code, message, remoteCode))
+        }
+        cooldown = null
         const promise = acquireToken(signal)
-            .then((token) => {
-                assertActive(signal)
-                cachedToken = token
-                return token
-            })
+            .then(
+                (token) => {
+                    assertActive(signal)
+                    cachedToken = token
+                    return token
+                },
+                (error: unknown) => {
+                    if (error instanceof WaCatalogError && AUTH_COOLDOWN_CODES.has(error.code))
+                        cooldown = { until: Date.now() + WA_CATALOG.AUTH_COOLDOWN_MS, error }
+                    throw error
+                }
+            )
             .finally(() => {
                 if (tokenPromise === promise) tokenPromise = null
             })
@@ -199,7 +217,7 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
             : WA_CATALOG.PUBLIC_APPLICATION_TOKEN
         assertActive(request.signal)
         try {
-            const data = await queryCatalogGraphql(deps.mediaTransfer, {
+            const data = await queryCatalogGraphql(deps.catalogRequest, {
                 owner: request.owner,
                 token,
                 docId: request.owner ? ownerId : publicId,
@@ -225,81 +243,73 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
     const operations: WaBusinessCatalogOperations = {
         getCatalog: async (jid, options) => {
             const request = prepare(jid, options)
-            const data = await query(
-                request,
-                WA_CATALOG.PUBLIC_CATALOG_QUERY,
-                WA_CATALOG.OWNER_CATALOG_QUERY,
-                {
-                    request: {
-                        product_catalog: {
-                            jid: request.jid,
-                            width: request.width,
-                            height: request.height,
-                            limit: '10',
-                            after: options?.after,
-                            allow_shop_source: request.owner ? false : 'ALLOWSHOPSOURCE_FALSE'
-                        },
-                        ...(request.owner ? { platform: 'WEB' } : {})
-                    }
+            const catalog = {
+                jid: request.jid,
+                width: request.width,
+                height: request.height,
+                limit: '10',
+                after: options?.after
+            }
+            const variables: WaMexOperationVariables['QueryCatalog'] | Record<string, unknown> =
+                request.owner
+                    ? {
+                          request: {
+                              product_catalog: { ...catalog, allow_shop_source: false },
+                              platform: 'WEB'
+                          }
+                      }
+                    : {
+                          request: {
+                              product_catalog: {
+                                  ...catalog,
+                                  allow_shop_source: 'ALLOWSHOPSOURCE_FALSE'
+                              }
+                          }
+                      }
+            try {
+                const data = await query(
+                    request,
+                    WA_CATALOG.PUBLIC_CATALOG_QUERY,
+                    WA_CATALOG.OWNER_CATALOG_QUERY,
+                    variables
+                )
+                return parseCatalogPage(data, request.owner)
+            } catch (error) {
+                if (!isNotFound(error, [WA_CATALOG.NO_CATALOG_ERROR])) throw error
+                return {
+                    products: [],
+                    after: null,
+                    before: null,
+                    catalogId: null,
+                    catalogName: null
                 }
-            )
-            const container = requireCatalogRecord(
-                data[
-                    request.owner
-                        ? 'xfb_whatsapp_catalog'
-                        : 'xwa_product_catalog_get_product_catalog'
-                ]
-            )
-            const catalog =
-                container.product_catalog === null || container.product_catalog === undefined
-                    ? null
-                    : requireCatalogRecord(container.product_catalog)
-            const values = catalog ? catalog.products : []
-            if (!Array.isArray(values))
-                throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog products are invalid')
-            const paging =
-                catalog?.paging === null || catalog?.paging === undefined
-                    ? null
-                    : requireCatalogRecord(catalog.paging)
-            return {
-                products: values.map(parseCatalogProduct),
-                after: nullableText(paging?.after),
-                before: nullableText(paging?.before),
-                catalogId: nullableText(catalog?.catalog_id),
-                catalogName: nullableText(catalog?.catalog_name)
             }
         },
         getProduct: async (jid, id, options) => {
             productId(id)
             const request = prepare(jid, options)
+            const variables: WaMexOperationVariables['QueryCatalogProduct'] = {
+                request: {
+                    product: {
+                        jid: request.jid,
+                        product_id: id,
+                        width: request.width,
+                        height: request.height,
+                        fetch_compliance_info: 'false'
+                    }
+                }
+            }
             try {
                 const data = await query(
                     request,
                     WA_CATALOG.PUBLIC_PRODUCT_QUERY,
                     WA_CATALOG.OWNER_PRODUCT_QUERY,
-                    {
-                        request: {
-                            product: {
-                                jid: request.jid,
-                                product_id: id,
-                                width: request.width,
-                                height: request.height,
-                                fetch_compliance_info: 'false'
-                            }
-                        }
-                    }
+                    variables
                 )
-                const container = requireCatalogRecord(
-                    data[
-                        request.owner
-                            ? 'xfb_whatsapp_catalog_product'
-                            : 'xwa_product_catalog_get_product'
-                    ]
-                )
-                const catalog = requireCatalogRecord(container.product_catalog)
-                return parseCatalogProduct(catalog.product)
+                return parseCatalogProductResponse(data, request.owner)
             } catch (error) {
-                if (error instanceof WaCatalogError && error.remoteCode === 2498052) return null
+                const missing = [WA_CATALOG.NO_CATALOG_ERROR, WA_CATALOG.PRODUCT_NOT_FOUND_ERROR]
+                if (isNotFound(error, missing)) return null
                 throw error
             }
         }
@@ -318,8 +328,8 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
                 deps.logger.trace('invalid catalog nonce consumed', { code: error.code })
             }
             // Consume malformed private pushes too, so generic events never expose the nonce.
-            if (node.tag === 'notification' && node.attrs.id)
-                await deps.sendNode(buildAckNode({ kind: 'notification', node }))
+            const ack = node.attrs.id ? buildInboundAck(node) : null
+            if (ack) await sendSafeAck(deps.logger, deps.sendNode, ack)
             return true
         },
         resetCatalog: (): void => {

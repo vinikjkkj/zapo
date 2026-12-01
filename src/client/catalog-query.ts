@@ -1,20 +1,65 @@
+import https from 'node:https'
 import type { Readable } from 'node:stream'
 
 import { WaCatalogError } from '@client/catalog'
 import { requireCatalogRecord } from '@client/events/catalog'
-import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { WA_CATALOG } from '@protocol/catalog'
-import { TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
+import { isProxyAgent } from '@transport/proxy'
+import type { WaProxyTransport } from '@transport/types'
+import { readAllBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 import { tryAsRecord } from '@util/coercion'
 
-/** Executes one catalog HTTP query with bounded response size and cancellation.
- * The deadline and connection cancellation cover both headers and body consumption.
- * Transport failures become WaCatalogError without exposing raw errors or credentials.
- * Authentication values are sent only in the request body.
- * @example `const data = await queryCatalogGraphql(transfer, query)`
+/** Catalog HTTP response body with its status (an IncomingMessage in production). */
+export type WaCatalogHttpResponse = Readable & { readonly statusCode?: number }
+
+/** Sends one catalog POST and resolves once response headers arrive. */
+export type WaCatalogHttpRequest = (
+    url: string,
+    body: Uint8Array,
+    signal: AbortSignal
+) => Promise<WaCatalogHttpResponse>
+
+/** Builds the catalog HTTP sender. A configured proxy that is not an http.Agent fails every
+ * request with CATALOG_PROXY_UNSUPPORTED instead of falling back to a direct connection.
+ */
+export function createCatalogHttpRequest(
+    proxy: WaProxyTransport | undefined
+): WaCatalogHttpRequest {
+    if (proxy && !isProxyAgent(proxy)) {
+        return () =>
+            Promise.reject(
+                new WaCatalogError(
+                    'CATALOG_PROXY_UNSUPPORTED',
+                    'catalog proxy must be an http.Agent-style proxy'
+                )
+            )
+    }
+    return (url, body, signal) =>
+        new Promise<WaCatalogHttpResponse>((resolve, reject) => {
+            const request = https.request(
+                url,
+                {
+                    method: 'POST',
+                    agent: proxy,
+                    signal,
+                    headers: {
+                        Accept: 'application/json',
+                        'Content-Type': 'application/json',
+                        'Content-Length': String(body.byteLength)
+                    }
+                },
+                resolve
+            )
+            request.once('error', reject)
+            request.end(body)
+        })
+}
+
+/** Executes one catalog GraphQL query with bounded response size, deadline and cancellation.
+ * Failures become WaCatalogError without raw errors or credentials.
  */
 export async function queryCatalogGraphql(
-    transfer: WaMediaTransferClient,
+    send: WaCatalogHttpRequest,
     query: {
         readonly owner: boolean
         readonly token: string
@@ -25,10 +70,10 @@ export async function queryCatalogGraphql(
     }
 ): Promise<Record<string, unknown>> {
     const controller = new AbortController()
-    let responseBody: Readable | null | undefined
+    let response: WaCatalogHttpResponse | undefined
     const abort = (error: WaCatalogError): void => {
         controller.abort(error)
-        responseBody?.destroy()
+        response?.destroy()
     }
     const onDisconnect = (): void =>
         abort(new WaCatalogError('CATALOG_DISCONNECTED', 'catalog connection closed'))
@@ -48,39 +93,30 @@ export async function queryCatalogGraphql(
                 ...(query.owner ? { locale: query.locale } : { lang: query.locale })
             })
         )
-        const response = await transfer.uploadStream({
-            url: query.owner ? WA_CATALOG.OWNER_ENDPOINT : WA_CATALOG.PUBLIC_ENDPOINT,
-            method: 'POST',
-            headers: { Accept: 'application/json' },
-            contentType: 'application/json',
+        response = await send(
+            query.owner ? WA_CATALOG.OWNER_ENDPOINT : WA_CATALOG.PUBLIC_ENDPOINT,
             body,
-            signal: controller.signal,
-            timeoutMs: WA_CATALOG.QUERY_TIMEOUT_MS
-        })
-        responseBody = response.body
+            controller.signal
+        )
         if (controller.signal.aborted) throw controller.signal.reason
-        const bytes = await transfer.readResponseBytes(response, WA_CATALOG.MAX_RESPONSE_BYTES)
+        const status = response.statusCode ?? 500
+        const ok = status >= 200 && status < 300
+        const bytes = await readAllBytes(response, { maxBytes: WA_CATALOG.MAX_RESPONSE_BYTES })
         if (controller.signal.aborted) throw controller.signal.reason
         let payload: Record<string, unknown>
         try {
             payload = requireCatalogRecord(JSON.parse(TEXT_DECODER.decode(bytes)))
         } catch {
-            if (!response.ok) {
-                throw new WaCatalogError(
-                    'CATALOG_QUERY_FAILED',
-                    'catalog query failed',
-                    response.status
-                )
-            }
+            if (!ok)
+                throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog query failed', status)
             throw new WaCatalogError(
                 'CATALOG_INVALID_RESPONSE',
                 'catalog response is not a JSON object'
             )
         }
         const error = tryAsRecord(Array.isArray(payload.errors) ? payload.errors[0] : payload.error)
-        if (error || (Array.isArray(payload.errors) && payload.errors.length > 0) || !response.ok) {
-            const remoteCode =
-                typeof error?.code === 'number' ? error.code : response.ok ? null : response.status
+        if (error || (Array.isArray(payload.errors) && payload.errors.length > 0) || !ok) {
+            const remoteCode = typeof error?.code === 'number' ? error.code : ok ? null : status
             throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog query failed', remoteCode)
         }
         return requireCatalogRecord(payload.data)
@@ -91,6 +127,6 @@ export async function queryCatalogGraphql(
     } finally {
         clearTimeout(timer)
         query.signal.removeEventListener('abort', onDisconnect)
-        responseBody?.destroy()
+        response?.destroy()
     }
 }

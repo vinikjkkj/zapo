@@ -1,18 +1,18 @@
 import {
     WaCatalogError,
     type WaCatalogImage,
+    type WaCatalogPage,
     type WaCatalogProduct,
     type WaCatalogVideo
 } from '@client/catalog'
+import type { WaMexOperationResponses } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
 import { WA_DEFAULTS } from '@protocol/defaults'
 import { findNodeChild, getNodeTextContent } from '@transport/node/helpers'
 import type { BinaryNode } from '@transport/types'
 import { tryAsRecord } from '@util/coercion'
 
-/** Requires a catalog object without retaining untyped response payloads.
- * @example `const record = requireCatalogRecord(data)`
- */
+/** Requires a catalog object without retaining untyped response payloads. */
 export function requireCatalogRecord(value: unknown): Record<string, unknown> {
     const record = tryAsRecord(value)
     if (!record) throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog object is missing')
@@ -46,9 +46,7 @@ function price(value: unknown): number | null {
     return amount / 1_000
 }
 
-/** Converts a public or owner GraphQL product to the library's typed view.
- * @example `const product = parseCatalogProduct(record)`
- */
+/** Converts a public or owner GraphQL product to the library's typed view. */
 export function parseCatalogProduct(value: unknown): WaCatalogProduct {
     const item = requireCatalogRecord(value)
     const media =
@@ -116,8 +114,55 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
     }
 }
 
+/** Response field holding the public / owner catalog envelope. */
+const CATALOG_FIELDS = Object.freeze({
+    public: 'xwa_product_catalog_get_product_catalog' satisfies keyof WaMexOperationResponses['QueryCatalog'],
+    owner: 'xfb_whatsapp_catalog'
+} as const)
+
+/** Response field holding the public / owner product envelope. */
+const PRODUCT_FIELDS = Object.freeze({
+    public: 'xwa_product_catalog_get_product' satisfies keyof WaMexOperationResponses['QueryCatalogProduct'],
+    owner: 'xfb_whatsapp_catalog_product'
+} as const)
+
+/** Reads a catalog page from a public or owner GraphQL `data` object. */
+export function parseCatalogPage(data: Record<string, unknown>, owner: boolean): WaCatalogPage {
+    const container = requireCatalogRecord(
+        data[owner ? CATALOG_FIELDS.owner : CATALOG_FIELDS.public]
+    )
+    const catalog =
+        container.product_catalog === null || container.product_catalog === undefined
+            ? null
+            : requireCatalogRecord(container.product_catalog)
+    const values = catalog ? catalog.products : []
+    if (!Array.isArray(values))
+        throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog products are invalid')
+    const paging =
+        catalog?.paging === null || catalog?.paging === undefined
+            ? null
+            : requireCatalogRecord(catalog.paging)
+    return {
+        products: values.map(parseCatalogProduct),
+        after: nullableString(paging?.after),
+        before: nullableString(paging?.before),
+        catalogId: nullableString(catalog?.catalog_id),
+        catalogName: nullableString(catalog?.catalog_name)
+    }
+}
+
+/** Reads one product from a public or owner GraphQL `data` object. */
+export function parseCatalogProductResponse(
+    data: Record<string, unknown>,
+    owner: boolean
+): WaCatalogProduct {
+    const container = requireCatalogRecord(
+        data[owner ? PRODUCT_FIELDS.owner : PRODUCT_FIELDS.public]
+    )
+    return parseCatalogProduct(requireCatalogRecord(container.product_catalog).product)
+}
+
 /** Checks a private account IQ result without including secret fields in errors.
- * @example `assertCatalogAuthResult(node)`
  */
 export function assertCatalogAuthResult(node: BinaryNode): void {
     if (node.tag !== 'iq' || node.attrs.from !== WA_DEFAULTS.HOST_DOMAIN) {
@@ -142,7 +187,6 @@ export function assertCatalogAuthResult(node: BinaryNode): void {
 }
 
 /** Parses nonce-request status; recovery is reported without the account email.
- * @example `parseCatalogNonceResult(node)`
  */
 export function parseCatalogNonceResult(node: BinaryNode): void {
     assertCatalogAuthResult(node)
@@ -158,7 +202,6 @@ export function parseCatalogNonceResult(node: BinaryNode): void {
 }
 
 /** Reads a private token from the successful exchange. Never log the return value.
- * @example `const token = parseCatalogTokenResult(node)`
  */
 export function parseCatalogTokenResult(node: BinaryNode): string {
     assertCatalogAuthResult(node)
@@ -173,7 +216,6 @@ export function parseCatalogTokenResult(node: BinaryNode): string {
 
 /** Reads the account nonce from its server notification or recovery bulletin.
  * Returns null for unrelated nodes. Never log the returned nonce.
- * @example `const nonce = parseCatalogNonceNotification(node)`
  */
 export function parseCatalogNonceNotification(node: BinaryNode): string | null {
     if (node.tag === 'notification' && node.attrs.type === 'business') {

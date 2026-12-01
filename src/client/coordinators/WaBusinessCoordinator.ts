@@ -1,3 +1,4 @@
+import type { WaCatalogHttpRequest } from '@client/catalog-query'
 import {
     createBusinessCatalogCoordinator,
     type WaBusinessCatalogOperations
@@ -93,6 +94,7 @@ interface WaBusinessCoordinatorOptions {
     readonly isOwnJid: (jid: string) => boolean
     readonly isConnected: () => boolean
     readonly getNonceWaitMs?: () => number
+    readonly catalogRequest: WaCatalogHttpRequest
     readonly queryWithContext: (
         context: string,
         node: BinaryNode,

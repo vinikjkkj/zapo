@@ -511,10 +511,9 @@ export class WaIncomingNodeCoordinator {
         if (recoveryNonce && children.length > 1) {
             // Dispatch private recovery data separately before public bulletin events.
             try {
-                handled = await this.dispatchIncomingNode({ ...node, content: [recoveryNonce] })
+                await this.dispatchIncomingNode({ ...node, content: [recoveryNonce] })
             } catch (error) {
-                handled = true
-                this.logger.trace('recovery nonce dispatch failed', {
+                this.logger.warn('recovery nonce dispatch failed', {
                     message: toError(error).message
                 })
             }
@@ -582,6 +581,13 @@ export class WaIncomingNodeCoordinator {
                 })
             })
             handled = true
+        }
+        if (publicNode !== node) {
+            // The private nonce is consumed; report siblings only, without the nonce.
+            if (!handled) {
+                this.runtime.emitUnhandledIncomingNode(createUnhandledIncomingNodeEvent(publicNode))
+            }
+            return true
         }
         return handled
     }

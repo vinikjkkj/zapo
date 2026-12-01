@@ -1,7 +1,7 @@
-/** Catalog wire constants used by the business coordinator.
- * The application token is a public client identifier shipped by WhatsApp, not an account credential.
- * Query IDs and endpoints follow the upstream protocol and may change between library releases.
- * @example `const timeoutMs = WA_CATALOG.QUERY_TIMEOUT_MS`
+import { WA_MEX_PERSIST_IDS } from '@mex'
+
+/** Catalog wire constants. The application token is WhatsApp's public client identifier.
+ * Public query IDs come from the vendored MEX spec; owner query IDs are not in it.
  */
 export const WA_CATALOG = Object.freeze({
     PUBLIC_APPLICATION_TOKEN: 'WA|787118555984857|7bb1544a3599aa180ac9a3f7688ba243',
@@ -13,9 +13,14 @@ export const WA_CATALOG = Object.freeze({
     RECOVERY_USE_CASE: '547',
     NONCE_WAIT_MS: 20_000,
     QUERY_TIMEOUT_MS: 32_000,
+    AUTH_COOLDOWN_MS: 60_000,
     MAX_RESPONSE_BYTES: 4 * 1_024 * 1_024,
-    PUBLIC_CATALOG_QUERY: '30445081048424116',
+    /** GraphQL error for a business without a catalog. */
+    NO_CATALOG_ERROR: 2498052,
+    /** GraphQL error for a missing product or malformed product ID. */
+    PRODUCT_NOT_FOUND_ERROR: 2498053,
+    PUBLIC_CATALOG_QUERY: WA_MEX_PERSIST_IDS.QueryCatalog.docId,
     OWNER_CATALOG_QUERY: '9957894520961099',
-    PUBLIC_PRODUCT_QUERY: '9660926520672123',
+    PUBLIC_PRODUCT_QUERY: WA_MEX_PERSIST_IDS.QueryCatalogProduct.docId,
     OWNER_PRODUCT_QUERY: '24529100180014015'
 } as const)

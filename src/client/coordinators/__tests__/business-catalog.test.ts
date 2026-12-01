@@ -3,9 +3,10 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { WaCatalogError } from '@client/catalog'
+import type { WaCatalogHttpRequest } from '@client/catalog-query'
 import { createBusinessCatalogCoordinator } from '@client/coordinators/WaBusinessCatalogCoordinator'
 import { createNoopLogger } from '@infra/log/types'
-import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
+import { WA_MEX_PERSIST_IDS } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
 import type { BinaryNode } from '@transport/types'
 import { TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
@@ -59,47 +60,39 @@ function setup(
     const requests: Request[] = []
     const urls: string[] = []
     let coordinator: Coordinator
-    class Transfer extends WaMediaTransferClient {
-        public override async uploadStream(
-            input: Parameters<WaMediaTransferClient['uploadStream']>[0]
-        ) {
-            assert.ok(input.body instanceof Uint8Array)
-            const request = JSON.parse(TEXT_DECODER.decode(input.body)) as Request
-            requests.push(request)
-            urls.push(input.url!)
-            const owner = input.url === WA_CATALOG.OWNER_ENDPOINT
-            let data: unknown
-            if (request.variables.request.product_catalog) {
-                data = {
-                    [owner ? 'xfb_whatsapp_catalog' : 'xwa_product_catalog_get_product_catalog']: {
-                        product_catalog: {
-                            products: [product],
-                            paging: { after: 'opaque+/=', before: '' },
-                            catalog_id: owner ? 'catalog-id' : null
-                        }
-                    }
-                }
-            } else if (request.variables.request.product) {
-                data = {
-                    [owner ? 'xfb_whatsapp_catalog_product' : 'xwa_product_catalog_get_product']: {
-                        product_catalog: { product }
+    const catalogRequest: WaCatalogHttpRequest = async (url, body) => {
+        const request = JSON.parse(TEXT_DECODER.decode(body)) as Request
+        requests.push(request)
+        urls.push(url)
+        const owner = url === WA_CATALOG.OWNER_ENDPOINT
+        let data: unknown
+        if (request.variables.request.product_catalog) {
+            data = {
+                [owner ? 'xfb_whatsapp_catalog' : 'xwa_product_catalog_get_product_catalog']: {
+                    product_catalog: {
+                        products: [product],
+                        paging: { after: 'opaque+/=', before: '' },
+                        catalog_id: owner ? 'catalog-id' : null
                     }
                 }
             }
-            return {
-                url: input.url!,
-                status: 200,
-                ok: true,
-                headers: {},
-                body: Readable.from([
-                    TEXT_ENCODER.encode(JSON.stringify(options.response?.(request) ?? { data }))
-                ])
+        } else if (request.variables.request.product) {
+            data = {
+                [owner ? 'xfb_whatsapp_catalog_product' : 'xwa_product_catalog_get_product']: {
+                    product_catalog: { product }
+                }
             }
         }
+        return Object.assign(
+            Readable.from([
+                TEXT_ENCODER.encode(JSON.stringify(options.response?.(request) ?? { data }))
+            ]),
+            { statusCode: 200 }
+        )
     }
     coordinator = createBusinessCatalogCoordinator({
         logger: createNoopLogger(),
-        mediaTransfer: new Transfer(),
+        catalogRequest,
         isConnected: () => true,
         isOwnJid: () => options.owner ?? false,
         getNonceWaitMs: () => options.waitMs ?? 100,
@@ -134,7 +127,7 @@ test('catalog public page preserves cursor and encodes decimal-string dimensions
     assert.deepEqual(urls, [WA_CATALOG.PUBLIC_ENDPOINT])
     assert.deepEqual(requests[0], {
         access_token: WA_CATALOG.PUBLIC_APPLICATION_TOKEN,
-        doc_id: WA_CATALOG.PUBLIC_CATALOG_QUERY,
+        doc_id: WA_MEX_PERSIST_IDS.QueryCatalog.docId,
         lang: 'pt_BR',
         variables: {
             request: {
@@ -189,11 +182,16 @@ test('catalog owner auth coalesces callers, accepts early push, caches token and
     assert.equal(iq.length, 4)
 })
 
-test('catalog missing product maps only the known remote not-found error to null', async () => {
-    const missing = setup({
-        response: () => ({ errors: [{ code: 2498052, message: 'private server details' }] })
-    })
-    assert.equal(await missing.coordinator.getProduct('5511@s.whatsapp.net', 'unknown'), null)
+test('catalog missing product maps only the known remote not-found errors to null', async () => {
+    for (const code of [2498052, 2498053]) {
+        for (const owner of [false, true]) {
+            const missing = setup({
+                owner,
+                response: () => ({ errors: [{ code, message: 'private server details' }] })
+            })
+            assert.equal(await missing.coordinator.getProduct('5511@s.whatsapp.net', 'x'), null)
+        }
+    }
     const denied = setup({
         response: () => ({ errors: [{ code: 2498054, message: 'private server details' }] })
     })
@@ -296,10 +294,14 @@ test('catalog missing nonce times out; disconnect cancels waiters', async () => 
     await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), {
         code: 'CATALOG_NONCE_TIMEOUT'
     })
-    const pending = coordinator.getCatalog('5511@s.whatsapp.net')
-    coordinator.resetCatalog()
+    const connected = setup({
+        owner: true,
+        query: async () => result([{ tag: 'result', attrs: { status: 'Success' } }])
+    })
+    const pending = connected.coordinator.getCatalog('5511@s.whatsapp.net')
+    connected.coordinator.resetCatalog()
     await assert.rejects(pending, { code: 'CATALOG_DISCONNECTED' })
-    assert.equal(requests.length, 0)
+    assert.equal(requests.length + connected.requests.length, 0)
 })
 
 test('catalog consumes unsolicited private nonce pushes and ignores unrelated notifications', async () => {
@@ -397,4 +399,83 @@ test('catalog consumes malformed unsolicited server nonce without exposing it', 
         }),
         true
     )
+})
+
+test('catalog for a business without a catalog is an empty page on both routes', async () => {
+    for (const owner of [false, true]) {
+        const { coordinator } = setup({
+            owner,
+            response: () => ({ errors: [{ code: 2498052 }] })
+        })
+        assert.deepEqual(await coordinator.getCatalog('5511@s.whatsapp.net'), {
+            products: [],
+            after: null,
+            before: null,
+            catalogId: null,
+            catalogName: null
+        })
+    }
+    const { coordinator } = setup({ response: () => ({ errors: [{ code: 2498053 }] }) })
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), {
+        remoteCode: 2498053
+    })
+})
+
+test('catalog public query IDs follow the vendored MEX spec', async () => {
+    assert.equal(WA_CATALOG.PUBLIC_CATALOG_QUERY, '29516483177936279')
+    assert.equal(WA_CATALOG.PUBLIC_PRODUCT_QUERY, '28846496438335971')
+    const { coordinator, requests } = setup()
+    await coordinator.getProduct('5511@s.whatsapp.net', '123')
+    assert.equal(requests[0].doc_id, WA_MEX_PERSIST_IDS.QueryCatalogProduct.docId)
+})
+
+test('catalog auth cooldown fails fast after throttle, recovery and nonce timeout', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000 })
+    const throttled: BinaryNode = {
+        tag: 'iq',
+        attrs: { from: 's.whatsapp.net', type: 'error' },
+        content: [{ tag: 'error', attrs: { code: '431' } }]
+    }
+    const recovery = result([{ tag: 'result', attrs: { status: 'RecoveryRequired' } }])
+    for (const [code, node] of [
+        ['CATALOG_THROTTLED', throttled],
+        ['CATALOG_RECOVERY_REQUIRED', recovery]
+    ] as const) {
+        let fail = true
+        const { coordinator, iq } = setup({
+            owner: true,
+            query: async (request, instance) => {
+                if (fail) return node
+                if (request.attrs.smax_id === '118') {
+                    await instance.handleCatalogNotification(nonceNode)
+                    return result([{ tag: 'result', attrs: { status: 'Success' } }])
+                }
+                return result([
+                    { tag: 'access_token', attrs: {}, content: 'private-token' },
+                    { tag: 'session_cookies', attrs: {}, content: '' },
+                    { tag: 'business_person', attrs: { id: 'person' } }
+                ])
+            }
+        })
+        await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
+        assert.equal(iq.length, 1)
+        fail = false
+        await assert.rejects(coordinator.getProduct('5511@s.whatsapp.net', '1'), { code })
+        assert.equal(iq.length, 1)
+        t.mock.timers.tick(WA_CATALOG.AUTH_COOLDOWN_MS)
+        await coordinator.getCatalog('5511@s.whatsapp.net')
+        assert.equal(iq.length, 3)
+    }
+    const { coordinator, iq } = setup({
+        owner: true,
+        waitMs: 5,
+        query: async () => result([{ tag: 'result', attrs: { status: 'Success' } }])
+    })
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), {
+        code: 'CATALOG_NONCE_TIMEOUT'
+    })
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), {
+        code: 'CATALOG_NONCE_TIMEOUT'
+    })
+    assert.equal(iq.length, 1)
 })

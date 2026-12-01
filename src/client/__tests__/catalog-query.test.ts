@@ -1,26 +1,27 @@
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
+import https from 'node:https'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 
-import { queryCatalogGraphql } from '@client/catalog-query'
-import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
+import {
+    createCatalogHttpRequest,
+    queryCatalogGraphql,
+    type WaCatalogHttpRequest,
+    type WaCatalogHttpResponse
+} from '@client/catalog-query'
 import { WA_CATALOG } from '@protocol/catalog'
 import { TEXT_ENCODER } from '@util/bytes'
 
-function transfer(body: string | Uint8Array, status = 200) {
-    class Transfer extends WaMediaTransferClient {
-        public override async uploadStream() {
-            return {
-                url: WA_CATALOG.PUBLIC_ENDPOINT,
-                ok: status === 200,
-                status,
-                headers: {},
-                body: Readable.from([typeof body === 'string' ? TEXT_ENCODER.encode(body) : body])
-            }
-        }
-    }
-    return new Transfer()
+function respond(body: string | Uint8Array, statusCode = 200): WaCatalogHttpResponse {
+    return Object.assign(
+        Readable.from([typeof body === 'string' ? TEXT_ENCODER.encode(body) : body]),
+        { statusCode }
+    )
+}
+
+function transfer(body: string | Uint8Array, status = 200): WaCatalogHttpRequest {
+    return async () => respond(body, status)
 }
 
 const query = {
@@ -88,26 +89,20 @@ for (const mode of ['timeout', 'disconnect'] as const) {
         const reading = new Promise<void>((resolve) => {
             notifyReading = resolve
         })
-        let responseBody: Readable | null | undefined
-        class Transfer extends WaMediaTransferClient {
-            public override uploadStream(
-                input: Parameters<WaMediaTransferClient['uploadStream']>[0]
-            ) {
-                return super.uploadStream({ ...input, url })
-            }
-            public override readResponseBytes(
-                response: Parameters<WaMediaTransferClient['readResponseBytes']>[0],
-                maxBytes?: number
-            ) {
-                responseBody = response.body
-                const result = super.readResponseBytes(response, maxBytes)
-                notifyReading()
-                return result
-            }
-        }
+        let responseBody: Readable | undefined
+        const send: WaCatalogHttpRequest = (_url, body, signal) =>
+            new Promise((resolve, reject) => {
+                const request = httpRequest(url, { method: 'POST', signal }, (response) => {
+                    responseBody = response
+                    resolve(response)
+                    notifyReading()
+                })
+                request.once('error', reject)
+                request.end(body)
+            })
         t.mock.timers.enable({ apis: ['setTimeout'] })
         const controller = new AbortController()
-        const pending = queryCatalogGraphql(new Transfer(), { ...query, signal: controller.signal })
+        const pending = queryCatalogGraphql(send, { ...query, signal: controller.signal })
         const rejected = assert.rejects(pending, {
             code: mode === 'timeout' ? 'CATALOG_QUERY_TIMEOUT' : 'CATALOG_DISCONNECTED'
         })
@@ -120,29 +115,21 @@ for (const mode of ['timeout', 'disconnect'] as const) {
 }
 
 test('catalog HTTP normalizes transport and body failures without leaking details', async () => {
-    class FailedUpload extends WaMediaTransferClient {
-        public override async uploadStream(): Promise<never> {
-            throw new Error('private transport details')
-        }
+    const failedUpload: WaCatalogHttpRequest = async () => {
+        throw new Error('private transport details')
     }
-    class FailedBody extends WaMediaTransferClient {
-        public override async uploadStream() {
-            return {
-                url: WA_CATALOG.PUBLIC_ENDPOINT,
-                ok: true,
-                status: 200,
-                headers: {},
-                body: Readable.from(
-                    (async function* () {
-                        yield TEXT_ENCODER.encode('{"data":')
-                        throw new Error('private body details')
-                    })()
-                )
-            }
-        }
-    }
-    for (const instance of [new FailedUpload(), new FailedBody()]) {
-        await assert.rejects(queryCatalogGraphql(instance, query), {
+    const failedBody: WaCatalogHttpRequest = async () =>
+        Object.assign(
+            Readable.from(
+                (async function* () {
+                    yield TEXT_ENCODER.encode('{"data":')
+                    throw new Error('private body details')
+                })()
+            ),
+            { statusCode: 200 }
+        )
+    for (const send of [failedUpload, failedBody]) {
+        await assert.rejects(queryCatalogGraphql(send, query), {
             name: 'WaCatalogError',
             code: 'CATALOG_QUERY_FAILED',
             message: 'catalog transport failed'
@@ -154,17 +141,46 @@ test('catalog HTTP does not send an already cancelled query', async () => {
     const controller = new AbortController()
     controller.abort()
     let uploadCalls = 0
-    class Transfer extends WaMediaTransferClient {
-        public override async uploadStream(): Promise<never> {
-            uploadCalls += 1
-            throw new Error('unexpected upload')
+    const send: WaCatalogHttpRequest = async () => {
+        uploadCalls += 1
+        throw new Error('unexpected upload')
+    }
+    await assert.rejects(queryCatalogGraphql(send, { ...query, signal: controller.signal }), {
+        code: 'CATALOG_DISCONNECTED'
+    })
+    assert.equal(uploadCalls, 0)
+})
+
+test('catalog HTTP routes requests through the configured http.Agent proxy', async () => {
+    const hosts: unknown[] = []
+    const agent = Object.assign(new https.Agent(), {
+        addRequest: (
+            request: { emit: (event: 'error', error: Error) => boolean },
+            options: { host?: string }
+        ) => {
+            hosts.push(options.host)
+            process.nextTick(() => request.emit('error', new Error('proxy reached')))
+        }
+    })
+    await assert.rejects(queryCatalogGraphql(createCatalogHttpRequest(agent), query), {
+        code: 'CATALOG_QUERY_FAILED'
+    })
+    assert.deepEqual(hosts, ['graph.whatsapp.com'])
+})
+
+test('catalog HTTP refuses a proxy it cannot honour without sending a request', async (t) => {
+    const direct = t.mock.method(https, 'request')
+    let dispatched = 0
+    const dispatcher = {
+        dispatch: () => {
+            dispatched += 1
+            return true
         }
     }
-    await assert.rejects(
-        queryCatalogGraphql(new Transfer(), { ...query, signal: controller.signal }),
-        {
-            code: 'CATALOG_DISCONNECTED'
-        }
-    )
-    assert.equal(uploadCalls, 0)
+    await assert.rejects(queryCatalogGraphql(createCatalogHttpRequest(dispatcher), query), {
+        name: 'WaCatalogError',
+        code: 'CATALOG_PROXY_UNSUPPORTED'
+    })
+    assert.equal(direct.mock.callCount(), 0)
+    assert.equal(dispatched, 0)
 })

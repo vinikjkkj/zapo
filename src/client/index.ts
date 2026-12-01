@@ -10,8 +10,9 @@ export type {
     WaLogoutStoreClearOptions
 } from '@client/types'
 
-export { WaCatalogError } from '@client/catalog'
+export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client/catalog'
 export type {
+    WaCatalogErrorCode,
     WaCatalogImage,
     WaCatalogVideo,
     WaCatalogProduct,

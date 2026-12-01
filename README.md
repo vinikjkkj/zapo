@@ -185,9 +185,17 @@ if (page.after) {
 
 Catalog reads require a connected client. Queries for the current account use
 its owner view and authenticate internally. Pagination is explicit; prices use
-major currency units. `getProduct` returns `null` for a missing product and throws
-`WaCatalogError` for other query failures. Image URLs require a separate media
-upload before use in a product message.
+major currency units. `getCatalog` returns an empty page when the business has
+no catalog, and `getProduct` returns `null` when the product or the catalog does
+not exist. Other failures throw `WaCatalogError`, whose `code` is one of
+`WA_CATALOG_ERROR_CODES`. After a throttle, recovery-required or nonce timeout,
+owner authentication fails fast for 60 seconds. Image URLs require a separate
+media upload before use in a product message.
+
+Catalog HTTP requests use `proxy.catalog`, falling back to `proxy.ws`, then
+`proxy.mediaUpload`, then `proxy.mediaDownload`. The chosen proxy must be an
+`http.Agent`; any other value fails with `CATALOG_PROXY_UNSUPPORTED` instead of
+sending the request directly.
 
 ## Packages
 
