@@ -42,6 +42,13 @@ export interface WaClientProxyOptions {
     readonly mediaUpload?: WaProxyTransport
     readonly mediaDownload?: WaProxyTransport
     /**
+     * Proxy for catalog GraphQL requests (`business.getCatalog` / `getProduct`).
+     * Defaults to the first configured of `ws`, `mediaUpload`, `mediaDownload`, so
+     * catalog traffic never bypasses a configured proxy. Must be an `http.Agent`-style
+     * proxy; any other shape fails catalog calls with `CATALOG_PROXY_UNSUPPORTED`.
+     */
+    readonly catalog?: WaProxyTransport
+    /**
      * Proxy used by the default link preview fetcher when fetching the page
      * HTML and the og:image bytes. Must be a `WaProxyDispatcher` (e.g. an
      * undici `ProxyAgent`); the global `fetch` does not consume `http.Agent`.

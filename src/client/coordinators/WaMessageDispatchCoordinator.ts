@@ -28,9 +28,11 @@ import {
 } from '@message/crypto/reporting-token'
 import {
     isSendAddonCryptoMessage,
+    isSendBusinessMessage,
     isSendMediaMessage,
     isSendTextMessage,
     needsSecretPersistence,
+    resolveNativeFlowExtensionsMetadata,
     resolveOutboundMessageAttrs,
     unwrapMessage,
     type WaOutboundMessageAttrs,
@@ -517,7 +519,10 @@ export class WaMessageDispatchCoordinator {
             })
         } else {
             ;[built, sendOptions] = await Promise.all([
-                this.deps.buildMessageContent(content, { to: recipientJid }),
+                this.deps.buildMessageContent(content, {
+                    to: recipientJid,
+                    meJid: this.deps.getCurrentCredentials()?.meJid
+                }),
                 this.withResolvedMessageId(options)
             ])
         }
@@ -544,14 +549,19 @@ export class WaMessageDispatchCoordinator {
         const autoInjectDisabled = isGroupRecipient
             ? options.disableGroupEphemeralAutoInject
             : options.disableDirectEphemeralAutoInject
-        if (optionsCtx?.expirationSeconds === undefined && !autoInjectDisabled) {
+        const contentCtx = pickContentContextInfo(content)
+        if (
+            optionsCtx?.expirationSeconds === undefined &&
+            contentCtx?.expirationSeconds === undefined &&
+            !autoInjectDisabled
+        ) {
             optionsCtx = {
                 ...(await this.resolveChatEphemeral(directRecipientJid)),
                 ...optionsCtx
             }
         }
         const ctx = resolveSendContextInfo({
-            contentLevel: pickContentContextInfo(content),
+            contentLevel: contentCtx,
             optionsLevel: optionsCtx,
             quote: options.quote,
             forward: options.forward,
@@ -656,7 +666,14 @@ export class WaMessageDispatchCoordinator {
         const plaintext = await writeRandomPadMax16(proto.Message.encode(messageWithIcdc).finish())
         const outboundAttrs = resolveOutboundMessageAttrs(messageWithIcdc)
         const buttonAddonKind = outboundAttrs.buttonAddonKind
-        const buttonAddonNode = buttonAddonKind ? buildButtonAddonNode(buttonAddonKind) : undefined
+        const buttonAddonNode = buttonAddonKind
+            ? buildButtonAddonNode(
+                  buttonAddonKind,
+                  buttonAddonKind === 'interactive'
+                      ? resolveNativeFlowExtensionsMetadata(messageWithIcdc)
+                      : null
+              )
+            : undefined
         const { type, mediatype } = resolveOutboundStanzaShape(outboundAttrs, isGroup)
         const edit = outboundAttrs.edit ?? undefined
         const metaAttrs = outboundAttrs.metaAttrs
@@ -694,6 +711,9 @@ export class WaMessageDispatchCoordinator {
                   envelope,
                   peerRecipientPn
               )
+        if (built.flowToken !== undefined) {
+            return { ...publishResult, ...(upload ? { upload } : {}), flowToken: built.flowToken }
+        }
         return upload ? { ...publishResult, upload } : publishResult
     }
 
@@ -2100,7 +2120,11 @@ export class WaMessageDispatchCoordinator {
 
 function pickContentContextInfo(content: WaSendMessageContent): WaSendContextInfo | undefined {
     if (typeof content !== 'object' || content === null) return undefined
-    if (isSendTextMessage(content) || isSendMediaMessage(content)) {
+    if (
+        isSendTextMessage(content) ||
+        isSendMediaMessage(content) ||
+        isSendBusinessMessage(content)
+    ) {
         return content.contextInfo
     }
     return undefined

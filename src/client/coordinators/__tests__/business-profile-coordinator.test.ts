@@ -25,6 +25,12 @@ type CoordinatorDeps = Parameters<typeof createBusinessCoordinator>[0]
 
 function makeBusinessCoordinator(overrides: Partial<CoordinatorDeps> = {}) {
     return createBusinessCoordinator({
+        sendNode: async () => undefined,
+        isOwnJid: () => false,
+        isConnected: () => true,
+        catalogRequest: async () => {
+            throw new Error('catalogRequest not stubbed in this test')
+        },
         queryWithContext: async () => createIqResult(),
         mediaTransfer: new WaMediaTransferClient(),
         getMediaConn: () => {

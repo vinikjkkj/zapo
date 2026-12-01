@@ -195,7 +195,13 @@ export function pickIncomingEphemeralSettingTimestamp(
 
 function pickContextInfoKey(message: Proto.IMessage): string | null {
     for (const key of Object.keys(message)) {
-        if (key === 'messageContextInfo') continue
+        if (
+            key === 'messageContextInfo' ||
+            key === 'senderKeyDistributionMessage' ||
+            key === 'fastRatchetKeySenderKeyDistributionMessage'
+        ) {
+            continue
+        }
         const value = (message as Record<string, unknown>)[key]
         if (
             value &&

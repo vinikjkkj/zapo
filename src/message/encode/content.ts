@@ -1,6 +1,7 @@
 import type {
     WaMessageKey,
     WaMessageTargetInput,
+    WaSendBusinessMessage,
     WaSendEventMessage,
     WaSendEventResponseMessage,
     WaSendKeepMessage,
@@ -175,8 +176,28 @@ export function isSendEventResponseMessage(
     )
 }
 
+/** Recognizes typed interactive/business content by its discriminator. */
+export function isSendBusinessMessage(content: unknown): content is WaSendBusinessMessage {
+    if (!content || typeof content !== 'object' || !('type' in content)) return false
+    switch (content.type) {
+        case 'buttons':
+        case 'interactive':
+        case 'list':
+        case 'carousel':
+        case 'native-form':
+        case 'payment':
+        case 'charge':
+        case 'catalog':
+        case 'product':
+            return true
+        default:
+            return false
+    }
+}
+
 export function isSendTypedMessage(content: unknown): content is WaSendTypedMessage {
     return (
+        isSendBusinessMessage(content) ||
         isSendTextMessage(content) ||
         isSendReactionMessage(content) ||
         isSendRevokeMessage(content) ||
@@ -475,6 +496,8 @@ export type WaButtonAddonKind =
     | 'payment_info'
     | 'order_details'
     | 'form_message'
+    | 'catalog_message'
+    | 'cta_catalog'
 
 export function resolveButtonAddonKind(message: Proto.IMessage): WaButtonAddonKind | null {
     return resolveButtonAddonKindFrom(unwrapMessage(message))
@@ -486,16 +509,45 @@ function resolveNativeFlowAddonKind(
     const firstButtonName = nativeFlow.buttons?.[0]?.name
     if (firstButtonName === 'payment_info') return 'payment_info'
     if (firstButtonName === 'review_and_pay') return 'order_details'
+    if (firstButtonName === 'catalog_message') return 'catalog_message'
+    if (firstButtonName === 'cta_catalog') return 'cta_catalog'
     if (firstButtonName === 'form_message') return 'form_message'
     return 'interactive'
 }
 
 function resolveButtonAddonKindFrom(msg: Proto.IMessage): WaButtonAddonKind | null {
     if (msg.listMessage) return 'list'
-    if (msg.buttonsMessage) return 'interactive'
+    if (msg.buttonsMessage || msg.interactiveMessage?.carouselMessage) return 'interactive'
     const nativeFlow = msg.interactiveMessage?.nativeFlowMessage
     if (nativeFlow) return resolveNativeFlowAddonKind(nativeFlow)
     return null
+}
+
+/** `<extensions_metadata>` attrs Android adds under a galaxy_message `<native_flow>`. */
+export interface WaNativeFlowExtensionsMetadata {
+    readonly well_version: string
+    readonly flow_message_version: string
+}
+
+/** Reads the first galaxy_message button's params like the Android sender; `null` otherwise. */
+export function resolveNativeFlowExtensionsMetadata(
+    message: Proto.IMessage
+): WaNativeFlowExtensionsMetadata | null {
+    const button = unwrapMessage(message).interactiveMessage?.nativeFlowMessage?.buttons?.[0]
+    if (button?.name !== 'galaxy_message') return null
+    let params: unknown
+    try {
+        params = JSON.parse(button.buttonParamsJson || '{}')
+    } catch {
+        return { well_version: '', flow_message_version: '' }
+    }
+    const record = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+    const wellVersion = record.well_version
+    const flowMessageVersion = record.flow_message_version
+    return {
+        well_version: typeof wellVersion === 'string' ? wellVersion.replace(/v/gi, '') : '',
+        flow_message_version: typeof flowMessageVersion === 'string' ? flowMessageVersion : ''
+    }
 }
 
 export interface MessageMetaAttrs {
