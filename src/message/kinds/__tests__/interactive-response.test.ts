@@ -4,7 +4,7 @@ import test from 'node:test'
 import {
     parseNativeFlowResponse,
     parseNativeFormResponse,
-    parseSelectedMessageReply
+    parseSelectedMessageResponse
 } from '@message/kinds/interactive-response'
 import { type Proto, proto } from '@proto'
 
@@ -64,7 +64,7 @@ test('native flow parser reads Android menu_options list replies with omitted ve
         ),
         false
     )
-    assert.equal(parseSelectedMessageReply(message), null)
+    assert.equal(parseSelectedMessageResponse(message), null)
     assert.equal(parseNativeFormResponse(message), null)
 })
 
@@ -219,37 +219,35 @@ test('native form parser preserves calendar labels and unanswered v2 components'
     assert.equal(parsed.answers.notes, undefined)
 })
 
-test('native form parser preserves unversioned screens and normalizes sensitivity', () => {
-    const message = response({
-        wa_flow_response_params: {
-            flow_id: '123',
-            response_message: JSON.stringify({
-                screens: [
-                    {
-                        id: 'contact',
-                        components: [
-                            { type: 'TextInput', name: 'a', value: 'A', sensitive: true },
-                            { type: 'TextInput', name: 'b', value: 'B', isSensitive: true },
-                            {
-                                type: 'TextInput',
-                                name: 'c',
-                                value: 'C',
-                                sensitive: false,
-                                isSensitive: true
-                            }
-                        ]
-                    }
-                ]
-            })
+test('native form parser reads screens only for version 2 and normalizes sensitivity', () => {
+    const screens = [
+        {
+            id: 'contact',
+            components: [
+                { type: 'TextInput', name: 'a', value: 'A', sensitive: true },
+                { type: 'TextInput', name: 'b', value: 'B', isSensitive: true },
+                {
+                    type: 'TextInput',
+                    name: 'c',
+                    value: 'C',
+                    sensitive: false,
+                    isSensitive: true
+                }
+            ]
         }
-    })
-    const parsed = parseNativeFormResponse(message)!
+    ]
+    const parsed = parseNativeFormResponse(form(screens))!
     assert.ok(parsed)
     assert.deepEqual(
         parsed.fields.map((field) => field.isSensitive),
         [true, true, false]
     )
-    assert.equal(parseNativeFormResponse(form([], 3)), null)
+    const unversioned = response({
+        wa_flow_response_params: { flow_id: '1', response_message: JSON.stringify({ screens }) }
+    })
+    assert.equal(parseNativeFormResponse(unversioned), null)
+    assert.equal(parseNativeFormResponse(form(screens, 3)), null)
+    assert.deepEqual(parseNativeFormResponse(form(screens, 3, []))?.fields, [])
 })
 
 for (const json of ['{', 'null', '[]', 'true', '"text"']) {
@@ -280,16 +278,19 @@ test('parsers return null for missing envelopes, names, IDs and payloads', () =>
         ),
         null
     )
-    assert.equal(parseSelectedMessageReply({}), null)
+    assert.equal(parseSelectedMessageResponse({}), null)
     assert.equal(
-        parseSelectedMessageReply({ buttonsResponseMessage: { selectedButtonId: '' } }),
+        parseSelectedMessageResponse({ buttonsResponseMessage: { selectedButtonId: '' } }),
         null
     )
 })
 
+for (const screens of [null, {}]) {
+    test(`form parser rejects non-array screens ${JSON.stringify(screens)}`, () =>
+        assert.equal(parseNativeFormResponse(form(screens)), null))
+}
+
 for (const screens of [
-    null,
-    {},
     [null],
     [{ id: 1, components: [] }],
     [{ id: 'a', components: null }],
@@ -301,9 +302,26 @@ for (const screens of [
     [{ id: 'a', components: [{ type: 'TextInput', name: 'x', sensitive: 'true', value: 1 }] }],
     [{ id: 'a', components: [{ type: 'TextInput', name: 'x', value: 1, isSensitive: 'true' }] }]
 ]) {
-    test(`form parser rejects malformed screens ${JSON.stringify(screens)}`, () =>
-        assert.equal(parseNativeFormResponse(form(screens)), null))
+    test(`form parser skips malformed screens/components ${JSON.stringify(screens)}`, () =>
+        assert.deepEqual(parseNativeFormResponse(form(screens))?.fields, []))
 }
+
+test('form parser keeps valid components next to a malformed one', () => {
+    const parsed = parseNativeFormResponse(
+        form([
+            {
+                id: 'a',
+                components: [
+                    { type: 'TextInput', name: null, value: 'bad' },
+                    { type: 'TextInput', name: 'ok', value: 'good' }
+                ]
+            },
+            { id: 2, components: [] }
+        ])
+    )
+    assert.deepEqual(parsed?.answers.ok, 'good')
+    assert.equal(parsed?.fields.length, 1)
+})
 
 for (const [name, message] of [
     [
@@ -317,7 +335,7 @@ for (const [name, message] of [
     ['template', { templateButtonReplyMessage: { selectedId: 'yes', selectedDisplayText: 'Yes' } }]
 ] as const) {
     test(`selected reply extracts ${name} ID and display text`, () => {
-        assert.deepEqual(parseSelectedMessageReply({ ephemeralMessage: { message } }), {
+        assert.deepEqual(parseSelectedMessageResponse({ ephemeralMessage: { message } }), {
             id: 'yes',
             text: 'Yes'
         })
@@ -326,11 +344,11 @@ for (const [name, message] of [
 
 test('selected reply distinguishes missing text from an empty display text', () => {
     assert.deepEqual(
-        parseSelectedMessageReply({ buttonsResponseMessage: { selectedButtonId: 'yes' } }),
+        parseSelectedMessageResponse({ buttonsResponseMessage: { selectedButtonId: 'yes' } }),
         { id: 'yes', text: null }
     )
     assert.deepEqual(
-        parseSelectedMessageReply({
+        parseSelectedMessageResponse({
             buttonsResponseMessage: { selectedButtonId: 'yes', selectedDisplayText: '' }
         }),
         { id: 'yes', text: '' }

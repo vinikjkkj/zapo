@@ -130,9 +130,12 @@ upload pipeline. Video header captions are omitted; use the card's `text` for it
 body. Product images
 must be pre-uploaded, and native product cards require a real product in the
 owner's business catalog. Catalog actions use the account phone number, never its LID.
-A first `cta_catalog` button selects the `cta_catalog` business envelope; the
-separate `catalog` kind uses `catalog_message`. URL `webview: true` requests a
-WebView with full presentation.
+Native-flow button types are `quick-reply`, `cta-url`, `cta-copy`, `cta-call`, and
+`cta-catalog` (sent as the snake_case wire names). A first `cta-catalog` button
+selects the `cta_catalog` business envelope; the separate `catalog` kind uses
+`catalog_message`. `cta-url` URLs are trimmed and must be absolute http(s) URLs;
+`webview: true` requests a WebView with full presentation. Product `salePrice`
+must not exceed `price`, and a `charge` total must be greater than zero.
 
 ```ts
 const { flowToken } = await client.message.send(jid, {
@@ -147,15 +150,24 @@ Reply buttons and native-flow quick replies post the choice to the entire group
 when used in group chats. The typed `list` uses native-flow `single_select`;
 raw `listMessage` sends remain supported.
 Omitted or empty button headers use `EMPTY`; non-empty headers use `TEXT`.
-Use the exported `parseNativeFlowResponse`, `parseNativeFormResponse`, and
-`parseSelectedMessageReply` helpers to read replies. For `menu_options` list replies, read `id`/`description` through `parseNativeFlowResponse`
-and the selected title from `interactiveResponseMessage.body.text`.
-Form parsing supports v1
-`response`, v2 `screens`, and the existing unversioned `screens` shape. Labels may
-be strings or objects; unanswered named components remain in `fields` and
-`answers` with value `undefined`. Values may contain sensitive data; the parser
-normalizes `sensitive`/`isSensitive` to `isSensitive`, preferring `sensitive` when
-both exist.
+Read replies with `parseNativeFlowResponse`, `parseNativeFormResponse`, and
+`parseSelectedMessageResponse`, exported from `zapo-js`:
+
+```ts
+import { parseNativeFormResponse } from 'zapo-js'
+
+const form = parseNativeFormResponse(event.message)
+if (form) console.log(form.flowId, Object.keys(form.answers))
+```
+
+For `menu_options` list replies, read `id`/`description` through
+`parseNativeFlowResponse` and the selected title from
+`interactiveResponseMessage.body.text`. Like Android, form parsing reads `screens`
+when the response `version` is 2 and `response` otherwise. Malformed screens or
+components are skipped instead of discarding the whole form. Labels may be strings
+or objects; unanswered named components remain in `fields` and `answers` with value
+`undefined`. Values may contain sensitive data; `sensitive`/`isSensitive` is
+normalized to `isSensitive`, preferring `sensitive` when both exist.
 
 Native forms require an existing form's decimal-string `flowId`. The `formType`
 defaults to `template`. When `flowToken` is omitted, each send generates a UUID

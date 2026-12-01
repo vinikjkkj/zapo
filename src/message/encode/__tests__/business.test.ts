@@ -80,17 +80,17 @@ test('buttons omit empty headers and preserve non-empty whitespace headers', () 
 
 const BUTTON_CASES: readonly [WaNativeFlowButton, string, object][] = [
     [
-        { type: 'quick_reply', id: 'ok', text: 'OK' },
+        { type: 'quick-reply', id: 'ok', text: 'OK' },
         'quick_reply',
         { display_text: 'OK', id: 'ok' }
     ],
     [
-        { type: 'cta_url', text: 'Visit', url: 'https://example.com' },
+        { type: 'cta-url', text: 'Visit', url: 'https://example.com' },
         'cta_url',
         { display_text: 'Visit', url: 'https://example.com', merchant_url: 'https://example.com' }
     ],
     [
-        { type: 'cta_url', text: 'Form', url: 'https://example.com/form', webview: true },
+        { type: 'cta-url', text: 'Form', url: 'https://example.com/form', webview: true },
         'cta_url',
         {
             display_text: 'Form',
@@ -101,18 +101,18 @@ const BUTTON_CASES: readonly [WaNativeFlowButton, string, object][] = [
         }
     ],
     [
-        { type: 'cta_copy', text: 'Copy', code: 'SAVE' },
+        { type: 'cta-copy', text: 'Copy', code: 'SAVE' },
         'cta_copy',
         { display_text: 'Copy', copy_code: 'SAVE', id: 'SAVE' }
     ],
     [
-        { type: 'cta_call', text: 'Call', phoneNumber: '+15551234567' },
+        { type: 'cta-call', text: 'Call', phoneNumber: '+15551234567' },
         'cta_call',
         { display_text: 'Call', phone_number: '+15551234567' }
     ],
-    [{ type: 'cta_catalog' }, 'cta_catalog', { business_phone_number: '15551234567' }],
+    [{ type: 'cta-catalog' }, 'cta_catalog', { business_phone_number: '15551234567' }],
     [
-        { type: 'cta_catalog', productId: '123', businessPhoneNumber: '+15557654321' },
+        { type: 'cta-catalog', productId: '123', businessPhoneNumber: '+15557654321' },
         'cta_catalog',
         { business_phone_number: '15557654321', catalog_product_id: '123' }
     ]
@@ -150,8 +150,8 @@ for (const [button, name, expected] of BUTTON_CASES) {
 }
 
 test('interactive catalog routing follows the first button without reordering actions', () => {
-    const catalog = { type: 'cta_catalog' } as const
-    const url = { type: 'cta_url', text: 'Visit', url: 'https://example.com' } as const
+    const catalog = { type: 'cta-catalog' } as const
+    const url = { type: 'cta-url', text: 'Visit', url: 'https://example.com' } as const
     for (const buttons of [
         [catalog, url],
         [url, catalog]
@@ -162,26 +162,26 @@ test('interactive catalog routing follows the first button without reordering ac
         )
         assert.equal(
             resolveButtonAddonKind(message),
-            buttons[0].type === 'cta_catalog' ? 'cta_catalog' : 'interactive'
+            buttons[0].type === 'cta-catalog' ? 'cta_catalog' : 'interactive'
         )
         assert.deepEqual(
             message.interactiveMessage?.nativeFlowMessage?.buttons?.map((button) => button.name),
-            buttons.map((button) => button.type)
+            buttons.map((button) => button.type.replace('-', '_'))
         )
     }
 })
 
 test('interactive enforces top-level quick reply and CTA limits', () => {
     const replies: WaNativeFlowButton[] = Array.from({ length: 11 }, (_, index) => ({
-        type: 'quick_reply',
+        type: 'quick-reply',
         id: String(index),
         text: `Choice ${index}`
     }))
     const ctas: WaNativeFlowButton[] = [
-        { type: 'cta_url', text: 'Visit', url: 'https://example.com' },
-        { type: 'cta_copy', text: 'Copy', code: 'SAVE' },
-        { type: 'cta_catalog' },
-        { type: 'cta_call', text: 'Call', phoneNumber: '+15551234567' }
+        { type: 'cta-url', text: 'Visit', url: 'https://example.com' },
+        { type: 'cta-copy', text: 'Copy', code: 'SAVE' },
+        { type: 'cta-catalog' },
+        { type: 'cta-call', text: 'Call', phoneNumber: '+15551234567' }
     ]
     const build = (buttons: readonly WaNativeFlowButton[]) =>
         buildBusinessMessage({ type: 'interactive', text: 'Choose', buttons }, ME)
@@ -207,8 +207,8 @@ test('carousel accepts 100 cards and rejects 101 without applying top-level butt
         text: 'Details',
         media: { type: 'image', media: new Uint8Array([1]), mimetype: 'image/jpeg' },
         buttons: [
-            { type: 'quick_reply', id: 'yes', text: 'Yes' },
-            { type: 'cta_url', text: 'Visit', url: 'https://example.com' }
+            { type: 'quick-reply', id: 'yes', text: 'Yes' },
+            { type: 'cta-url', text: 'Visit', url: 'https://example.com' }
         ]
     } as const
     const cards = Array.from({ length: 101 }, (_, index) => ({
@@ -490,8 +490,8 @@ const INVALID: readonly [WaSendBusinessMessage, RegExp][] = [
             type: 'interactive',
             text: 'Choose',
             buttons: [
-                { type: 'quick_reply', id: 'a', text: 'A' },
-                { type: 'quick_reply', id: 'a', text: 'B' }
+                { type: 'quick-reply', id: 'a', text: 'A' },
+                { type: 'quick-reply', id: 'a', text: 'B' }
             ]
         },
         /unique/
@@ -500,9 +500,17 @@ const INVALID: readonly [WaSendBusinessMessage, RegExp][] = [
         {
             type: 'interactive',
             text: 'Choose',
-            buttons: [{ type: 'cta_url', text: 'Visit', url: 'javascript:alert(1)' }]
+            buttons: [{ type: 'cta-url', text: 'Visit', url: 'javascript:alert(1)' }]
         },
         /http/
+    ],
+    [
+        {
+            type: 'interactive',
+            text: 'Choose',
+            buttons: [{ type: 'cta-url', text: 'Visit', url: '/relative' }]
+        },
+        /button url must be an absolute URL/
     ],
     [{ type: 'list', text: 'Menu', buttonText: 'Open', sections: [] }, /section/],
     [
@@ -527,6 +535,10 @@ const INVALID: readonly [WaSendBusinessMessage, RegExp][] = [
     [{ type: 'payment', text: 'Pay', referenceId: '1', pix: { ...PIX, key: '' } }, /PIX key/],
     [{ ...CHARGE, total: 10 }, /subtotal/],
     [{ ...CHARGE, items: [] }, /item/],
+    [
+        { ...CHARGE, total: 0, items: [{ name: 'Tea', quantity: 1, amount: 0 }] },
+        /greater than zero/
+    ],
     [{ ...CHARGE, total: NaN }, /finite/],
     [{ ...CHARGE, discount: -1 }, /non-negative/],
     [{ ...CHARGE, items: [{ name: 'Tea', quantity: 0, amount: 1 }] }, /quantity/],
@@ -563,8 +575,29 @@ const INVALID: readonly [WaSendBusinessMessage, RegExp][] = [
             productImageCount: -1
         },
         /uint32/
+    ],
+    [
+        {
+            type: 'product',
+            productId: '123',
+            title: 'Hat',
+            currencyCode: 'BRL',
+            price: 1,
+            salePrice: 2
+        },
+        /salePrice must not exceed price/
     ]
 ]
+
+test('cta-url trims surrounding whitespace before sending', () => {
+    const { message } = buildBusinessMessage({
+        type: 'interactive',
+        text: 'Choose',
+        buttons: [{ type: 'cta-url', text: 'Visit', url: '  https://example.com/a \n' }]
+    })
+    assert.equal(params(message).url, 'https://example.com/a')
+    assert.equal(params(message).merchant_url, 'https://example.com/a')
+})
 for (const [index, [content, error]] of INVALID.entries()) {
     test(`invalid ${content.type} input ${index} is rejected`, () =>
         assert.throws(() => buildBusinessMessage(content, ME), error))
@@ -592,7 +625,7 @@ test('catalog actions never derive phone numbers from LIDs or missing accounts',
     assert.throws(
         () =>
             buildBusinessMessage(
-                { type: 'interactive', text: 'Browse', buttons: [{ type: 'cta_catalog' }] },
+                { type: 'interactive', text: 'Browse', buttons: [{ type: 'cta-catalog' }] },
                 '123@lid'
             ),
         /never a LID/
@@ -613,7 +646,7 @@ test('interactive omits empty headers', () => {
             type: 'interactive',
             text: 'Choose',
             header: '',
-            buttons: [{ type: 'quick_reply', id: 'yes', text: 'Yes' }]
+            buttons: [{ type: 'quick-reply', id: 'yes', text: 'Yes' }]
         }).message
     )
     assert.equal(message.interactiveMessage?.header, null)
@@ -624,7 +657,7 @@ test('carousel rejects quick reply IDs repeated across cards', () => {
         text: 'Choose',
         title: 'Card',
         media: { type: 'image', media: new Uint8Array([1]), mimetype: 'image/jpeg' },
-        buttons: [{ type: 'quick_reply', id: 'yes', text: 'Yes' }]
+        buttons: [{ type: 'quick-reply', id: 'yes', text: 'Yes' }]
     } as const
     assert.throws(
         () => buildBusinessMessage({ type: 'carousel', text: 'Cards', cards: [card, card] }),

@@ -176,9 +176,7 @@ export function isSendEventResponseMessage(
     )
 }
 
-/** Recognizes typed interactive/business content by its discriminator.
- * @example `if (isSendBusinessMessage(content)) console.log(content.type)`
- */
+/** Recognizes typed interactive/business content by its discriminator. */
 export function isSendBusinessMessage(content: unknown): content is WaSendBusinessMessage {
     if (!content || typeof content !== 'object' || !('type' in content)) return false
     switch (content.type) {
@@ -491,9 +489,7 @@ function resolveEncMediaTypeFrom(msg: Proto.IMessage): string | null {
     return null
 }
 
-/** Companion business node kind for list and native-flow messages.
- * @example `const kind: WaButtonAddonKind = 'cta_catalog'`
- */
+/** Companion business node kind for list and native-flow messages. */
 export type WaButtonAddonKind =
     | 'list'
     | 'interactive'

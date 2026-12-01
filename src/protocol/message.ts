@@ -27,7 +27,6 @@ export type WaAddressingMode = (typeof WA_ADDRESSING_MODES)[keyof typeof WA_ADDR
 
 /** Receiver limits for top-level native-flow buttons and carousel cards.
  * Button limits do not describe buttons inside carousel cards.
- * @example `const maxCards = WA_INTERACTIVE_LIMITS.CAROUSEL_CARDS`
  */
 export const WA_INTERACTIVE_LIMITS = Object.freeze({
     QUICK_REPLIES: 10,

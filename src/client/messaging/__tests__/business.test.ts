@@ -22,7 +22,7 @@ const OPTIONS: WaMediaMessageOptions = {
     setMediaConnCache: () => undefined,
     serverClock: createServerClock(() => 0)
 }
-const BUTTON = { type: 'cta_url', text: 'Details', url: 'https://example.com' } as const
+const BUTTON = { type: 'cta-url', text: 'Details', url: 'https://example.com' } as const
 
 const CONTENTS: readonly WaSendBusinessMessage[] = [
     { type: 'buttons', text: 'Choose', buttons: [{ id: 'yes', text: 'Yes' }] },
@@ -120,7 +120,7 @@ test('carousel uploads image and video with the existing crypto/media pipeline i
                     seconds: 5,
                     caption: 'Inner caption'
                 },
-                buttons: [{ type: 'quick_reply', id: 'more', text: 'More' }]
+                buttons: [{ type: 'quick-reply', id: 'more', text: 'More' }]
             }
         ]
     }
@@ -150,7 +150,7 @@ test('carousel uploads image and video with the existing crypto/media pipeline i
         assert.equal(card.nativeFlowMessage?.messageParamsJson, '')
         assert.equal(
             card.nativeFlowMessage?.buttons?.[0].name,
-            content.cards[index].buttons[0].type
+            content.cards[index].buttons[0].type.replace('-', '_')
         )
         assert.equal(media.url, `https://cdn.example.com/${index + 1}`)
         assert.equal(media.directPath, `/media/${index + 1}`)

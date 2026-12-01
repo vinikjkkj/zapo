@@ -54,7 +54,7 @@ function encodeButton(
 function validateInteractiveButtons(buttons: readonly WaNativeFlowButton[]): void {
     let quickReplies = 0
     for (const button of buttons) {
-        if (button.type === 'quick_reply') quickReplies += 1
+        if (button.type === 'quick-reply') quickReplies += 1
     }
     if (quickReplies !== 0 && quickReplies !== buttons.length)
         throw new Error('interactive message cannot mix quick replies and CTA buttons')
@@ -76,8 +76,8 @@ function encodeNativeButtons(
 ): Proto.Message.InteractiveMessage.NativeFlowMessage.INativeFlowButton[] {
     if (buttons.length === 0) throw new Error('interactive message requires at least one button')
     return buttons.map((button) => {
-        if (button.type === 'cta_catalog') {
-            return encodeButton(button.type, {
+        if (button.type === 'cta-catalog') {
+            return encodeButton('cta_catalog', {
                 business_phone_number: resolveBusinessPhone(button.businessPhoneNumber, meJid),
                 ...(button.productId !== undefined
                     ? { catalog_product_id: requireText(button.productId, 'productId') }
@@ -86,15 +86,20 @@ function encodeNativeButtons(
         }
         const text = requireText(button.text, 'button text')
         switch (button.type) {
-            case 'quick_reply':
+            case 'quick-reply':
                 addUniqueId(ids, button.id)
-                return encodeButton(button.type, { display_text: text, id: button.id })
-            case 'cta_url': {
-                const url = requireText(button.url, 'url')
-                const parsed = new URL(url)
+                return encodeButton('quick_reply', { display_text: text, id: button.id })
+            case 'cta-url': {
+                const url = requireText(button.url, 'url').trim()
+                let parsed: URL
+                try {
+                    parsed = new URL(url)
+                } catch {
+                    throw new Error(`button url must be an absolute URL: ${url}`)
+                }
                 if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
                     throw new Error('button url must use http or https')
-                return encodeButton(button.type, {
+                return encodeButton('cta_url', {
                     display_text: text,
                     url,
                     merchant_url: url,
@@ -103,14 +108,14 @@ function encodeNativeButtons(
                         : {})
                 })
             }
-            case 'cta_copy':
-                return encodeButton(button.type, {
+            case 'cta-copy':
+                return encodeButton('cta_copy', {
                     display_text: text,
                     copy_code: requireText(button.code, 'code'),
                     id: button.code
                 })
-            case 'cta_call':
-                return encodeButton(button.type, {
+            case 'cta-call':
+                return encodeButton('cta_call', {
                     display_text: text,
                     phone_number: requireText(button.phoneNumber, 'phoneNumber')
                 })
@@ -173,6 +178,7 @@ function encodeCharge(content: WaSendChargeMessage): object {
         }
     })
     const total = toAmount(content.total, 100, 'total')
+    if (total === 0) throw new Error('charge total must be greater than zero')
     const discount = toAmount(content.discount ?? 0, 100, 'discount')
     if (!Number.isSafeInteger(subtotal) || discount > subtotal || total !== subtotal - discount) {
         throw new Error('charge total must equal the item subtotal minus discount')
@@ -197,9 +203,8 @@ function encodeCharge(content: WaSendChargeMessage): object {
 }
 
 /** Builds interactive/business protobuf fields. Carousel headers still need uploaded media.
- * @throws On invalid IDs, amounts, empty collections, unsupported top-level button combinations,
- * exceeded button/card limits, or a missing account phone number.
- * @example `const built = buildBusinessMessage({ type: 'catalog', text: 'Browse' }, '15551234567@s.whatsapp.net')`
+ * @throws On invalid IDs, amounts, URLs, empty collections, unsupported top-level button
+ * combinations, exceeded button/card limits, or a missing account phone number.
  */
 export function buildBusinessMessage(
     content: WaSendBusinessMessage,
@@ -212,6 +217,13 @@ export function buildBusinessMessage(
             throw new Error('productImageCount must be a uint32')
         if (!/^[A-Z]{3}$/.test(content.currencyCode))
             throw new Error('currencyCode must contain three uppercase letters')
+        const price = toAmount(content.price, 1_000, 'price')
+        const salePrice =
+            content.salePrice === undefined
+                ? undefined
+                : toAmount(content.salePrice, 1_000, 'salePrice')
+        if (salePrice !== undefined && salePrice > price)
+            throw new Error('salePrice must not exceed price')
         return {
             message: {
                 productMessage: {
@@ -223,16 +235,8 @@ export function buildBusinessMessage(
                         title: requireText(content.title, 'title'),
                         description: content.description,
                         currencyCode: content.currencyCode,
-                        priceAmount1000: toAmount(content.price, 1_000, 'price'),
-                        ...(content.salePrice !== undefined
-                            ? {
-                                  salePriceAmount1000: toAmount(
-                                      content.salePrice,
-                                      1_000,
-                                      'salePrice'
-                                  )
-                              }
-                            : {}),
+                        priceAmount1000: price,
+                        ...(salePrice !== undefined ? { salePriceAmount1000: salePrice } : {}),
                         retailerId: content.retailerId,
                         url: content.url,
                         productImage: content.productImage,
