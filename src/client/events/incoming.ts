@@ -134,8 +134,8 @@ const RECEIPT_RETRY_TYPES = new Set<string>([
 ])
 
 /**
- * Builds the inbound ack for `message`/`receipt`/`notification` tags. Returns
- * `null` for other tags or when required attrs are missing.
+ * Builds the inbound ack for `message`/`receipt`/`notification`/`status` tags.
+ * Returns `null` for other tags or when required attrs are missing.
  */
 export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     if (node.tag === WA_MESSAGE_TAGS.MESSAGE) {
@@ -169,6 +169,21 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
                 type === WA_NOTIFICATION_TYPES.GROUP ||
                 NOTIFICATION_TYPES_WITH_PARTICIPANT_ACK.has(type),
             includeType: !NOTIFICATION_TYPES_WITHOUT_TYPE_ACK.has(type)
+        })
+    }
+    if (node.tag === WA_NODE_TAGS.STATUS) {
+        const id = node.attrs.id
+        const from = node.attrs.from
+        if (!id || !from) {
+            return null
+        }
+        return buildAckNode({
+            kind: 'custom',
+            ackClass: WA_NODE_TAGS.STATUS,
+            to: from,
+            id,
+            type: node.attrs.type,
+            participant: node.attrs.participant
         })
     }
     return null
