@@ -10,6 +10,7 @@ import {
     resolveEncMediaType,
     resolveMessageTypeAttr,
     resolveMetaAttrs,
+    resolveNativeFlowExtensionsMetadata,
     resolveOutboundMessageAttrs,
     unwrapMessage
 } from '@message/encode/content'
@@ -341,4 +342,22 @@ test('resolveOutboundMessageAttrs matches the individual resolvers', () => {
         assert.deepEqual(combined.metaAttrs, resolveMetaAttrs(message), label)
         assert.equal(combined.decryptFail, resolveDecryptFailAttr(message), label)
     }
+})
+
+test('resolveNativeFlowExtensionsMetadata reads the first galaxy_message button like Android', () => {
+    const flow = (name: string, buttonParamsJson?: string): Proto.IMessage => ({
+        interactiveMessage: { nativeFlowMessage: { buttons: [{ name, buttonParamsJson }] } }
+    })
+    assert.deepEqual(
+        resolveNativeFlowExtensionsMetadata(
+            flow('galaxy_message', '{"well_version":"v2","flow_message_version":"3"}')
+        ),
+        { well_version: '2', flow_message_version: '3' }
+    )
+    assert.deepEqual(resolveNativeFlowExtensionsMetadata(flow('galaxy_message')), {
+        well_version: '',
+        flow_message_version: ''
+    })
+    assert.equal(resolveNativeFlowExtensionsMetadata(flow('quick_reply', '{}')), null)
+    assert.equal(resolveNativeFlowExtensionsMetadata({ conversation: 'hi' }), null)
 })

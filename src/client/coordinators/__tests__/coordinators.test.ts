@@ -2841,6 +2841,13 @@ for (const [content, expectedFlow] of [
         if (content.type === 'native-form') {
             const flow = decoded.interactiveMessage!.nativeFlowMessage!
             assert.equal(flow.buttons![0].name, 'galaxy_message')
+            assert.deepEqual((interactive.content as BinaryNode[])[0].content, [
+                {
+                    tag: 'extensions_metadata',
+                    attrs: { well_version: '', flow_message_version: '4' },
+                    content: undefined
+                }
+            ])
             assert.equal(
                 JSON.parse(flow.buttons![0].buttonParamsJson!).flow_token,
                 result.flowToken

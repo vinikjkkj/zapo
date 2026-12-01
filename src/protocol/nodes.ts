@@ -75,6 +75,7 @@ export const WA_NODE_TAGS = Object.freeze({
     BIZ: 'biz',
     INTERACTIVE: 'interactive',
     NATIVE_FLOW: 'native_flow',
+    EXTENSIONS_METADATA: 'extensions_metadata',
     BOT: 'bot',
     META: 'meta',
     STATUS: 'status',

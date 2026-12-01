@@ -523,6 +523,33 @@ function resolveButtonAddonKindFrom(msg: Proto.IMessage): WaButtonAddonKind | nu
     return null
 }
 
+/** `<extensions_metadata>` attrs Android adds under a galaxy_message `<native_flow>`. */
+export interface WaNativeFlowExtensionsMetadata {
+    readonly well_version: string
+    readonly flow_message_version: string
+}
+
+/** Reads the first galaxy_message button's params like the Android sender; `null` otherwise. */
+export function resolveNativeFlowExtensionsMetadata(
+    message: Proto.IMessage
+): WaNativeFlowExtensionsMetadata | null {
+    const button = unwrapMessage(message).interactiveMessage?.nativeFlowMessage?.buttons?.[0]
+    if (button?.name !== 'galaxy_message') return null
+    let params: unknown
+    try {
+        params = JSON.parse(button.buttonParamsJson || '{}')
+    } catch {
+        return { well_version: '', flow_message_version: '' }
+    }
+    const record = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+    const wellVersion = record.well_version
+    const flowMessageVersion = record.flow_message_version
+    return {
+        well_version: typeof wellVersion === 'string' ? wellVersion.replace(/v/gi, '') : '',
+        flow_message_version: typeof flowMessageVersion === 'string' ? flowMessageVersion : ''
+    }
+}
+
 export interface MessageMetaAttrs {
     readonly polltype?: string
     readonly event_type?: string

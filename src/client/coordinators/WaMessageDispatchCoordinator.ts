@@ -32,6 +32,7 @@ import {
     isSendMediaMessage,
     isSendTextMessage,
     needsSecretPersistence,
+    resolveNativeFlowExtensionsMetadata,
     resolveOutboundMessageAttrs,
     unwrapMessage,
     type WaOutboundMessageAttrs,
@@ -665,7 +666,14 @@ export class WaMessageDispatchCoordinator {
         const plaintext = await writeRandomPadMax16(proto.Message.encode(messageWithIcdc).finish())
         const outboundAttrs = resolveOutboundMessageAttrs(messageWithIcdc)
         const buttonAddonKind = outboundAttrs.buttonAddonKind
-        const buttonAddonNode = buttonAddonKind ? buildButtonAddonNode(buttonAddonKind) : undefined
+        const buttonAddonNode = buttonAddonKind
+            ? buildButtonAddonNode(
+                  buttonAddonKind,
+                  buttonAddonKind === 'interactive'
+                      ? resolveNativeFlowExtensionsMetadata(messageWithIcdc)
+                      : null
+              )
+            : undefined
         const { type, mediatype } = resolveOutboundStanzaShape(outboundAttrs, isGroup)
         const edit = outboundAttrs.edit ?? undefined
         const metaAttrs = outboundAttrs.metaAttrs
