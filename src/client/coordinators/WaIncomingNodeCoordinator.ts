@@ -175,6 +175,17 @@ export class WaIncomingNodeCoordinator {
             return
         }
         this.runtime.emitUnhandledIncomingNode(createUnhandledIncomingNodeEvent(node))
+        // A status update delivered as a top-level `<status>` stanza is not
+        // decoded yet. It is acked all the same: left unanswered, the server
+        // redelivers it at every connect and recycles the stream with
+        // `<stream:error><ack/>`. A registered `status` handler that returns
+        // `true` never reaches this point and owns its own ack.
+        if (node.tag === WA_NODE_TAGS.STATUS) {
+            const ack = buildInboundAck(node)
+            if (ack) {
+                await sendSafeAck(this.logger, this.runtime.sendNode, ack)
+            }
+        }
     }
 
     public registerIncomingStanzaFilter(filter: WaIncomingStanzaFilter): () => void {

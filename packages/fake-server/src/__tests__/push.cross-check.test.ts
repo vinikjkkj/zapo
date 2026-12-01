@@ -108,6 +108,52 @@ test('server pushes free-standing <error/> and lib emits stanza_error', async ()
     }
 })
 
+test('server pushes <status/> and lib acks it with class status', async () => {
+    const server = await FakeWaServer.start()
+    const poster = '5511999999999@s.whatsapp.net'
+
+    server.scenario((s) => {
+        s.afterAuth(async (pipeline) => {
+            await pipeline.sendStanza({
+                tag: 'status',
+                attrs: {
+                    id: 'status-1',
+                    from: 'status@broadcast',
+                    type: 'media',
+                    participant: poster,
+                    t: '1700000000'
+                },
+                content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' } }]
+            })
+        })
+    })
+
+    const { client } = createZapoClient(server, { sessionId: 'push-status' })
+    const ackPromise = server.expectStanza(
+        { tag: 'ack', to: 'status@broadcast' },
+        { timeoutMs: 5_000 }
+    )
+    const unhandledPromise = waitForEvent(client, 'debug_unhandled_stanza')
+
+    try {
+        await client.connect()
+        const ack = await ackPromise
+        assert.deepEqual(ack.attrs, {
+            class: 'status',
+            to: 'status@broadcast',
+            id: 'status-1',
+            type: 'media',
+            participant: poster
+        })
+        const [event] = await unhandledPromise
+        assert.equal(event.stanzaId, 'status-1')
+        assert.equal(event.reason, 'unhandled.status')
+    } finally {
+        await client.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
 test('server pushes <receipt/> and lib emits incoming_receipt', async () => {
     const server = await FakeWaServer.start()
 

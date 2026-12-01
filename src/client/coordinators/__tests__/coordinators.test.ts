@@ -716,6 +716,103 @@ test('incoming node coordinator stanza filters skip success and failure tags', a
     assert.equal(failureEmitted, 1)
 })
 
+test('incoming node coordinator acks a <status> stanza it does not decode', async () => {
+    const { runtime: baseRuntime, unhandled } = createIncomingRuntime()
+    const sent: BinaryNode[] = []
+    const runtime = {
+        ...baseRuntime,
+        sendNode: async (node: BinaryNode) => {
+            sent.push(node)
+        }
+    }
+    const coordinator = new WaIncomingNodeCoordinator({
+        logger: createNoopLogger(),
+        runtime,
+        offlineResume: {
+            trackOfflineStanza() {},
+            handleOfflinePreview() {},
+            handleOfflineComplete() {},
+            reset() {},
+            isComplete: false,
+            isResuming: false
+        } as never
+    })
+
+    // A contact's status update: the poster rides on `participant`.
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: {
+            id: 'STATUS1',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: '5511999990000@s.whatsapp.net',
+            t: '1700000000'
+        },
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' } }]
+    })
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].tag, 'ack')
+    assert.deepEqual(sent[0].attrs, {
+        class: 'status',
+        to: 'status@broadcast',
+        id: 'STATUS1',
+        type: 'media',
+        participant: '5511999990000@s.whatsapp.net'
+    })
+    assert.equal(unhandled.length, 1)
+    assert.equal((unhandled[0] as { reason: string }).reason, 'unhandled.status')
+
+    // A newsletter status carries no participant, so the ack has none either.
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS2', from: '120363000000000000@newsletter', type: 'text' }
+    })
+    assert.equal(sent.length, 2)
+    assert.deepEqual(sent[1].attrs, {
+        class: 'status',
+        to: '120363000000000000@newsletter',
+        id: 'STATUS2',
+        type: 'text'
+    })
+    assert.equal(unhandled.length, 2)
+
+    // Without an id there is nothing to ack; the stanza is still reported.
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { from: 'status@broadcast', type: 'media' }
+    })
+    assert.equal(sent.length, 2)
+    assert.equal(unhandled.length, 3)
+
+    // A registered handler that takes the stanza owns its ack: nothing is sent here.
+    const unregister = coordinator.registerIncomingHandler({
+        tag: 'status',
+        handler: async () => true
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS3', from: 'status@broadcast', type: 'media' }
+    })
+    assert.equal(sent.length, 2)
+    assert.equal(unhandled.length, 3)
+    unregister()
+
+    // A stanza filter that drops a status gets the same ack.
+    coordinator.registerIncomingStanzaFilter((node) => node.tag === 'status')
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS4', from: 'status@broadcast', type: 'media' }
+    })
+    assert.equal(sent.length, 3)
+    assert.deepEqual(sent[2].attrs, {
+        class: 'status',
+        to: 'status@broadcast',
+        id: 'STATUS4',
+        type: 'media'
+    })
+    assert.equal(unhandled.length, 3)
+})
+
 test('incoming node coordinator tracks offline stanzas before dispatching handlers', async () => {
     const { runtime, unhandled } = createIncomingRuntime()
     let trackedStanzas = 0
