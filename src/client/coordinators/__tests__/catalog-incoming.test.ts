@@ -148,8 +148,36 @@ test('failed recovery dispatch is consumed and unrecognized siblings are still r
             { tag: 'unknown_bulletin', attrs: {} }
         ]
     })
-    assert.equal(calls, 1)
+    assert.equal(calls, 2)
     assert.equal(unhandled.length, 1)
     assert.match(JSON.stringify(unhandled), /unknown_bulletin/)
     assert.doesNotMatch(JSON.stringify(unhandled), /private-nonce|recovery_nonce/)
+})
+
+test('public bulletin siblings reach ib handlers after the recovery nonce is split off', async () => {
+    const { runtime, unhandled } = createIncomingRuntime()
+    const coordinator = new WaIncomingNodeCoordinator({
+        logger: createNoopLogger(),
+        runtime,
+        offlineResume: { trackOfflineStanza() {} } as never
+    })
+    const seen: string[][] = []
+    coordinator.registerIncomingHandler({
+        tag: 'ib',
+        handler: async (node) => {
+            const tags = (node.content as BinaryNode[]).map((child) => child.tag)
+            seen.push(tags)
+            return tags.includes('extension_child')
+        }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'ib',
+        attrs: {},
+        content: [
+            { tag: 'recovery_nonce', attrs: { code: 'private-nonce', use_case: '547' } },
+            { tag: 'extension_child', attrs: {} }
+        ]
+    })
+    assert.deepEqual(seen, [['recovery_nonce'], ['extension_child']])
+    assert.deepEqual(unhandled, [])
 })

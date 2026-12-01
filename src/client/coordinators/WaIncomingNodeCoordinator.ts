@@ -585,7 +585,19 @@ export class WaIncomingNodeCoordinator {
         if (publicNode !== node) {
             // The private nonce is consumed; report siblings only, without the nonce.
             if (!handled) {
-                this.runtime.emitUnhandledIncomingNode(createUnhandledIncomingNodeEvent(publicNode))
+                let dispatched = false
+                try {
+                    dispatched = await this.dispatchIncomingNode(publicNode)
+                } catch (error) {
+                    this.logger.warn('info bulletin sibling dispatch failed', {
+                        message: toError(error).message
+                    })
+                }
+                if (!dispatched) {
+                    this.runtime.emitUnhandledIncomingNode(
+                        createUnhandledIncomingNodeEvent(publicNode)
+                    )
+                }
             }
             return true
         }
