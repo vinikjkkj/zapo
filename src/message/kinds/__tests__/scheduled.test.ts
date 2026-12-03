@@ -114,6 +114,12 @@ const REFUSED: readonly {
     { name: 'status', input: { recipientJid: 'status@broadcast' }, error: /chat/ },
     { name: 'a broadcast list', input: { recipientJid: '1800000000@broadcast' }, error: /chat/ },
     { name: 'a bot', input: { recipientJid: '867051314767696@bot' }, error: /chat/ },
+    { name: 'an unknown bot', input: { recipientJid: '100000000000001@bot' }, error: /chat/ },
+    {
+        name: 'Meta AI by phone number',
+        input: { recipientJid: '13135550002@s.whatsapp.net' },
+        error: /chat/
+    },
     { name: 'an edit', input: { hasEditKey: true }, error: /edit/ },
     { name: 'the view once option', input: { viewOnce: true }, error: /view once/ },
     {

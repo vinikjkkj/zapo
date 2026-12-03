@@ -1410,3 +1410,16 @@ test('buildNewsletterMessageContent rejects unschedule content', async () => {
         /do not accept 'unschedule'/
     )
 })
+
+test('buildNewsletterMessageContent rejects a raw unschedule payload, wrapped or not', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    const unschedule = {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE }
+    }
+    for (const content of [unschedule, { ephemeralMessage: { message: unschedule } }]) {
+        await assert.rejects(
+            () => buildNewsletterMessageContent({ logger: createNoopLogger() }, content),
+            /do not accept addon\/update/
+        )
+    }
+})

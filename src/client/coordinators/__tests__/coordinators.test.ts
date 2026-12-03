@@ -2783,7 +2783,7 @@ function createScheduleHarness(overrides?: {
         },
         identityStore: { getRemoteIdentities: async () => [new Uint8Array(32).fill(7)] },
         fanoutResolver: {
-            resolveGroupParticipantDeviceJids: async () => [],
+            resolveGroupParticipantDeviceJids: async () => ['111111111111111:3@lid'],
             resolveSelfDeviceJidForRecipient: () => SCHEDULE_ME,
             resolveDirectFanoutDeviceJids: async () => [
                 SCHEDULE_PEER,
@@ -2797,7 +2797,10 @@ function createScheduleHarness(overrides?: {
         signalProtocol: {
             encryptMessagesBatch: async (requests: readonly { plaintext: Uint8Array }[]) =>
                 requests.map((request) => {
-                    encrypted.push(request.plaintext)
+                    // Keeps only the message plaintexts, not the group key hand-out.
+                    if (!decodeSent(request.plaintext).senderKeyDistributionMessage) {
+                        encrypted.push(request.plaintext)
+                    }
                     return { type: 'msg', ciphertext: new Uint8Array(1) }
                 })
         },
@@ -2814,6 +2817,11 @@ function createScheduleHarness(overrides?: {
                     keyId: 1
                 }
             },
+            filterParticipantsNeedingDistribution: async (
+                _groupJid: string,
+                _keyId: number,
+                addresses: readonly unknown[]
+            ) => addresses,
             markSenderKeyDistributed: async () => undefined
         },
         retryTracker: {
@@ -2872,9 +2880,16 @@ test('scheduled group send seals the message and keeps the inner stanza shape', 
     const [node] = harness.published
     assert.equal(node.attrs.type, 'media')
     assert.equal(node.attrs.edit, undefined)
-    const [enc] = findNodes(node, 'enc')
-    assert.equal(enc.attrs.mediatype, 'image')
-    assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    // The member's device gets the group key and the group gets the message.
+    const encs = findNodes(node, 'enc')
+    assert.deepEqual(
+        encs.map((enc) => enc.attrs.type),
+        ['msg', 'skmsg']
+    )
+    for (const enc of encs) {
+        assert.equal(enc.attrs.mediatype, 'image')
+        assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    }
     const metas = findNodes(node, 'meta')
     assert.equal(metas.length, 1)
     assert.deepEqual(metas[0].attrs, { type: 'scheduled_message', st: String(SCHEDULE_AT) })
@@ -3028,6 +3043,11 @@ test('scheduled send rejects before building content', async () => {
             }),
         /not available for this chat/
     )
+    // A bare number becomes the phone-number JID before the guard sees it.
+    await assert.rejects(
+        () => harness.coordinator.sendMessage('13135550002', 'later', { scheduleAt: SCHEDULE_AT }),
+        /not available for this chat/
+    )
     await assert.rejects(
         () => harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', { scheduleAt: SCHEDULE_NOW }),
         /future/
@@ -3146,8 +3166,10 @@ test('group republish drops the scheduled meta and keeps mediatype and decrypt-f
     assert.equal(findNodes(first, 'meta').length, 1)
     assert.equal(findNodes(second, 'meta').length, 0)
     assert.equal(second.attrs.id, first.attrs.id)
-    assert.equal(findNodes(second, 'enc')[0].attrs.mediatype, 'image')
-    assert.equal(findNodes(second, 'enc')[0].attrs['decrypt-fail'], 'hide')
+    for (const enc of findNodes(second, 'enc')) {
+        assert.equal(enc.attrs.mediatype, 'image')
+        assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    }
     assert.equal(findNodes(second, 'reporting').length, 1)
     // The server holds the key of the first seal: a second one could never be opened.
     assert.deepEqual(harness.encrypted[1], harness.encrypted[0])

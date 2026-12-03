@@ -3,8 +3,9 @@ import { assertMessageSecret } from '@message/crypto/use-case-secret'
 import { getContentType } from '@message/encode/content'
 import type { WaSendMessageContent } from '@message/types'
 import { proto, type Proto } from '@proto'
+import { resolveBotFbidJid } from '@protocol/bot'
 import { WA_SCHEDULED_MESSAGE } from '@protocol/constants'
-import { isBotJid, isBroadcastJid, isNewsletterJid } from '@protocol/jid'
+import { isBroadcastJid, isNewsletterJid } from '@protocol/jid'
 import { EMPTY_BYTES } from '@util/bytes'
 
 // Seconds reach this in the year 2286; anything above it is a millisecond clock.
@@ -67,7 +68,12 @@ export function assertScheduleOptions(input: {
     if (scheduleAt <= input.nowSeconds) {
         throw new Error('scheduleAt must be in the future')
     }
-    if (isNewsletterJid(recipientJid) || isBroadcastJid(recipientJid) || isBotJid(recipientJid)) {
+    // Meta AI is also addressed by phone number, where the server acks and never posts.
+    if (
+        isNewsletterJid(recipientJid) ||
+        isBroadcastJid(recipientJid) ||
+        resolveBotFbidJid(recipientJid) !== null
+    ) {
         throw new Error('scheduled messages are not available for this chat')
     }
     if (input.hasEditKey) {
