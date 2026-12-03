@@ -98,6 +98,12 @@ export const WA_EDIT_ATTRS = Object.freeze({
     ADMIN_REVOKE: '8'
 } as const)
 
+export const WA_SCHEDULED_MESSAGE = Object.freeze({
+    META_TYPE: 'scheduled_message',
+    REVEAL_KEY_BYTES: 32,
+    IV_BYTES: 12
+} as const)
+
 export const WA_POLL_META_TYPES = Object.freeze({
     CREATION: 'creation',
     VOTE: 'vote',

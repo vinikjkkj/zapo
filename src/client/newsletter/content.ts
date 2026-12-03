@@ -25,6 +25,7 @@ import {
     isSendReactionMessage,
     isSendRevokeMessage,
     isSendTextMessage,
+    isSendUnscheduleMessage,
     resolveEncMediaType,
     resolveMessageTypeAttr,
     unwrapMessage
@@ -383,7 +384,8 @@ export async function buildNewsletterMessageContent(
     if (
         isSendPinMessage(content) ||
         isSendKeepMessage(content) ||
-        isSendEventResponseMessage(content)
+        isSendEventResponseMessage(content) ||
+        isSendUnscheduleMessage(content)
     ) {
         throw new Error(`newsletter sends do not accept '${content.type}' content`)
     }
@@ -398,7 +400,8 @@ export async function buildNewsletterMessageContent(
         inner.encCommentMessage ||
         inner.pinInChatMessage ||
         inner.keepInChatMessage ||
-        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE
+        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE ||
+        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE
     ) {
         throw new Error(
             'newsletter sends do not accept addon/update protobuf payloads; use the newsletter helpers instead'
