@@ -518,6 +518,72 @@ test('buildMediaMessageContent builds revoke protocolMessage', async () => {
     )
 })
 
+test('buildMediaMessageContent builds an unschedule protocolMessage targeting the original id', async () => {
+    const chatJid = '551122222222@s.whatsapp.net'
+    const direct = await buildMediaMessageContent(
+        BUILD_OPTIONS,
+        {
+            type: 'unschedule',
+            target: {
+                remoteJid: chatJid,
+                id: 'SCHEDULED1',
+                fromMe: true,
+                participant: '551199999999@s.whatsapp.net'
+            },
+            revealKeyId: 'rk-1'
+        },
+        { to: chatJid }
+    )
+    assert.equal(
+        direct.message.protocolMessage?.type,
+        proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE
+    )
+    assert.deepEqual(direct.message.protocolMessage?.key, {
+        remoteJid: chatJid,
+        fromMe: true,
+        id: 'SCHEDULED1'
+    })
+
+    const groupJid = '120363000000000000@g.us'
+    const group = await buildMediaMessageContent(
+        BUILD_OPTIONS,
+        {
+            type: 'unschedule',
+            target: {
+                remoteJid: groupJid,
+                id: 'SCHEDULED2',
+                fromMe: true,
+                participant: '551199999999@s.whatsapp.net'
+            },
+            revealKeyId: 'rk-2'
+        },
+        { to: groupJid }
+    )
+    assert.deepEqual(group.message.protocolMessage?.key, {
+        remoteJid: groupJid,
+        fromMe: true,
+        id: 'SCHEDULED2',
+        participant: '551199999999@s.whatsapp.net'
+    })
+})
+
+test('buildMediaMessageContent requires a reveal key id to unschedule', async () => {
+    const chatJid = '551122222222@s.whatsapp.net'
+    await assert.rejects(
+        () =>
+            buildMediaMessageContent(
+                BUILD_OPTIONS,
+                {
+                    type: 'unschedule',
+                    target: { remoteJid: chatJid, id: 'SCHEDULED1', fromMe: true },
+                    revealKeyId: ''
+                },
+                { to: chatJid }
+            ),
+        /requires revealKeyId/
+    )
+})
+
 test('buildMediaMessageContent builds pin/unpin with PinInChatMessage Type enum', async () => {
     const chatJid = '551122222222@s.whatsapp.net'
     const pin = await buildMediaMessageContent(
@@ -865,6 +931,16 @@ const TYPED_MESSAGE_CASES: ReadonlyArray<{
         content: {
             type: 'revoke',
             target: { remoteJid: ASSOCIATION_CHAT, id: 'S1', fromMe: true }
+        },
+        field: 'protocolMessage',
+        ownKeys: ['protocolMessage']
+    },
+    {
+        name: 'unschedule',
+        content: {
+            type: 'unschedule',
+            target: { remoteJid: ASSOCIATION_CHAT, id: 'S1', fromMe: true },
+            revealKeyId: 'rk-1'
         },
         field: 'protocolMessage',
         ownKeys: ['protocolMessage']

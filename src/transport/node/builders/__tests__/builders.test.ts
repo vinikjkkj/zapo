@@ -17,6 +17,7 @@ import {
     WA_USYNC_MODES,
     WA_XMLNS
 } from '@protocol/constants'
+import { decodeBinaryNode, encodeBinaryNode } from '@transport/binary'
 import {
     buildAccountBlocklistSyncIq,
     buildAccountDevicesSyncIq,
@@ -61,7 +62,8 @@ import {
     buildDirectMessageFanoutNode,
     buildGroupRetryMessageNode,
     buildGroupSenderKeyMessageNode,
-    buildMetaNode
+    buildMetaNode,
+    buildScheduledMessageMetaNode
 } from '@transport/node/builders/message'
 import { buildOfflineBatchNode } from '@transport/node/builders/offline'
 import {
@@ -2175,4 +2177,43 @@ test('disallowed-list entries prefer the username identifier under lid addressin
         action: 'remove',
         jid: '88881111@lid'
     })
+})
+
+test('scheduled message meta node carries st and the reveal key', () => {
+    const revealKey = new Uint8Array(32).fill(7)
+    assert.deepEqual(
+        buildScheduledMessageMetaNode({
+            revealKeyId: 'rk-1',
+            schedule: { revealKey, scheduleAt: 1_800_000_000 }
+        }),
+        {
+            tag: 'meta',
+            attrs: { type: 'scheduled_message', st: '1800000000' },
+            content: [{ tag: 'key', attrs: { rkid: 'rk-1' }, content: revealKey }]
+        }
+    )
+})
+
+test('unschedule meta node carries only the reveal key id', () => {
+    assert.deepEqual(buildScheduledMessageMetaNode({ revealKeyId: 'rk-1' }), {
+        tag: 'meta',
+        attrs: { type: 'scheduled_message' },
+        content: [{ tag: 'key', attrs: { rkid: 'rk-1' }, content: undefined }]
+    })
+})
+
+test('scheduled message meta node survives a binary round trip', () => {
+    const revealKey = new Uint8Array(32).fill(9)
+    const decoded = decodeBinaryNode(
+        encodeBinaryNode(
+            buildScheduledMessageMetaNode({
+                revealKeyId: 'rk-1',
+                schedule: { revealKey, scheduleAt: 1_800_000_000 }
+            })
+        )
+    )
+    assert.deepEqual(decoded.attrs, { type: 'scheduled_message', st: '1800000000' })
+    assert.ok(Array.isArray(decoded.content))
+    assert.deepEqual(decoded.content[0].attrs, { rkid: 'rk-1' })
+    assert.deepEqual(decoded.content[0].content, revealKey)
 })

@@ -43,6 +43,7 @@ export {
     WA_NACK_REASONS,
     WA_POLL_META_TYPES,
     WA_RETRYABLE_ACK_CODES,
+    WA_SCHEDULED_MESSAGE,
     WA_STANZA_MSG_TYPES
 } from '@protocol/message'
 export type {

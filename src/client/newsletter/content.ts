@@ -25,6 +25,7 @@ import {
     isSendReactionMessage,
     isSendRevokeMessage,
     isSendTextMessage,
+    isSendUnscheduleMessage,
     resolveEncMediaType,
     resolveMessageTypeAttr,
     unwrapMessage
@@ -383,7 +384,8 @@ export async function buildNewsletterMessageContent(
     if (
         isSendPinMessage(content) ||
         isSendKeepMessage(content) ||
-        isSendEventResponseMessage(content)
+        isSendEventResponseMessage(content) ||
+        isSendUnscheduleMessage(content)
     ) {
         throw new Error(`newsletter sends do not accept '${content.type}' content`)
     }

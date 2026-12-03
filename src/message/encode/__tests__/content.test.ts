@@ -342,3 +342,16 @@ test('resolveOutboundMessageAttrs matches the individual resolvers', () => {
         assert.equal(combined.decryptFail, resolveDecryptFailAttr(message), label)
     }
 })
+
+test('unschedule protocol message resolves edit=7, decrypt-fail=hide and type=text', () => {
+    const message: Proto.IMessage = {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE }
+    }
+    assert.equal(resolveEditAttr(message), '7')
+    assert.equal(resolveDecryptFailAttr(message), 'hide')
+    assert.equal(resolveMessageTypeAttr(message), 'text')
+})
+
+test('a sealed conditional reveal message resolves decrypt-fail=hide', () => {
+    assert.equal(resolveDecryptFailAttr({ conditionalRevealMessage: {} }), 'hide')
+})

@@ -1390,3 +1390,23 @@ test('history.sink is skipped when history.enabled is false, and the primary is 
     assert.equal(calls, 0)
     assert.deepEqual(result.timeline, ['receipt'])
 })
+
+test('buildNewsletterMessageContent rejects unschedule content', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    await assert.rejects(
+        () =>
+            buildNewsletterMessageContent(
+                { logger: createNoopLogger() },
+                {
+                    type: 'unschedule',
+                    target: {
+                        remoteJid: '120363000000000000@newsletter',
+                        id: 'SCHEDULED1',
+                        fromMe: true
+                    },
+                    revealKeyId: 'rk-1'
+                }
+            ),
+        /do not accept 'unschedule'/
+    )
+})
