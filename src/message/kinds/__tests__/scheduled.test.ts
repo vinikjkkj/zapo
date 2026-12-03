@@ -89,6 +89,7 @@ for (const { name, content } of ACCEPTED) {
 test('assertScheduleOptions accepts groups, LID chats and a caller reveal key id', () => {
     assertScheduleOptions({ ...VALID, recipientJid: '120363000000000000@g.us' })
     assertScheduleOptions({ ...VALID, recipientJid: '111111111111111@lid', revealKeyId: 'rk-1' })
+    assertScheduleOptions({ ...VALID, recipientJid: '5511999999999:5@s.whatsapp.net' })
 })
 
 const REFUSED: readonly {
@@ -115,6 +116,11 @@ const REFUSED: readonly {
     { name: 'a broadcast list', input: { recipientJid: '1800000000@broadcast' }, error: /chat/ },
     { name: 'a bot', input: { recipientJid: '867051314767696@bot' }, error: /chat/ },
     { name: 'an unknown bot', input: { recipientJid: '100000000000001@bot' }, error: /chat/ },
+    {
+        name: 'Meta AI by device JID',
+        input: { recipientJid: '13135550002:5@s.whatsapp.net' },
+        error: /chat/
+    },
     {
         name: 'Meta AI by phone number',
         input: { recipientJid: '13135550002@s.whatsapp.net' },

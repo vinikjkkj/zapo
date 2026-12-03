@@ -5,7 +5,7 @@ import type { WaSendMessageContent } from '@message/types'
 import { proto, type Proto } from '@proto'
 import { resolveBotFbidJid } from '@protocol/bot'
 import { WA_SCHEDULED_MESSAGE } from '@protocol/constants'
-import { isBroadcastJid, isNewsletterJid } from '@protocol/jid'
+import { isBroadcastJid, isNewsletterJid, toUserJid } from '@protocol/jid'
 import { EMPTY_BYTES } from '@util/bytes'
 
 // Seconds reach this in the year 2286; anything above it is a millisecond clock.
@@ -72,7 +72,7 @@ export function assertScheduleOptions(input: {
     if (
         isNewsletterJid(recipientJid) ||
         isBroadcastJid(recipientJid) ||
-        resolveBotFbidJid(recipientJid) !== null
+        resolveBotFbidJid(toUserJid(recipientJid)) !== null
     ) {
         throw new Error('scheduled messages are not available for this chat')
     }
