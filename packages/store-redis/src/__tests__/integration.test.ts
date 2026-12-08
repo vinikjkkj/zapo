@@ -1680,10 +1680,13 @@ function senderKeyRecord(groupId: string, user: string, device = 1) {
 describe('store-redis clear', { timeout: 120_000 }, () => {
     let redis: Redis | undefined
     let prefixSeed = 0
+    let pexpireTime = false
 
-    before(() => {
+    before(async () => {
         if (!host || !port) return
         redis = new Redis({ host, port: Number(port) })
+        // PEXPIRETIME (Redis 7+) reads the absolute deadline of a key; without it that check is skipped.
+        pexpireTime = await serverHasCommand(redis, 'pexpiretime', 'zapo-probe-missing-key')
     })
 
     after(async () => {
@@ -1896,13 +1899,12 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             assert.equal(keysA.length, keysB.length)
             assert.equal(keysA.length + keysB.length, before.length)
             const dumpB = await dumpKeys(client, keysB)
-            const ttlsB = await Promise.all(keysB.map((key) => client.pttl(key)))
-            const startedAt = Date.now()
+            // Absolute deadlines do not drift with the time the checks take, so they must match.
+            const deadlinesB = pexpireTime ? await expireTimes(client, keysB) : undefined
 
-            // Long enough that a refresh of B's keys would show as a TTL above its earlier value.
-            await new Promise((resolve) => setTimeout(resolve, 300))
+            // A renewal then lands on another millisecond and moves the deadline.
+            await new Promise((resolve) => setTimeout(resolve, 50))
             await clearEverything(bundle, 'sess-a')
-            const elapsedMs = Date.now() - startedAt
 
             await assertOnlyDefaultMetaLeft(prefix, 'sess-a')
             assert.deepEqual(
@@ -1911,22 +1913,13 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
                 'session B key set changed'
             )
             assert.deepEqual(await dumpKeys(client, keysB), dumpB, 'session B values changed')
-            const ttlsAfter = await Promise.all(keysB.map((key) => client.pttl(key)))
-            keysB.forEach((key, i) => {
-                if (ttlsB[i] < 0) {
-                    assert.equal(ttlsAfter[i], ttlsB[i], `${key} gained or lost its expiry`)
-                    return
-                }
-                assert.ok(
-                    ttlsAfter[i] <= ttlsB[i],
-                    `${key} TTL was renewed: ${ttlsB[i]} -> ${ttlsAfter[i]}`
-                )
-                assert.ok(
-                    ttlsAfter[i] >= ttlsB[i] - elapsedMs - 1_000,
-                    `${key} TTL was cut: ${ttlsB[i]} -> ${ttlsAfter[i]}`
-                )
-            })
-            if (options.ttl) assert.ok(ttlsB.filter((ttl) => ttl > 0).length > 20)
+            if (deadlinesB) {
+                const deadlinesAfter = await expireTimes(client, keysB)
+                keysB.forEach((key, i) => {
+                    assert.equal(deadlinesAfter[i], deadlinesB[i], `${key} expiry changed`)
+                })
+                if (options.ttl) assert.ok(deadlinesB.filter((at) => at > 0).length > 20)
+            }
         } finally {
             await dropPrefix(prefix)
         }
@@ -2354,10 +2347,12 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
     const group = 'group-1@g.us'
     let redis: Redis | undefined
     let prefixSeed = 0
+    let getexNative = false
 
-    before(() => {
+    before(async () => {
         if (!host || !port) return
         redis = new Redis({ host, port: Number(port) })
+        getexNative = await serverHasCommand(redis, 'getex', 'zapo-probe-missing-key')
     })
 
     after(async () => {
@@ -2401,6 +2396,7 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
 
     it('getSession is one GETEX and renews the key', async (t) => {
         if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        if (!getexNative) return t.skip('this Redis has no GETEX')
         const { prefix, bundle } = open(true, 'get')
         try {
             const session = bundle.stores.session('s1')
@@ -2425,6 +2421,7 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
 
     it('getSessionsBatch is one pipeline of GETEX with no MGET or PEXPIRE', async (t) => {
         if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        if (!getexNative) return t.skip('this Redis has no GETEX')
         const { prefix, bundle } = open(true, 'batch')
         try {
             const session = bundle.stores.session('s1')
@@ -2500,6 +2497,7 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
 
     it('identity reads use GETEX and renew the key', async (t) => {
         if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        if (!getexNative) return t.skip('this Redis has no GETEX')
         const { prefix, bundle } = open(true, 'ident')
         try {
             const identity = bundle.stores.identity('s1')
@@ -2556,6 +2554,7 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
 
     it('sender key reads renew the key, and the group list renews every member', async (t) => {
         if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        if (!getexNative) return t.skip('this Redis has no GETEX')
         const { prefix, bundle } = open(true, 'skread')
         try {
             const senderKey = bundle.stores.senderKey('s1')
@@ -2690,6 +2689,13 @@ function emulateOldServer(
     return failCommands(t, client, (name) =>
         missing.includes(name) ? new ReplyError(message(name)) : undefined
     )
+}
+
+/** Absolute expiry of each key in ms since the epoch: -1 without a TTL, -2 when missing. */
+async function expireTimes(client: Redis, keys: readonly string[]): Promise<number[]> {
+    const pipeline = client.pipeline()
+    for (const key of keys) pipeline.call('pexpiretime', key)
+    return ((await pipeline.exec()) ?? []).map(([, at]) => Number(at))
 }
 
 /** Whether the server knows `command`: an unknown one answers "unknown command" even to a bogus call. */
@@ -3091,6 +3097,7 @@ describe('store-redis on servers without GETEX or UNLINK', { timeout: 60_000 }, 
 
     it('rethrows a failed GETEX that is not an unknown command, and keeps using GETEX', async (t) => {
         if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+        if (!getexNative) return t.skip('this Redis has no GETEX')
         const client = newClient()
         const prefix = nextPrefix('wrongtype')
         const session = openOn(client, prefix).stores.session('s1')
