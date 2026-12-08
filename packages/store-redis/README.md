@@ -10,7 +10,7 @@ Built on [`ioredis`](https://github.com/redis/ioredis). All 11 persistent domain
 npm install @zapo-js/store-redis ioredis
 ```
 
-`ioredis` is a peer dependency. The server must be **Redis 6.2 or newer**: the sliding-TTL reads use `GETEX`, and `clear()` uses `UNLINK`.
+`ioredis` is a peer dependency. Any Redis server works. On Redis 6.2 or newer the sliding-TTL reads use `GETEX`; a server that answers `unknown command` to it gets `GET` + `PEXPIRE` instead, and `clear()` uses `UNLINK`, with `DEL` below Redis 4.0. The fallback is detected on the first call and remembered for the connection.
 
 ## Quick start
 

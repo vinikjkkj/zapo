@@ -221,6 +221,10 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
     public async clear(): Promise<void> {
         // The key set is closed (the hash plus BINARY_FIELDS), so no SCAN is needed.
         const key = this.k('auth', this.sessionId)
-        await unlinkKeys(this.redis, [key, ...BINARY_FIELDS.map((field) => `${key}:${field}`)])
+        await unlinkKeys(
+            this.redis,
+            [key, ...BINARY_FIELDS.map((field) => `${key}:${field}`)],
+            this.logger
+        )
     }
 }

@@ -8,4 +8,4 @@ Cut the Redis work behind `clear()` and the sliding-TTL reads.
 
 With a store TTL configured, a read that slides the expiry is now one command: `GETEX ... PX` replaces `GET` plus `PEXPIRE`, a batch is one pipeline of `GETEX` instead of `MGET` plus a `PEXPIRE` pipeline, and `hasSession` / `hasSessions` answer with `PEXPIRE` (or `EXISTS` without a TTL) instead of fetching the whole session record. `upsertSenderKey` stamps the TTL inside `SET ... PX` and no longer sends a separate `PEXPIRE` for the key.
 
-Requires Redis 6.2 or newer (`GETEX`).
+No Redis version floor: a server without `GETEX` (before 6.2) answers `unknown command`, and the store then falls back to the previous `GET` + `PEXPIRE` and `MGET` + `PEXPIRE` reads and retries the read that failed; `UNLINK` (before 4.0) falls back to `DEL` the same way. The fallback is detected once per ioredis connection and shared by every store built on it.

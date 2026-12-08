@@ -6,6 +6,9 @@ import {
     assertValidScanCount,
     DEFAULT_SCAN_COUNT,
     escapeGlob,
+    isCommandMissing,
+    isUnknownCommandError,
+    markCommandMissing,
     pipelineValues,
     scanKeys,
     unlinkKeys
@@ -127,25 +130,48 @@ export abstract class BaseRedisStore {
     }
 
     /**
-     * Single-key read that slides the TTL in the same command (`GETEX ... PX`,
-     * Redis 6.2+). Plain `GET` when `ttlMs` is unset. String keys only.
+     * Single-key read that slides the TTL in the same command (`GETEX ... PX`, Redis 6.2+);
+     * a server without it gets `GET` + `PEXPIRE`. Plain `GET` when `ttlMs` is unset.
+     * String keys only.
      */
-    protected getBufferWithTtl(key: string): Promise<Buffer | null> {
-        if (this.keyTtlMs === undefined) return this.redis.getBuffer(key)
-        return this.redis.getexBuffer(key, 'PX', this.keyTtlMs)
+    protected async getBufferWithTtl(key: string): Promise<Buffer | null> {
+        const ttlMs = this.keyTtlMs
+        if (ttlMs === undefined) return this.redis.getBuffer(key)
+        if (!isCommandMissing(this.redis, 'getex')) {
+            try {
+                return await this.redis.getexBuffer(key, 'PX', ttlMs)
+            } catch (error) {
+                if (!isUnknownCommandError(error, 'getex')) throw error
+                markCommandMissing(this.redis, 'getex', this.logger)
+            }
+        }
+        const value = await this.redis.getBuffer(key)
+        if (value) await this.redis.pexpire(key, ttlMs)
+        return value
     }
 
     /**
-     * Batch of {@link getBufferWithTtl}: one pipeline of `GETEX` (one round trip)
-     * with a TTL, a single `MGET` without. String keys only.
+     * Batch of {@link getBufferWithTtl}: one pipeline of `GETEX` (one round trip) with a TTL,
+     * a single `MGET` without; a server without `GETEX` gets `MGET` + a `PEXPIRE` pipeline.
+     * String keys only.
      */
     protected async mgetBufferWithTtl(keys: readonly string[]): Promise<(Buffer | null)[]> {
-        if (this.keyTtlMs === undefined) return this.redis.mgetBuffer(...keys)
-        const pipeline = this.redis.pipeline()
-        for (const key of keys) {
-            pipeline.getexBuffer(key, 'PX', this.keyTtlMs)
+        const ttlMs = this.keyTtlMs
+        if (ttlMs === undefined) return this.redis.mgetBuffer(...keys)
+        if (!isCommandMissing(this.redis, 'getex')) {
+            const pipeline = this.redis.pipeline()
+            for (const key of keys) {
+                pipeline.getexBuffer(key, 'PX', ttlMs)
+            }
+            const results = await pipeline.exec()
+            if (!results?.some(([error]) => isUnknownCommandError(error, 'getex'))) {
+                return pipelineValues(results) as (Buffer | null)[]
+            }
+            markCommandMissing(this.redis, 'getex', this.logger)
         }
-        return pipelineValues(await pipeline.exec()) as (Buffer | null)[]
+        const values = await this.redis.mgetBuffer(...keys)
+        await this.refreshTtl(keys.filter((_key, i) => values[i] !== null))
+        return values
     }
 
     /**
@@ -177,7 +203,8 @@ export abstract class BaseRedisStore {
         fixedKeys: readonly string[] = []
     ): Promise<void> {
         const scanned = await scanKeys(this.redis, glob, this.scanCount, prefixes)
-        await unlinkKeys(this.redis, fixedKeys.length > 0 ? [...fixedKeys, ...scanned] : scanned)
+        const keys = fixedKeys.length > 0 ? [...fixedKeys, ...scanned] : scanned
+        await unlinkKeys(this.redis, keys, this.logger)
     }
 
     public async destroy(): Promise<void> {

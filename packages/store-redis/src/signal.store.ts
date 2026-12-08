@@ -99,16 +99,20 @@ export class WaSignalRedisStore extends BaseRedisStore implements WaSignalStore 
         // The key set is closed (reg, spk and meta with fixed suffixes), so no SCAN is needed.
         const reg = this.k('signal:reg', this.sessionId)
         const spk = this.k('signal:spk', this.sessionId)
-        await unlinkKeys(this.redis, [
-            this.k('signal:meta', this.sessionId),
-            reg,
-            `${reg}:pub`,
-            `${reg}:priv`,
-            spk,
-            `${spk}:pub`,
-            `${spk}:priv`,
-            `${spk}:sig`
-        ])
+        await unlinkKeys(
+            this.redis,
+            [
+                this.k('signal:meta', this.sessionId),
+                reg,
+                `${reg}:pub`,
+                `${reg}:priv`,
+                spk,
+                `${spk}:pub`,
+                `${spk}:priv`,
+                `${spk}:sig`
+            ],
+            this.logger
+        )
     }
 
     // ── Private helpers ───────────────────────────────────────────────

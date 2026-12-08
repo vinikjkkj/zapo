@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
-import { after, before, describe, it, mock } from 'node:test'
+import { after, before, describe, it, mock, type TestContext } from 'node:test'
 
-import Redis from 'ioredis'
+import Redis, { ReplyError } from 'ioredis'
 import type { WaAuthCredentials } from 'zapo-js/auth'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
 
-import { escapeGlob } from '../helpers'
+import { escapeGlob, isUnknownCommandError } from '../helpers'
 import { createRedisStore, type WaRedisStoreResult } from '../index'
 
 const host = process.env.ZAPO_TEST_REDIS_HOST
@@ -2633,6 +2633,289 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
             }
         } finally {
             await cleanup(prefix)
+        }
+    })
+})
+
+// What servers phrase "unknown command" as: Redis 7 quotes with ', 5 and 6 with backticks, 4 has no args.
+const OLD_SERVER_ERRORS: ReadonlyArray<(command: string) => string> = [
+    (command) => `ERR unknown command '${command}', with args beginning with: 'k' `,
+    (command) =>
+        `ERR unknown command \`${command.toUpperCase()}\`, with args beginning with: \`k\`, `,
+    (command) => `ERR unknown command '${command.toUpperCase()}'`
+]
+
+interface FakeableCommand {
+    name: string
+    args: unknown[]
+    resolve: (value: unknown) => void
+    reject: (error: Error) => void
+}
+
+/**
+ * Makes `client` answer the `missing` commands with the error an older server returns, while
+ * everything else runs for real. A harmless PING goes on the wire in place of the command, so a
+ * command inside a pipeline still completes the pipeline. Returns the commands the client tried.
+ */
+function emulateOldServer(
+    t: TestContext,
+    client: Redis,
+    missing: readonly string[],
+    message: (command: string) => string
+): Record<string, number> {
+    const attempts: Record<string, number> = {}
+    const send = client.sendCommand.bind(client) as (...args: unknown[]) => unknown
+    t.mock.method(client, 'sendCommand', (command: FakeableCommand, ...rest: unknown[]) => {
+        const name = command.name.toLowerCase()
+        attempts[name] = (attempts[name] ?? 0) + 1
+        if (missing.includes(name)) {
+            const reject = command.reject
+            const error = new ReplyError(message(name))
+            command.name = 'ping'
+            command.args = []
+            command.resolve = () => reject(error)
+            command.reject = () => reject(error)
+        }
+        return send(command, ...rest)
+    })
+    return attempts
+}
+
+function countsSince(
+    attempts: Record<string, number>,
+    mark: Record<string, number>
+): Record<string, number> {
+    const delta: Record<string, number> = {}
+    for (const [name, count] of Object.entries(attempts)) {
+        if (count - (mark[name] ?? 0) > 0) delta[name] = count - (mark[name] ?? 0)
+    }
+    return delta
+}
+
+describe('store-redis on servers without GETEX or UNLINK', { timeout: 60_000 }, () => {
+    const TTL = 600_000
+    const clients: Redis[] = []
+    let prefixSeed = 0
+
+    function newClient(): Redis {
+        const client = new Redis({ host, port: Number(port) })
+        clients.push(client)
+        return client
+    }
+
+    function openOn(client: Redis, prefix: string) {
+        return createRedisStore({
+            redis: client,
+            keyPrefix: prefix,
+            storeTtlMs: { sessionMs: TTL, identityMs: TTL }
+        })
+    }
+
+    function nextPrefix(label: string): string {
+        prefixSeed += 1
+        return `legacy${label}${Date.now()}x${prefixSeed}:`
+    }
+
+    const sessionKey = (prefix: string, user: string): string =>
+        `${prefix}signal:sess:s1:${user}:s.whatsapp.net:0`
+
+    async function pttlAbove(client: Redis, key: string, floor: number): Promise<void> {
+        const pttl = await client.pttl(key)
+        assert.ok(pttl > floor && pttl <= TTL, `${key} pttl=${pttl}`)
+    }
+
+    async function nearExpiry(client: Redis, keys: readonly string[]): Promise<void> {
+        for (const key of keys) await client.pexpire(key, 30_000)
+    }
+
+    async function dropPrefix(client: Redis, prefix: string): Promise<void> {
+        const keys = await scanAll(client, `${prefix}*`)
+        if (keys.length > 0) await client.del(...keys)
+    }
+
+    after(async () => {
+        for (const client of clients) await client.quit()
+    })
+
+    it('recognizes the unknown-command errors of old servers and nothing else', () => {
+        for (const message of OLD_SERVER_ERRORS) {
+            assert.ok(isUnknownCommandError(new ReplyError(message('getex')), 'getex'))
+        }
+        assert.equal(
+            isUnknownCommandError(new ReplyError("ERR unknown command 'unlink'"), 'getex'),
+            false
+        )
+        assert.equal(
+            isUnknownCommandError(new ReplyError('WRONGTYPE Operation against a key'), 'getex'),
+            false
+        )
+        assert.equal(isUnknownCommandError(new Error('connection closed'), 'getex'), false)
+        assert.equal(isUnknownCommandError('unknown command getex', 'getex'), false)
+    })
+
+    for (const [style, message] of OLD_SERVER_ERRORS.entries()) {
+        it(`reads fall back to GET + PEXPIRE after the first unknown GETEX (error style ${style})`, async (t) => {
+            if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+            const client = newClient()
+            const prefix = nextPrefix(`read${style}`)
+            const bundle = openOn(client, prefix)
+            const session = bundle.stores.session('s1')
+            const identity = bundle.stores.identity('s1')
+            const keys = [sessionKey(prefix, '111'), sessionKey(prefix, '222')]
+            try {
+                const record = await makeSessionRecord(1)
+                await session.setSessionsBatch([
+                    { address: makeAddress('111', 0), session: record },
+                    { address: makeAddress('222', 0), session: record }
+                ])
+                await identity.setRemoteIdentity(makeAddress('111', 0), new Uint8Array([7]))
+                await nearExpiry(client, keys)
+                const attempts = emulateOldServer(t, client, ['getex'], message)
+
+                // The first read meets the error, still returns the value and renews the key.
+                let mark = { ...attempts }
+                const first = await session.getSession(makeAddress('111', 0))
+                assert.equal(first?.local.regId, record.local.regId)
+                assert.deepEqual(countsSince(attempts, mark), { getex: 1, get: 1, pexpire: 1 })
+                await pttlAbove(client, keys[0], TTL - 60_000)
+
+                // From then on GETEX is not tried again.
+                await nearExpiry(client, keys)
+                mark = { ...attempts }
+                assert.ok(await session.getSession(makeAddress('111', 0)))
+                assert.deepEqual(countsSince(attempts, mark), { get: 1, pexpire: 1 })
+                await pttlAbove(client, keys[0], TTL - 60_000)
+
+                // Every store on the same connection shares the finding.
+                mark = { ...attempts }
+                assert.deepEqual(
+                    Array.from((await identity.getRemoteIdentity(makeAddress('111', 0))) ?? []),
+                    [7]
+                )
+                assert.deepEqual(countsSince(attempts, mark), { get: 1, pexpire: 1 })
+
+                await nearExpiry(client, keys)
+                mark = { ...attempts }
+                const batch = await session.getSessionsBatch([
+                    makeAddress('222', 0),
+                    makeAddress('404', 0),
+                    makeAddress('111', 0)
+                ])
+                assert.deepEqual(
+                    batch.map((entry) => entry?.local.regId),
+                    [record.local.regId, undefined, record.local.regId]
+                )
+                assert.deepEqual(countsSince(attempts, mark), { mget: 1, pexpire: 2 })
+                await pttlAbove(client, keys[0], TTL - 60_000)
+                await pttlAbove(client, keys[1], TTL - 60_000)
+                assert.equal(await client.exists(sessionKey(prefix, '404')), 0)
+            } finally {
+                await dropPrefix(client, prefix)
+            }
+        })
+
+        it(`a pipelined batch also falls back, on a connection that has not met the error yet (error style ${style})`, async (t) => {
+            if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+            const client = newClient()
+            const prefix = nextPrefix(`batch${style}`)
+            const session = openOn(client, prefix).stores.session('s1')
+            const keys = [sessionKey(prefix, '111'), sessionKey(prefix, '222')]
+            try {
+                const record = await makeSessionRecord(1)
+                await session.setSessionsBatch([
+                    { address: makeAddress('111', 0), session: record },
+                    { address: makeAddress('222', 0), session: record }
+                ])
+                await nearExpiry(client, keys)
+                const attempts = emulateOldServer(t, client, ['getex'], message)
+                const addresses = [
+                    makeAddress('111', 0),
+                    makeAddress('404', 0),
+                    makeAddress('222', 0)
+                ]
+
+                let mark = { ...attempts }
+                const batch = await session.getSessionsBatch(addresses)
+                assert.deepEqual(
+                    batch.map((entry) => entry?.local.regId),
+                    [record.local.regId, undefined, record.local.regId]
+                )
+                // The pipeline reported the error once per item, then the legacy path ran.
+                assert.deepEqual(countsSince(attempts, mark), { getex: 3, mget: 1, pexpire: 2 })
+                await pttlAbove(client, keys[0], TTL - 60_000)
+                await pttlAbove(client, keys[1], TTL - 60_000)
+
+                mark = { ...attempts }
+                await session.getSessionsBatch(addresses)
+                assert.deepEqual(countsSince(attempts, mark), { mget: 1, pexpire: 2 })
+            } finally {
+                await dropPrefix(client, prefix)
+            }
+        })
+
+        it(`clear falls back to DEL after the first unknown UNLINK (error style ${style})`, async (t) => {
+            if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+            const client = newClient()
+            const prefix = nextPrefix(`clear${style}`)
+            const bundle = openOn(client, prefix)
+            const record = await makeSessionRecord(1)
+            const entries = (count: number) =>
+                Array.from({ length: count }, (_, i) => ({
+                    address: makeAddress(`user${i}`, 0),
+                    session: record
+                }))
+            try {
+                await bundle.stores.session('sess-a').setSessionsBatch(entries(1_300))
+                await bundle.stores.session('sess-b').setSessionsBatch(entries(5))
+                const attempts = emulateOldServer(t, client, ['unlink'], message)
+
+                let mark = { ...attempts }
+                await bundle.stores.session('sess-a').clear()
+                const first = countsSince(attempts, mark)
+                // 1300 keys are three chunks: all three UNLINKs fail, all three are redone as DEL.
+                assert.equal(first.unlink, 3)
+                assert.equal(first.del, 3)
+                assert.equal((await scanAll(client, `${prefix}*sess-a*`)).length, 0)
+                assert.equal((await scanAll(client, `${prefix}*sess-b*`)).length, 5)
+
+                await bundle.stores.session('sess-a').setSessionsBatch(entries(700))
+                mark = { ...attempts }
+                await bundle.stores.session('sess-a').clear()
+                const second = countsSince(attempts, mark)
+                assert.equal(second.unlink, undefined, 'UNLINK was tried again')
+                assert.equal(second.del, 2)
+                assert.equal((await scanAll(client, `${prefix}*sess-a*`)).length, 0)
+
+                // Stores that delete a fixed key set share the finding too.
+                await bundle.stores.auth('sess-a').save(makeCredentials())
+                mark = { ...attempts }
+                await bundle.stores.auth('sess-a').clear()
+                assert.deepEqual(countsSince(attempts, mark), { del: 1 })
+                assert.equal((await scanAll(client, `${prefix}auth:sess-a*`)).length, 0)
+            } finally {
+                await dropPrefix(client, prefix)
+            }
+        })
+    }
+
+    it('rethrows a failed GETEX that is not an unknown command, and keeps using GETEX', async (t) => {
+        if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = newClient()
+        const prefix = nextPrefix('wrongtype')
+        const session = openOn(client, prefix).stores.session('s1')
+        const key = sessionKey(prefix, '111')
+        try {
+            await client.hset(key, 'field', 'value')
+            await assert.rejects(session.getSession(makeAddress('111', 0)), /WRONGTYPE/)
+
+            await client.del(key)
+            await session.setSession(makeAddress('111', 0), await makeSessionRecord(1))
+            const delta = await commandsDuring(client, () =>
+                session.getSession(makeAddress('111', 0))
+            )
+            assert.deepEqual(delta, { getex: 1 })
+        } finally {
+            await dropPrefix(client, prefix)
         }
     })
 })

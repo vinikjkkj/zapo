@@ -126,7 +126,8 @@ function isRedis(value: Redis | RedisOptions): value is Redis {
  * under a single key namespace (controlled by `keyPrefix`).
  *
  * Cache domains use native Redis TTLs (`EX`/`PEXPIRE` on write); no
- * background cleanup job is needed. Requires Redis 6.2 or newer (`GETEX`, `UNLINK`).
+ * background cleanup job is needed. Sliding-TTL reads use `GETEX` (Redis 6.2+) and `clear()`
+ * uses `UNLINK` (4.0+); older servers fall back to `GET` + `PEXPIRE` and `DEL`.
  *
  * @example
  * ```ts

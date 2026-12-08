@@ -1,4 +1,5 @@
 import type Redis from 'ioredis'
+import type { Logger } from 'zapo-js'
 import {
     bytesToHex,
     hexToBytes,
@@ -45,6 +46,31 @@ export function assertValidScanCount(count: number): void {
     if (!Number.isSafeInteger(count) || count <= 0) {
         throw new Error('store scanCount must be a positive integer')
     }
+}
+
+const missingCommands = new WeakMap<Redis, Set<string>>()
+
+/** Whether this server already answered `unknown command` to `command`; remembered per client. */
+export function isCommandMissing(redis: Redis, command: string): boolean {
+    return missingCommands.get(redis)?.has(command) ?? false
+}
+
+export function markCommandMissing(redis: Redis, command: string, logger?: Logger): void {
+    let missing = missingCommands.get(redis)
+    if (!missing) {
+        missing = new Set()
+        missingCommands.set(redis, missing)
+    }
+    if (missing.has(command)) return
+    missing.add(command)
+    logger?.debug('redis server lacks a command, using the older equivalent', { command })
+}
+
+/** Old servers quote the command with `'`, backticks or nothing, in either case. */
+export function isUnknownCommandError(error: unknown, command: string): boolean {
+    if (!(error instanceof Error)) return false
+    const message = error.message.toLowerCase()
+    return message.includes('unknown command') && message.includes(command)
 }
 
 /** Unwraps a pipeline `exec()`, rejecting on the first failed command. */
@@ -94,18 +120,32 @@ const UNLINK_CHUNKS_PER_PIPELINE = 20
 
 /**
  * `UNLINK` in pipelined chunks of 500: the value is freed off the main thread, so a large
- * set does not stall Redis the way `DEL` does.
+ * set does not stall Redis the way `DEL` does. Servers older than 4.0 get `DEL` instead.
  */
-export async function unlinkKeys(redis: Redis, keys: readonly string[]): Promise<number> {
+export async function unlinkKeys(
+    redis: Redis,
+    keys: readonly string[],
+    logger?: Logger
+): Promise<number> {
     const waveSize = UNLINK_CHUNK_SIZE * UNLINK_CHUNKS_PER_PIPELINE
     let removed = 0
     for (let wave = 0; wave < keys.length; wave += waveSize) {
         const waveEnd = Math.min(wave + waveSize, keys.length)
-        const pipeline = redis.pipeline()
-        for (let start = wave; start < waveEnd; start += UNLINK_CHUNK_SIZE) {
-            pipeline.unlink(...keys.slice(start, Math.min(start + UNLINK_CHUNK_SIZE, waveEnd)))
+        const send = (command: 'unlink' | 'del') => {
+            const pipeline = redis.pipeline()
+            for (let start = wave; start < waveEnd; start += UNLINK_CHUNK_SIZE) {
+                const chunk = keys.slice(start, Math.min(start + UNLINK_CHUNK_SIZE, waveEnd))
+                if (command === 'unlink') pipeline.unlink(...chunk)
+                else pipeline.del(...chunk)
+            }
+            return pipeline.exec()
         }
-        for (const count of pipelineValues(await pipeline.exec())) {
+        let results = await send(isCommandMissing(redis, 'unlink') ? 'del' : 'unlink')
+        if (results?.some(([error]) => isUnknownCommandError(error, 'unlink'))) {
+            markCommandMissing(redis, 'unlink', logger)
+            results = await send('del')
+        }
+        for (const count of pipelineValues(results)) {
             removed += Number(count)
         }
     }
