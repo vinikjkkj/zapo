@@ -5,6 +5,7 @@ import { createNoopLogger, type Logger } from '@infra/log/types'
 import type { SenderKeyRecord, SignalAddress, SignalSessionRecord } from '@signal/types'
 import { createStore } from '@store/createStore'
 import { WaIdentityMemoryStore } from '@store/memory/identity.store'
+import { WaMessageMemoryStore } from '@store/memory/message.store'
 import { WaPrivacyTokenMemoryStore } from '@store/memory/privacy-token.store'
 import { SenderKeyMemoryStore } from '@store/memory/sender-key.store'
 import { WaSessionMemoryStore } from '@store/memory/session.store'
@@ -708,4 +709,45 @@ test('session destroy destroys every domain, clears every cache and never wipes 
             assert.ok(!cleared.has(domain), `session destroy cleared persistent domain ${domain}`)
         }
     }
+})
+
+test('destroyCaches and destroy leave the data of a persistent backend in place', async (t) => {
+    // One store outlives every bundle, the way a database does.
+    const database = new WaMessageMemoryStore()
+    const backend = {
+        stores: { messages: () => database },
+        caches: {}
+    } satisfies WaStoreBackend<'messages', never>
+    const store = createStore({
+        backends: { database: backend },
+        providers: {
+            auth: 'memory',
+            signal: 'memory',
+            preKey: 'memory',
+            session: 'memory',
+            identity: 'memory',
+            senderKey: 'memory',
+            appState: 'memory',
+            privacyToken: 'memory',
+            messages: 'database',
+            threads: 'memory',
+            contacts: 'memory'
+        }
+    })
+    t.after(() => store.destroy())
+    const session = store.session('keep')
+    await session.messages.upsert({
+        id: 'm1',
+        threadJid: 'chat@s.whatsapp.net',
+        fromMe: true,
+        timestampMs: 1
+    })
+
+    await session.destroyCaches()
+    assert.equal((await session.messages.getById('m1'))?.id, 'm1', 'destroyCaches dropped a record')
+
+    await session.destroy()
+    const reopened = store.session('keep')
+    assert.notStrictEqual(reopened, session)
+    assert.equal((await reopened.messages.getById('m1'))?.id, 'm1', 'destroy wiped the backend')
 })
