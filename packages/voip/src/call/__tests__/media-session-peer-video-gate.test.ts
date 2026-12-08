@@ -36,6 +36,10 @@ const PEER_DEVICE_JID = '50062877036657:76@lid'
 const SELF_DEVICE_JID = '184478207058035:1@lid'
 /** Another device of our own account, which a `<mute_v2>` can come from too. */
 const OWN_OTHER_DEVICE_JID = '184478207058035:7@lid'
+/** Another device of the called user, ringing too but not the one that answers. */
+const OTHER_PEER_DEVICE_JID = '50062877036657:3@lid'
+/** A device of an account that is not on the call. */
+const STRANGER_DEVICE_JID = '99900011122233:1@lid'
 
 /** One Annex-B access unit each, small enough to go out as a single packet. */
 const KEY_FRAME = new Uint8Array([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00])
@@ -53,6 +57,9 @@ class FakeRelay {
     async configureRelays(): Promise<void> {}
     hasConnection(): boolean {
         return true
+    }
+    sendBacklog(): number {
+        return 0
     }
     getConnectedCount(): number {
         return 1
@@ -636,13 +643,12 @@ test('a video call we place holds our video from the peer accept until its mute_
     t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const harness = await createOutgoingVideoCall()
 
-    muteV2(harness.session)
     await peerAccepts(harness)
     assert.equal(harness.call.isActive, true)
     assert.equal(heldWhenAccepted(harness.link.updates), true, 'held before the media flows')
     t.mock.timers.tick(BORN_VIDEO_READY_GUARD_MS)
     await settle()
-    assert.equal(harness.feed(KEY_FRAME), 0, 'a mute_v2 from before the accept does not count')
+    assert.equal(harness.feed(KEY_FRAME), 0)
 
     t.mock.timers.tick(150)
     muteV2(harness.session)
@@ -665,6 +671,46 @@ test('a video call we place holds our video from the peer accept until its mute_
     await peerAccepts(harness)
     assert.equal(harness.feed(DELTA_FRAME), 1)
     assert.equal(harness.released.length, 1)
+
+    harness.session.cleanup()
+})
+
+/** The answering device sends its `<mute_v2>` about 2 ms before its `<accept>`, while we ring. */
+test('the mute_v2 the answering device sends just before its accept counts', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const harness = await createOutgoingVideoCall()
+
+    muteV2(harness.session, { 'mute-state': '1' })
+    assert.equal(harness.call.stateData.peerAudioMuted, true, 'its mute state is taken as well')
+    await peerAccepts(harness)
+    assert.equal(heldWhenAccepted(harness.link.updates), true, 'held before the media flows')
+    t.mock.timers.tick(BORN_VIDEO_READY_GUARD_MS - 1)
+    await settle()
+    assert.equal(harness.feed(KEY_FRAME), 0, 'the guard still runs from the accept')
+
+    t.mock.timers.tick(1)
+    await settle()
+    assert.equal(harness.feed(KEY_FRAME), 1)
+    assert.deepEqual(harness.released, [
+        { reason: 'peer-ready', trigger: 'born-video', sinceAcceptMs: BORN_VIDEO_READY_GUARD_MS }
+    ])
+
+    harness.session.cleanup()
+})
+
+/** Only the device that answers is coming up; another one ringing, or another account, is not. */
+test('a mute_v2 before the accept from a device that does not answer does not count', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const harness = await createOutgoingVideoCall()
+
+    muteV2(harness.session, { 'mute-state': '0' }, OTHER_PEER_DEVICE_JID)
+    muteV2(harness.session, { 'mute-state': '0' }, STRANGER_DEVICE_JID)
+    await peerAccepts(harness)
+    t.mock.timers.tick(BORN_VIDEO_READY_GUARD_MS)
+    await settle()
+
+    assert.equal(harness.feed(KEY_FRAME), 0)
+    assert.deepEqual(harness.released, [])
 
     harness.session.cleanup()
 })
