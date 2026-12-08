@@ -73,14 +73,44 @@ export function isUnknownCommandError(error: unknown, command: string): boolean 
     return message.includes('unknown command') && message.includes(command)
 }
 
-/** Unwraps a pipeline `exec()`, rejecting on the first failed command. */
-export function pipelineValues(results: [Error | null, unknown][] | null): unknown[] {
+/** The reply of a command against a key of another type, which `MGET` answers with nil. */
+export function isWrongTypeError(error: unknown): boolean {
+    return error instanceof Error && error.message.startsWith('WRONGTYPE')
+}
+
+/**
+ * Whether a pipeline failed only because the server lacks `command`. Items `tolerate` accepts are
+ * skipped; any other failed item is rethrown first, so a real error (READONLY, OOM) is never
+ * hidden by a fallback.
+ */
+export function failedOnlyForMissingCommand(
+    results: [Error | null, unknown][] | null,
+    command: string,
+    tolerate?: (error: Error) => boolean
+): boolean {
+    let missing = false
+    for (const [error] of results ?? []) {
+        if (!error || tolerate?.(error)) continue
+        if (!isUnknownCommandError(error, command)) throw error
+        missing = true
+    }
+    return missing
+}
+
+/**
+ * Unwraps a pipeline `exec()`, rejecting on the first failed command, except for the errors
+ * `tolerate` accepts, which read as null.
+ */
+export function pipelineValues(
+    results: [Error | null, unknown][] | null,
+    tolerate?: (error: Error) => boolean
+): unknown[] {
     if (!results) throw new Error('redis pipeline returned no results')
     const values = new Array<unknown>(results.length)
     for (let i = 0; i < results.length; i += 1) {
         const [error, value] = results[i]
-        if (error) throw error
-        values[i] = value
+        if (error && !tolerate?.(error)) throw error
+        values[i] = error ? null : value
     }
     return values
 }
@@ -141,7 +171,7 @@ export async function unlinkKeys(
             return pipeline.exec()
         }
         let results = await send(isCommandMissing(redis, 'unlink') ? 'del' : 'unlink')
-        if (results?.some(([error]) => isUnknownCommandError(error, 'unlink'))) {
+        if (failedOnlyForMissingCommand(results, 'unlink')) {
             markCommandMissing(redis, 'unlink', logger)
             results = await send('del')
         }

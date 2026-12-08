@@ -2653,24 +2653,23 @@ interface FakeableCommand {
 }
 
 /**
- * Makes `client` answer the `missing` commands with the error an older server returns, while
- * everything else runs for real. A harmless PING goes on the wire in place of the command, so a
- * command inside a pipeline still completes the pipeline. Returns the commands the client tried.
+ * Answers the commands `fail` picks with an error instead of running them, while everything else
+ * runs for real. A harmless PING goes on the wire in their place, so a command inside a pipeline
+ * still completes the pipeline. Returns the commands the client tried.
  */
-function emulateOldServer(
+function failCommands(
     t: TestContext,
     client: Redis,
-    missing: readonly string[],
-    message: (command: string) => string
+    fail: (name: string, command: FakeableCommand) => Error | undefined
 ): Record<string, number> {
     const attempts: Record<string, number> = {}
     const send = client.sendCommand.bind(client) as (...args: unknown[]) => unknown
     t.mock.method(client, 'sendCommand', (command: FakeableCommand, ...rest: unknown[]) => {
         const name = command.name.toLowerCase()
         attempts[name] = (attempts[name] ?? 0) + 1
-        if (missing.includes(name)) {
+        const error = fail(name, command)
+        if (error) {
             const reject = command.reject
-            const error = new ReplyError(message(name))
             command.name = 'ping'
             command.args = []
             command.resolve = () => reject(error)
@@ -2679,6 +2678,33 @@ function emulateOldServer(
         return send(command, ...rest)
     })
     return attempts
+}
+
+/** The `missing` commands get the error an older server returns. */
+function emulateOldServer(
+    t: TestContext,
+    client: Redis,
+    missing: readonly string[],
+    message: (command: string) => string
+): Record<string, number> {
+    return failCommands(t, client, (name) =>
+        missing.includes(name) ? new ReplyError(message(name)) : undefined
+    )
+}
+
+/** Whether the server knows `command`: an unknown one answers "unknown command" even to a bogus call. */
+async function serverHasCommand(
+    client: Redis,
+    command: string,
+    ...args: string[]
+): Promise<boolean> {
+    try {
+        await client.call(command, ...args)
+        return true
+    } catch (error) {
+        if (isUnknownCommandError(error, command)) return false
+        throw error
+    }
 }
 
 function countsSince(
@@ -2696,6 +2722,12 @@ describe('store-redis on servers without GETEX or UNLINK', { timeout: 60_000 }, 
     const TTL = 600_000
     const clients: Redis[] = []
     let prefixSeed = 0
+    let getexNative = false
+
+    before(async () => {
+        if (!host || !port) return
+        getexNative = await serverHasCommand(newClient(), 'getex', 'zapo-probe-missing-key')
+    })
 
     function newClient(): Redis {
         const client = new Redis({ host, port: Number(port) })
@@ -2707,7 +2739,7 @@ describe('store-redis on servers without GETEX or UNLINK', { timeout: 60_000 }, 
         return createRedisStore({
             redis: client,
             keyPrefix: prefix,
-            storeTtlMs: { sessionMs: TTL, identityMs: TTL }
+            storeTtlMs: { sessionMs: TTL, identityMs: TTL, senderKeyMs: TTL }
         })
     }
 
@@ -2897,6 +2929,165 @@ describe('store-redis on servers without GETEX or UNLINK', { timeout: 60_000 }, 
             }
         })
     }
+
+    // A key of another type (a hash where a string belongs) reads as nil under MGET, so a batch keeps
+    // reading it as null. With `oldServer` the string keys get "unknown command" and the hash its
+    // real WRONGTYPE, which is what an older server's GETEX pipeline would mix.
+    for (const oldServer of [false, true]) {
+        it(`a batch with a wrong-typed key reads it as null and renews the others (${oldServer ? 'GETEX unknown for the string keys' : 'real server'})`, async (t) => {
+            if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+            if (!oldServer && !getexNative) return t.skip('this Redis has no GETEX')
+            const client = newClient()
+            const prefix = nextPrefix(`mixed${oldServer ? 'old' : 'real'}`)
+            const session = openOn(client, prefix).stores.session('s1')
+            const stringKey = sessionKey(prefix, '111')
+            const hashKey = sessionKey(prefix, '222')
+            try {
+                const record = await makeSessionRecord(1)
+                await session.setSession(makeAddress('111', 0), record)
+                await client.hset(hashKey, 'field', 'value')
+                await nearExpiry(client, [stringKey])
+                const attempts = failCommands(t, client, (name, command) =>
+                    oldServer && name === 'getex' && String(command.args[0]) !== hashKey
+                        ? new ReplyError(OLD_SERVER_ERRORS[0]('getex'))
+                        : undefined
+                )
+
+                const batch = await session.getSessionsBatch([
+                    makeAddress('111', 0),
+                    makeAddress('222', 0)
+                ])
+
+                assert.deepEqual(
+                    batch.map((entry) => entry?.local.regId),
+                    [record.local.regId, undefined]
+                )
+                const used = { ...attempts }
+                await pttlAbove(client, stringKey, TTL - 60_000)
+                assert.equal(await client.pttl(hashKey), -1, 'the hash was given a TTL')
+                assert.deepEqual(used, oldServer ? { getex: 2, mget: 1, pexpire: 1 } : { getex: 2 })
+            } finally {
+                await dropPrefix(client, prefix)
+            }
+        })
+    }
+
+    it('a batch error that is neither WRONGTYPE nor unknown command is thrown, without falling back', async (t) => {
+        if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = newClient()
+        const prefix = nextPrefix('oom')
+        const session = openOn(client, prefix).stores.session('s1')
+        const first = sessionKey(prefix, '111')
+        try {
+            const record = await makeSessionRecord(1)
+            await session.setSessionsBatch([
+                { address: makeAddress('111', 0), session: record },
+                { address: makeAddress('222', 0), session: record }
+            ])
+            const attempts = failCommands(t, client, (name, command) => {
+                if (name !== 'getex') return undefined
+                return String(command.args[0]) === first
+                    ? new ReplyError(OLD_SERVER_ERRORS[0]('getex'))
+                    : new ReplyError("OOM command not allowed when used memory > 'maxmemory'.")
+            })
+
+            // The unknown command in one item must not turn the OOM of another into an MGET.
+            await assert.rejects(
+                session.getSessionsBatch([makeAddress('111', 0), makeAddress('222', 0)]),
+                /OOM/
+            )
+            assert.equal(attempts.mget, undefined, 'fell back to MGET')
+
+            const mark = { ...attempts }
+            await session.getSessionsBatch([makeAddress('111', 0)])
+            assert.equal(countsSince(attempts, mark).getex, 1, 'GETEX was marked as missing')
+        } finally {
+            await dropPrefix(client, prefix)
+        }
+    })
+
+    // The group list never failed on a bad sender key: it skipped the item, and still does.
+    for (const oldServer of [false, true]) {
+        it(`getGroupSenderKeyList skips a wrong-typed sender key and keeps the others (${oldServer ? 'GETEX unknown' : 'real server'})`, async (t) => {
+            if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+            if (!oldServer && !getexNative) return t.skip('this Redis has no GETEX')
+            const client = newClient()
+            const prefix = nextPrefix(`group${oldServer ? 'old' : 'real'}`)
+            const senderKey = openOn(client, prefix).stores.senderKey('s1')
+            const group = 'group-1@g.us'
+            const memberKey = (user: string): string =>
+                `${prefix}sk:s1:${group}:${user}:s.whatsapp.net:1`
+            try {
+                await senderKey.upsertSenderKey(senderKeyRecord(group, '111'))
+                await senderKey.upsertSenderKey(senderKeyRecord(group, '222'))
+                await client.del(memberKey('222'))
+                await client.hset(memberKey('222'), 'field', 'value')
+                const shared = [`${prefix}sk:grp:s1:${group}`]
+                await nearExpiry(client, [memberKey('111'), ...shared])
+                const attempts = oldServer
+                    ? emulateOldServer(t, client, ['getex'], OLD_SERVER_ERRORS[0])
+                    : failCommands(t, client, () => undefined)
+
+                const list = await senderKey.getGroupSenderKeyList(group)
+
+                const used = { ...attempts }
+                assert.deepEqual(
+                    list.skList.map((record) => record.sender.user),
+                    ['111']
+                )
+                await pttlAbove(client, memberKey('111'), TTL - 60_000)
+                await pttlAbove(client, shared[0], TTL - 60_000)
+                assert.deepEqual(
+                    used,
+                    oldServer
+                        ? { smembers: 1, hgetall: 1, getex: 2, get: 2, pexpire: 4 }
+                        : { smembers: 1, hgetall: 1, getex: 2, pexpire: 2 }
+                )
+            } finally {
+                await dropPrefix(client, prefix)
+            }
+        })
+    }
+
+    it('a clear whose UNLINKs fail for different reasons rejects with the real error', async (t) => {
+        if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = newClient()
+        const prefix = nextPrefix('unlinkmixed')
+        const session = openOn(client, prefix).stores.session('sess-a')
+        try {
+            const record = await makeSessionRecord(1)
+            await session.setSessionsBatch(
+                Array.from({ length: 1_300 }, (_, i) => ({
+                    address: makeAddress(`user${i}`, 0),
+                    session: record
+                }))
+            )
+            // UNLINK never answers WRONGTYPE, so the second chunk fails the way a replica would.
+            let unlinks = 0
+            let allUnknown = false
+            const attempts = failCommands(t, client, (name) => {
+                if (name !== 'unlink') return undefined
+                unlinks += 1
+                return allUnknown || unlinks === 1
+                    ? new ReplyError(OLD_SERVER_ERRORS[0]('unlink'))
+                    : new ReplyError("READONLY You can't write against a read only replica.")
+            })
+
+            await assert.rejects(session.clear(), /READONLY/)
+            assert.equal(attempts.del, undefined, 'fell back to DEL')
+            assert.equal((await scanAll(client, `${prefix}*`)).length, 1_300)
+
+            allUnknown = true
+            const mark = { ...attempts }
+            await session.clear()
+            const delta = countsSince(attempts, mark)
+            assert.equal(delta.unlink, 3, 'UNLINK was marked as missing')
+            assert.equal(delta.del, 3)
+            assert.equal((await scanAll(client, `${prefix}*`)).length, 0)
+        } finally {
+            await dropPrefix(client, prefix)
+        }
+    })
 
     it('rethrows a failed GETEX that is not an unknown command, and keeps using GETEX', async (t) => {
         if (!host || !port) return t.skip('ZAPO_TEST_REDIS_* not set')

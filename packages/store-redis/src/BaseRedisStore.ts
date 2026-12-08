@@ -6,8 +6,10 @@ import {
     assertValidScanCount,
     DEFAULT_SCAN_COUNT,
     escapeGlob,
+    failedOnlyForMissingCommand,
     isCommandMissing,
     isUnknownCommandError,
+    isWrongTypeError,
     markCommandMissing,
     pipelineValues,
     scanKeys,
@@ -153,7 +155,7 @@ export abstract class BaseRedisStore {
     /**
      * Batch of {@link getBufferWithTtl}: one pipeline of `GETEX` (one round trip) with a TTL,
      * a single `MGET` without; a server without `GETEX` gets `MGET` + a `PEXPIRE` pipeline.
-     * String keys only.
+     * A key of another type reads as null, as it does under `MGET`; any other error is thrown.
      */
     protected async mgetBufferWithTtl(keys: readonly string[]): Promise<(Buffer | null)[]> {
         const ttlMs = this.keyTtlMs
@@ -164,14 +166,41 @@ export abstract class BaseRedisStore {
                 pipeline.getexBuffer(key, 'PX', ttlMs)
             }
             const results = await pipeline.exec()
-            if (!results?.some(([error]) => isUnknownCommandError(error, 'getex'))) {
-                return pipelineValues(results) as (Buffer | null)[]
+            if (!failedOnlyForMissingCommand(results, 'getex', isWrongTypeError)) {
+                return pipelineValues(results, isWrongTypeError) as (Buffer | null)[]
             }
             markCommandMissing(this.redis, 'getex', this.logger)
         }
         const values = await this.redis.mgetBuffer(...keys)
         await this.refreshTtl(keys.filter((_key, i) => values[i] !== null))
         return values
+    }
+
+    /**
+     * Pipelined reads of string keys where a failed item stays in the results instead of failing
+     * the batch. With a TTL each read is a `GETEX` (`slid` is true: the expiry moved with the
+     * read); a server without it, or no TTL, gets plain `GET`s and the caller refreshes itself.
+     */
+    protected async getBuffersByItem(
+        keys: readonly string[]
+    ): Promise<{ readonly results: [Error | null, unknown][]; readonly slid: boolean }> {
+        const ttlMs = this.keyTtlMs
+        if (ttlMs !== undefined && !isCommandMissing(this.redis, 'getex')) {
+            const pipeline = this.redis.pipeline()
+            for (const key of keys) {
+                pipeline.getexBuffer(key, 'PX', ttlMs)
+            }
+            const results = (await pipeline.exec()) ?? []
+            if (!results.some(([error]) => isUnknownCommandError(error, 'getex'))) {
+                return { results, slid: true }
+            }
+            markCommandMissing(this.redis, 'getex', this.logger)
+        }
+        const pipeline = this.redis.pipeline()
+        for (const key of keys) {
+            pipeline.getBuffer(key)
+        }
+        return { results: (await pipeline.exec()) ?? [], slid: false }
     }
 
     /**

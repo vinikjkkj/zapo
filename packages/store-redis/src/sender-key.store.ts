@@ -94,9 +94,10 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             this.redis.hgetall(skdHashKey)
         ])
 
+        const skKeys: string[] = []
         const skList: SenderKeyRecord[] = []
+        let slid = false
         if (members.length > 0) {
-            const skKeys: string[] = []
             const parsedMembers: { user: string; server: string; device: number }[] = []
             for (const member of members) {
                 const parts = member.split(':')
@@ -107,11 +108,18 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
                 const skKey = this.k('sk', this.sessionId, groupId, user, server, String(device))
                 skKeys.push(skKey)
             }
-            const skValues = await this.mgetBufferWithTtl(skKeys)
-            for (let i = 0; i < skValues.length; i += 1) {
-                const data = skValues[i]
-                if (!data) continue
-                skList.push(decodeSenderKeyRecord(new Uint8Array(data), groupId, parsedMembers[i]))
+            const read = await this.getBuffersByItem(skKeys)
+            slid = read.slid
+            for (let i = 0; i < read.results.length; i += 1) {
+                const [err, data] = read.results[i]
+                if (err || !data) continue
+                skList.push(
+                    decodeSenderKeyRecord(
+                        new Uint8Array(data as Uint8Array),
+                        groupId,
+                        parsedMembers[i]
+                    )
+                )
             }
         }
 
@@ -128,7 +136,9 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             })
         }
 
-        await this.refreshTtl([groupIdxKey, skdHashKey])
+        await this.refreshTtl(
+            slid ? [groupIdxKey, skdHashKey] : [groupIdxKey, skdHashKey, ...skKeys]
+        )
         return { skList, skDistribList }
     }
 
