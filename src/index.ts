@@ -239,27 +239,44 @@ export type {
     WaStatusCoordinator
 } from '@client/coordinators/WaStatusCoordinator'
 export type {
+    WaCarouselCard,
+    WaChargeItem,
     WaEncryptedMessageInput,
+    WaListRow,
+    WaListSection,
     WaMessageAckMetadata,
     WaMessageKey,
     WaMessagePublishOptions,
     WaMessagePublishResult,
     WaMessageRef,
     WaMessageTargetInput,
+    WaNativeFlowButton,
+    WaPixSettings,
+    WaReplyButton,
+    WaSendBusinessMessage,
+    WaSendButtonsMessage,
+    WaSendCarouselMessage,
+    WaSendCatalogMessage,
+    WaSendChargeMessage,
     WaSendEditKey,
     WaSendEventLocation,
     WaSendEventMessage,
     WaSendEventParent,
     WaSendEventResponseMessage,
     WaSendEventResponseType,
+    WaSendInteractiveMessage,
     WaSendKeepMessage,
+    WaSendListMessage,
     WaSendMediaMessage,
     WaSendMessageContent,
+    WaSendNativeFormMessage,
+    WaSendPaymentMessage,
     WaSendPinMessage,
     WaSendPollMessage,
     WaSendPollOptionInput,
     WaSendPollParent,
     WaSendPollVoteMessage,
+    WaSendProductMessage,
     WaSendReactionMessage,
     WaSendReceiptEventOptions,
     WaSendReceiptInput,
@@ -277,6 +294,17 @@ export {
     unwrapMessage
 } from '@message/encode/content'
 export { getContextInfo } from '@message/context-info'
+export {
+    parseNativeFlowResponse,
+    parseNativeFormResponse,
+    parseSelectedMessageResponse
+} from '@message/kinds/interactive-response'
+export type {
+    WaNativeFlowResponse,
+    WaNativeFormField,
+    WaNativeFormResponse,
+    WaSelectedMessageResponse
+} from '@message/kinds/interactive-response'
 export { decodeGroupHistoryBundle, encodeGroupHistoryBundle } from '@message/kinds/group-history'
 export { resolveMediaPayload } from '@message/encode/media-payload'
 export { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
@@ -453,3 +481,14 @@ export type {
 } from '@protocol'
 export { proto } from '@proto'
 export type { Proto } from '@proto'
+
+export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client'
+export type {
+    WaCatalogErrorCode,
+    WaCatalogImage,
+    WaCatalogVideo,
+    WaCatalogProduct,
+    WaCatalogQueryOptions,
+    WaCatalogPageOptions,
+    WaCatalogPage
+} from '@client'

@@ -9,3 +9,14 @@ export type {
     WaDeleteMessageForMeOptions,
     WaLogoutStoreClearOptions
 } from '@client/types'
+
+export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client/catalog'
+export type {
+    WaCatalogErrorCode,
+    WaCatalogImage,
+    WaCatalogVideo,
+    WaCatalogProduct,
+    WaCatalogQueryOptions,
+    WaCatalogPageOptions,
+    WaCatalogPage
+} from '@client/catalog'

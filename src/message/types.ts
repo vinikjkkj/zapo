@@ -23,6 +23,8 @@ export interface WaMessageAckMetadata {
 }
 
 export interface WaMessagePublishResult {
+    /** Token sent by a native form, including an automatically generated UUID. */
+    readonly flowToken?: string
     readonly id: string
     readonly attempts: number
     readonly ackNode: BinaryNode
@@ -39,6 +41,8 @@ export interface WaMessageUploadInfo {
 }
 
 export interface WaMessageBuildResult {
+    /** Native form correlation token, preserved by `client.message.send`. */
+    readonly flowToken?: string
     readonly message: Proto.IMessage
     readonly upload?: WaMessageUploadInfo
 }
@@ -346,7 +350,196 @@ export type WaSendMediaMessage =
     | WaSendStickerMessage
     | WaSendStickerPackMessage
 
+/** Reply button. IDs must be unique within the message. */
+export interface WaReplyButton {
+    readonly id: string
+    readonly text: string
+}
+
+interface WaBusinessMessageBase extends WaSendMessageContextInfo {
+    readonly text: string
+    readonly footer?: string
+    readonly contextInfo?: WaSendContextInfo
+}
+
+/** Up to three reply buttons, wrapped in documentWithCaptionMessage.
+ * In groups, choosing a reply posts it to the whole group.
+ */
+export interface WaSendButtonsMessage extends WaBusinessMessageBase {
+    readonly type: 'buttons'
+    /** Omitted or empty headers use EMPTY; non-empty text uses TEXT. */
+    readonly header?: string
+    readonly buttons: readonly WaReplyButton[]
+}
+
+/** Native-flow action; kebab-case types map to the wire's snake_case button names.
+ * Catalog actions default to the account phone number (never its LID).
+ */
+export type WaNativeFlowButton =
+    | ({ readonly type: 'quick-reply' } & WaReplyButton)
+    | {
+          readonly type: 'cta-url'
+          readonly text: string
+          readonly url: string
+          /** Requests a WebView with full presentation. */
+          readonly webview?: boolean
+      }
+    | { readonly type: 'cta-copy'; readonly text: string; readonly code: string }
+    | { readonly type: 'cta-call'; readonly text: string; readonly phoneNumber: string }
+    | {
+          readonly type: 'cta-catalog'
+          readonly businessPhoneNumber?: string
+          readonly productId?: string
+      }
+
+/** Native-flow buttons with an optional text header.
+ * Accepts 1-10 quick replies or 1-3 CTA buttons; mixing the two categories throws.
+ * A first cta-catalog button selects the cta_catalog business envelope.
+ */
+export interface WaSendInteractiveMessage extends WaBusinessMessageBase {
+    readonly type: 'interactive'
+    readonly header?: string
+    readonly buttons: readonly WaNativeFlowButton[]
+}
+
+/** A selectable list row. IDs must be unique across all sections. */
+export interface WaListRow {
+    readonly id: string
+    readonly title: string
+    readonly header?: string
+    readonly description?: string
+}
+
+export interface WaListSection {
+    readonly title: string
+    readonly rows: readonly WaListRow[]
+}
+
+/** Native-flow single_select list. Read replies with parseNativeFlowResponse; the selected
+ * title is in interactiveResponseMessage.body.text.
+ */
+export interface WaSendListMessage extends WaBusinessMessageBase {
+    readonly type: 'list'
+    readonly buttonText: string
+    readonly sections: readonly WaListSection[]
+}
+
+/** Carousel card whose image/video is uploaded using the normal media pipeline.
+ * Video media.caption is omitted from the header; use text for the card body.
+ */
+export interface WaCarouselCard {
+    readonly title: string
+    readonly text: string
+    readonly media: Extract<WaSendMediaMessage, { readonly type: 'image' | 'video' }>
+    readonly buttons: readonly WaNativeFlowButton[]
+}
+
+/** Media carousel with 1-100 cards. Uploads run sequentially; the singular result.upload is not set.
+ * Quick replies in cards post to the whole group when sent to a group.
+ */
+export interface WaSendCarouselMessage extends WaBusinessMessageBase {
+    readonly type: 'carousel'
+    readonly cards: readonly WaCarouselCard[]
+}
+
+/** WhatsApp Business app form (galaxy_message), sent with the mixed business node.
+ * The form must exist. The returned publish result exposes the token as `flowToken`.
+ */
+export interface WaSendNativeFormMessage extends WaBusinessMessageBase {
+    readonly type: 'native-form'
+    /** Decimal digits only, kept as a string to preserve large IDs and leading zeros. */
+    readonly flowId: string
+    readonly flowCta: string
+    /** Defaults to template. */
+    readonly formType?: string
+    /** Defaults to a new UUID for each send. */
+    readonly flowToken?: string
+    readonly flowActionPayload?: {
+        readonly screen?: string
+        readonly data?: Readonly<Record<string, unknown>>
+    }
+}
+
+/** Static PIX key settings. PHONE keys should use E.164. */
+export interface WaPixSettings {
+    readonly merchantName: string
+    readonly key: string
+    readonly keyType: 'EVP' | 'EMAIL' | 'PHONE' | 'CPF' | 'CNPJ'
+}
+
+/** PIX key card (payment_info), with zero order/total amounts. */
+export interface WaSendPaymentMessage extends WaBusinessMessageBase {
+    readonly type: 'payment'
+    readonly referenceId: string
+    readonly pix: WaPixSettings
+    readonly displayText?: string
+}
+
+/** Charge line item. Amount is the unit price in major currency units, rounded to cents. */
+export interface WaChargeItem {
+    readonly name: string
+    readonly amount: number
+    readonly quantity: number
+}
+
+/** PIX checkout (review_and_pay). Amounts are BRL major units, rounded to cents.
+ * Total must be positive and equal the item subtotal minus the optional discount.
+ */
+export interface WaSendChargeMessage extends WaBusinessMessageBase {
+    readonly type: 'charge'
+    readonly referenceId: string
+    readonly pix: WaPixSettings
+    readonly total: number
+    readonly items: readonly WaChargeItem[]
+    readonly discount?: number
+    readonly additionalNote?: string
+}
+
+/** Business catalog button. Defaults to the account phone number (never its LID). */
+export interface WaSendCatalogMessage extends WaBusinessMessageBase {
+    readonly type: 'catalog'
+    readonly businessPhoneNumber?: string
+    readonly thumbnailProductRetailerId?: string
+}
+
+/** Native catalog product from the owner's catalog. Prices are major currency units;
+ * salePrice must not exceed price. `productImage` must already be uploaded.
+ */
+export interface WaSendProductMessage extends WaSendMessageContextInfo {
+    readonly type: 'product'
+    readonly productId: string
+    readonly title: string
+    readonly description?: string
+    readonly currencyCode: string
+    readonly price: number
+    readonly salePrice?: number
+    readonly retailerId?: string
+    readonly url?: string
+    readonly productImage?: Proto.Message.IImageMessage
+    /** Defaults to 1 when productImage is present. */
+    readonly productImageCount?: number
+    readonly businessOwnerJid?: string
+    readonly text?: string
+    readonly footer?: string
+    readonly contextInfo?: WaSendContextInfo
+}
+
+/** Typed interactive and business content accepted by send.
+ * These typed formats are not supported by newsletter sends.
+ */
+export type WaSendBusinessMessage =
+    | WaSendButtonsMessage
+    | WaSendInteractiveMessage
+    | WaSendListMessage
+    | WaSendCarouselMessage
+    | WaSendNativeFormMessage
+    | WaSendPaymentMessage
+    | WaSendChargeMessage
+    | WaSendCatalogMessage
+    | WaSendProductMessage
+
 export type WaSendTypedMessage =
+    | WaSendBusinessMessage
     | WaSendTextMessage
     | WaSendReactionMessage
     | WaSendRevokeMessage
