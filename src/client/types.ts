@@ -472,6 +472,24 @@ export interface WaSendMessageOptions extends WaMessagePublishOptions {
      */
     readonly editKey?: WaMessageKey | WaSendEditKey | WaMessageRef
     /**
+     * Schedules the send: Unix time in **seconds** at which the server releases
+     * the message. It leaves now, sealed, and is delivered at that time even if
+     * this client is offline. Text, image and video only, in 1:1 and group chats.
+     *
+     * The limits are the server's and are not checked here: it needs a little
+     * over a minute of lead time, WhatsApp apps offer 10 minutes to 14 days, and
+     * a chat holds at most 30 pending messages (nack 419). WhatsApp does not offer
+     * scheduling in community announcement groups or hosted chats.
+     *
+     * Cancel with `{ type: 'unschedule', target, revealKeyId }`. To be able to
+     * cancel even when this send throws after the server accepted it, pass your
+     * own `id` and `revealKeyId` and store both first. An ack timeout publishes
+     * the same stanza again, pass `maxAttempts: 1` to avoid that.
+     */
+    readonly scheduleAt?: number
+    /** Overrides the generated reveal key id of a send with `scheduleAt`. */
+    readonly revealKeyId?: string
+    /**
      * Override the auto-generated `messageContextInfo.messageSecret` (32 bytes).
      * Use to share a known secret across follow-up addons or for deterministic tests.
      */

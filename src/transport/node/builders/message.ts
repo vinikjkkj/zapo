@@ -1,5 +1,10 @@
 import type { WaButtonAddonKind } from '@message/encode/content'
-import { WA_MESSAGE_TAGS, WA_MESSAGE_TYPES, WA_NODE_TAGS } from '@protocol/constants'
+import {
+    WA_MESSAGE_TAGS,
+    WA_MESSAGE_TYPES,
+    WA_NODE_TAGS,
+    WA_SCHEDULED_MESSAGE
+} from '@protocol/constants'
 import type { BinaryNode } from '@transport/types'
 
 interface EncryptedParticipant {
@@ -299,5 +304,27 @@ export function buildMetaNode(attrs: Record<string, string>): BinaryNode {
         tag: 'meta',
         attrs,
         content: undefined
+    }
+}
+
+/**
+ * Builds the `<meta type="scheduled_message">` node. Pass `schedule` when
+ * scheduling; leave it out to cancel, which carries only the reveal key id.
+ */
+export function buildScheduledMessageMetaNode(input: {
+    readonly revealKeyId: string
+    readonly schedule?: { readonly revealKey: Uint8Array; readonly scheduleAt: number }
+}): BinaryNode {
+    const { revealKeyId, schedule } = input
+    const attrs: Record<string, string> = { type: WA_SCHEDULED_MESSAGE.META_TYPE }
+    if (schedule) {
+        attrs.st = String(schedule.scheduleAt)
+    }
+    return {
+        tag: WA_NODE_TAGS.META,
+        attrs,
+        content: [
+            { tag: WA_NODE_TAGS.KEY, attrs: { rkid: revealKeyId }, content: schedule?.revealKey }
+        ]
     }
 }

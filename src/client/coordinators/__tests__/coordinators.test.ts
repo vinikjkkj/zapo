@@ -21,10 +21,12 @@ import type {
     WaOfflineThreadMetadataEvent,
     WaOutgoingMessageEvent
 } from '@client/types'
+import { aesGcmDecrypt } from '@crypto'
 import { toSerializedPubKey } from '@crypto/core/keys'
 import { createNoopLogger } from '@infra/log/types'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { getContextInfo } from '@message/context-info'
+import { buildReportingTokenArtifacts } from '@message/crypto/reporting-token'
 import { unpadPkcs7 } from '@message/encode/padding'
 import type { WaSendMessageContent } from '@message/types'
 import { proto, type Proto } from '@proto'
@@ -168,7 +170,8 @@ function createMessageDispatchCoordinator(
         readonly threadStore?: WaThreadStore
         readonly chatMetadataStore?: WaChatMetadataMemoryStore
         readonly buildMessageContent?: (
-            content: WaSendMessageContent
+            content: WaSendMessageContent,
+            ctx?: Parameters<typeof buildMediaMessageContent>[2]
         ) => Promise<{ readonly message: Proto.IMessage }>
         readonly senderKeyManager?: unknown
         readonly messageClient?: unknown
@@ -179,6 +182,7 @@ function createMessageDispatchCoordinator(
         readonly deviceListStore?: unknown
         readonly sessionResolver?: unknown
         readonly sessionStore?: unknown
+        readonly signalProtocol?: unknown
     }
 ): WaMessageDispatchCoordinator {
     const groupMetadataCache = createGroupMetadataCache({
@@ -198,7 +202,7 @@ function createMessageDispatchCoordinator(
         appStateSyncKeyProtocol: {} as never,
         buildMessageContent: overrides?.buildMessageContent ?? (async () => ({ message: {} })),
         senderKeyManager: (overrides?.senderKeyManager ?? {}) as never,
-        signalProtocol: {} as never,
+        signalProtocol: (overrides?.signalProtocol ?? {}) as never,
         signalStore: (overrides?.signalStore ?? {}) as never,
         sessionStore: (overrides?.sessionStore ?? {}) as never,
         identityStore: (overrides?.identityStore ?? {}) as never,
@@ -2734,4 +2738,500 @@ test('syncSignalSession rejects group jids before touching the session', async (
     )
 
     assert.deepEqual(harness.calls, [])
+})
+
+const SCHEDULE_NOW = 1_800_000_000
+const SCHEDULE_AT = SCHEDULE_NOW + 600
+const SCHEDULE_ME = '5511000000000@s.whatsapp.net'
+const SCHEDULE_PEER = '5511999999999@s.whatsapp.net'
+const SCHEDULE_GROUP = '120363000000000001@g.us'
+
+/** Runs a real send up to a stubbed publish and keeps what would leave the client. */
+function createScheduleHarness(overrides?: {
+    readonly acks?: readonly Record<string, string>[]
+    readonly meLid?: string
+    readonly groupParticipants?: readonly string[]
+}) {
+    const published: BinaryNode[] = []
+    const encrypted: Uint8Array[] = []
+    const replayPlaintexts: Uint8Array[] = []
+    const builtContents: WaSendMessageContent[] = []
+    const groupMetadataStore = new WaGroupMetadataMemoryStore()
+    if (overrides?.groupParticipants) {
+        void groupMetadataStore.upsertGroupMetadata({
+            groupJid: SCHEDULE_GROUP,
+            participants: [...overrides.groupParticipants],
+            updatedAtMs: Date.now()
+        })
+    }
+    const coordinator = createMessageDispatchCoordinator(groupMetadataStore, {
+        meJid: SCHEDULE_ME,
+        meLid: overrides?.meLid,
+        serverClock: { nowMs: () => SCHEDULE_NOW * 1000, nowSeconds: () => SCHEDULE_NOW },
+        buildMessageContent: (content, ctx) => {
+            builtContents.push(content)
+            return buildMediaMessageContent(
+                { logger: createNoopLogger() } as unknown as WaMediaMessageOptions,
+                content,
+                ctx
+            )
+        },
+        signalStore: { getRegistrationInfo: async () => null },
+        deviceListStore: {
+            getUserDevicesBatch: async (userJids: readonly string[]) =>
+                userJids.map(() => ({ deviceJids: [SCHEDULE_ME], updatedAtMs: Date.now() }))
+        },
+        identityStore: { getRemoteIdentities: async () => [new Uint8Array(32).fill(7)] },
+        fanoutResolver: {
+            resolveGroupParticipantDeviceJids: async () => ['111111111111111:3@lid'],
+            resolveSelfDeviceJidForRecipient: () => SCHEDULE_ME,
+            resolveDirectFanoutDeviceJids: async () => [
+                SCHEDULE_PEER,
+                '5511000000000:2@s.whatsapp.net'
+            ]
+        },
+        sessionResolver: {
+            ensureSessionsBatch: async (jids: readonly string[]) =>
+                jids.map((jid) => ({ jid, address: parseSignalAddressFromJid(jid), session: {} }))
+        },
+        signalProtocol: {
+            encryptMessagesBatch: async (requests: readonly { plaintext: Uint8Array }[]) =>
+                requests.map((request) => {
+                    // Keeps only the message plaintexts, not the group key hand-out.
+                    if (!decodeSent(request.plaintext).senderKeyDistributionMessage) {
+                        encrypted.push(request.plaintext)
+                    }
+                    return { type: 'msg', ciphertext: new Uint8Array(1) }
+                })
+        },
+        senderKeyManager: {
+            prepareGroupEncryption: async (
+                _groupJid: string,
+                _sender: unknown,
+                plaintext: Uint8Array
+            ) => {
+                encrypted.push(plaintext)
+                return {
+                    distributionMessage: {},
+                    ciphertext: { ciphertext: new Uint8Array(1) },
+                    keyId: 1
+                }
+            },
+            filterParticipantsNeedingDistribution: async (
+                _groupJid: string,
+                _keyId: number,
+                addresses: readonly unknown[]
+            ) => addresses,
+            markSenderKeyDistributed: async () => undefined
+        },
+        retryTracker: {
+            track: async (
+                meta: { readonly replayPayload: { readonly plaintext: Uint8Array } },
+                publish: () => Promise<unknown>
+            ) => {
+                replayPlaintexts.push(meta.replayPayload.plaintext)
+                return publish()
+            }
+        },
+        messageClient: {
+            publishNode: async (node: BinaryNode) => {
+                const ack = overrides?.acks?.[published.length] ?? {}
+                published.push(node)
+                return { id: node.attrs.id, attempts: 1, ackNode: node, ack }
+            }
+        }
+    })
+    return { coordinator, published, encrypted, replayPlaintexts, builtContents }
+}
+
+function findNodes(node: BinaryNode, tag: string): BinaryNode[] {
+    if (!Array.isArray(node.content)) return []
+    return node.content.flatMap((child) => (child.tag === tag ? [child] : findNodes(child, tag)))
+}
+
+function decodeSent(plaintext: Uint8Array): Proto.IMessage {
+    return proto.Message.decode(unpadPkcs7(plaintext))
+}
+
+/** Opens what was sent the way the server does at the send time. */
+function revealSent(published: BinaryNode, plaintext: Uint8Array): Uint8Array {
+    const [meta] = findNodes(published, 'meta')
+    const [key] = findNodes(meta, 'key')
+    const sealed = decodeSent(plaintext).conditionalRevealMessage!
+    return aesGcmDecrypt(key.content as Uint8Array, sealed.encIv!, sealed.encPayload!)
+}
+
+function assertSealed(plaintext: Uint8Array): void {
+    assert.deepEqual(Object.keys(decodeSent(plaintext)).sort(), [
+        'conditionalRevealMessage',
+        'messageContextInfo'
+    ])
+}
+
+test('scheduled group send seals the message and keeps the inner stanza shape', async () => {
+    const harness = createScheduleHarness()
+
+    await harness.coordinator.sendMessage(
+        SCHEDULE_GROUP,
+        { imageMessage: { caption: 'later' } },
+        { scheduleAt: SCHEDULE_AT }
+    )
+
+    const [node] = harness.published
+    assert.equal(node.attrs.type, 'media')
+    assert.equal(node.attrs.edit, undefined)
+    // The member's device gets the group key and the group gets the message.
+    const encs = findNodes(node, 'enc')
+    assert.deepEqual(
+        encs.map((enc) => enc.attrs.type),
+        ['msg', 'skmsg']
+    )
+    for (const enc of encs) {
+        assert.equal(enc.attrs.mediatype, 'image')
+        assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    }
+    const metas = findNodes(node, 'meta')
+    assert.equal(metas.length, 1)
+    assert.deepEqual(metas[0].attrs, { type: 'scheduled_message', st: String(SCHEDULE_AT) })
+    assertSealed(harness.encrypted[0])
+    const inner = proto.Message.decode(revealSent(node, harness.encrypted[0]))
+    assert.equal(inner.imageMessage?.caption, 'later')
+    assert.deepEqual(
+        inner.messageContextInfo?.messageSecret,
+        decodeSent(harness.encrypted[0]).messageContextInfo?.messageSecret
+    )
+})
+
+test('scheduled direct send seals the message for every device', async () => {
+    const harness = createScheduleHarness()
+
+    await harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', { scheduleAt: SCHEDULE_AT })
+
+    const [node] = harness.published
+    assert.equal(node.attrs.type, 'text')
+    const encs = findNodes(node, 'enc')
+    assert.equal(encs.length, 2)
+    for (const enc of encs) {
+        assert.equal(enc.attrs.mediatype, undefined)
+        assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    }
+    assert.equal(findNodes(node, 'meta').length, 1)
+    assert.equal(harness.encrypted.length, 2)
+    const [toPeer, toSelf] = harness.encrypted.map(decodeSent)
+    assert.ok(toPeer.conditionalRevealMessage)
+    assert.ok(toSelf.deviceSentMessage?.message?.conditionalRevealMessage)
+    for (const sent of [toPeer, toSelf.deviceSentMessage.message]) {
+        assert.equal(sent.conversation ?? '', '')
+        assert.ok(!sent.extendedTextMessage)
+    }
+})
+
+test('scheduled link preview keeps type=media and mediatype=url', async () => {
+    const harness = createScheduleHarness()
+
+    await harness.coordinator.sendMessage(
+        SCHEDULE_PEER,
+        {
+            extendedTextMessage: {
+                text: 'see https://example.com',
+                matchedText: 'https://example.com'
+            }
+        },
+        { scheduleAt: SCHEDULE_AT }
+    )
+
+    assertSealed(harness.encrypted[0])
+    assert.equal(harness.published[0].attrs.type, 'media')
+    assert.equal(findNodes(harness.published[0], 'enc')[0].attrs.mediatype, 'url')
+})
+
+test('scheduled send keeps quote and expiration inside the seal', async () => {
+    const harness = createScheduleHarness()
+
+    await harness.coordinator.sendMessage(SCHEDULE_GROUP, 'later', {
+        scheduleAt: SCHEDULE_AT,
+        expirationSeconds: 86_400,
+        quote: {
+            remoteJid: SCHEDULE_GROUP,
+            id: 'QUOTED',
+            fromMe: false,
+            participant: SCHEDULE_PEER
+        }
+    })
+
+    assertSealed(harness.encrypted[0])
+    const inner = proto.Message.decode(revealSent(harness.published[0], harness.encrypted[0]))
+    assert.equal(inner.extendedTextMessage?.contextInfo?.stanzaId, 'QUOTED')
+    assert.equal(inner.extendedTextMessage?.contextInfo?.expiration, 86_400)
+})
+
+test('scheduled send computes the reporting token from the inner message', async () => {
+    for (const [chat, plaintextIndex] of [
+        [SCHEDULE_GROUP, 0],
+        [SCHEDULE_PEER, 0]
+    ] as const) {
+        const harness = createScheduleHarness()
+
+        await harness.coordinator.sendMessage(chat, 'later', {
+            id: 'SCHEDULED1',
+            scheduleAt: SCHEDULE_AT
+        })
+
+        const [node] = harness.published
+        const innerBytes = revealSent(node, harness.encrypted[plaintextIndex])
+        const expected = buildReportingTokenArtifacts({
+            message: proto.Message.decode(innerBytes),
+            messageBytes: innerBytes,
+            stanzaId: 'SCHEDULED1',
+            senderUserJid: SCHEDULE_ME,
+            remoteJid: chat
+        })
+        assert.deepEqual(findNodes(node, 'reporting'), [expected?.node])
+    }
+})
+
+test('scheduled send reports the reveal key id, generated or passed by the caller', async () => {
+    const generated = createScheduleHarness()
+    const passed = createScheduleHarness()
+
+    const first = await generated.coordinator.sendMessage(SCHEDULE_PEER, 'later', {
+        scheduleAt: SCHEDULE_AT
+    })
+    const second = await passed.coordinator.sendMessage(SCHEDULE_PEER, 'later', {
+        scheduleAt: SCHEDULE_AT,
+        revealKeyId: 'rk-mine'
+    })
+
+    assert.match(first.schedule!.revealKeyId, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)
+    assert.equal(first.schedule?.scheduleAt, SCHEDULE_AT)
+    assert.equal(
+        findNodes(generated.published[0], 'key')[0].attrs.rkid,
+        first.schedule?.revealKeyId
+    )
+    assert.deepEqual(second.schedule, { revealKeyId: 'rk-mine', scheduleAt: SCHEDULE_AT })
+    assert.equal(findNodes(passed.published[0], 'key')[0].attrs.rkid, 'rk-mine')
+    assert.equal(decodeSent(passed.encrypted[0]).conditionalRevealMessage?.revealKeyId, 'rk-mine')
+})
+
+test('scheduled send keeps only the sealed plaintext for retries', async () => {
+    for (const chat of [SCHEDULE_PEER, SCHEDULE_GROUP]) {
+        const harness = createScheduleHarness()
+
+        await harness.coordinator.sendMessage(chat, 'later', { scheduleAt: SCHEDULE_AT })
+
+        assert.equal(harness.replayPlaintexts.length, 1)
+        assertSealed(harness.replayPlaintexts[0])
+    }
+})
+
+test('scheduled send rejects before building content', async () => {
+    const harness = createScheduleHarness()
+
+    await assert.rejects(
+        () =>
+            harness.coordinator.sendMessage(
+                SCHEDULE_PEER,
+                { type: 'poll', name: 'p', options: ['a', 'b'] },
+                { scheduleAt: SCHEDULE_AT }
+            ),
+        /text, image and video/
+    )
+    await assert.rejects(
+        () =>
+            harness.coordinator.sendMessage('120363000000000000@newsletter', 'later', {
+                scheduleAt: SCHEDULE_AT
+            }),
+        /not available for this chat/
+    )
+    // A bare number becomes the phone-number JID before the guard sees it.
+    await assert.rejects(
+        () => harness.coordinator.sendMessage('13135550002', 'later', { scheduleAt: SCHEDULE_AT }),
+        /not available for this chat/
+    )
+    await assert.rejects(
+        () => harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', { scheduleAt: SCHEDULE_NOW }),
+        /future/
+    )
+    await assert.rejects(
+        () => harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', { revealKeyId: 'rk' }),
+        /requires scheduleAt/
+    )
+    await assert.rejects(
+        () =>
+            harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', {
+                scheduleAt: SCHEDULE_AT,
+                editKey: { id: 'ORIGINAL' }
+            }),
+        /edit/
+    )
+    await assert.rejects(
+        () =>
+            harness.coordinator.sendMessage(
+                SCHEDULE_PEER,
+                { imageMessage: { caption: 'later' } },
+                { scheduleAt: SCHEDULE_AT, viewOnce: true }
+            ),
+        /view once/
+    )
+
+    assert.equal(harness.builtContents.length, 0)
+    assert.equal(harness.published.length, 0)
+})
+
+test('a send without scheduleAt is not sealed', async () => {
+    const harness = createScheduleHarness()
+
+    const result = await harness.coordinator.sendMessage(SCHEDULE_PEER, 'now')
+
+    assert.equal('schedule' in result, false)
+    assert.equal(findNodes(harness.published[0], 'meta').length, 0)
+    assert.equal(findNodes(harness.published[0], 'enc')[0].attrs['decrypt-fail'], undefined)
+    assert.equal(decodeSent(harness.encrypted[0]).conversation, 'now')
+})
+
+function unscheduleContent(chat: string, participant?: string): WaSendMessageContent {
+    return {
+        type: 'unschedule',
+        target: { remoteJid: chat, id: 'SCHEDULED1', fromMe: true, participant },
+        revealKeyId: 'rk-1'
+    }
+}
+
+test('unschedule sends edit=7, decrypt-fail=hide and the reveal key id only', async () => {
+    const harness = createScheduleHarness()
+
+    const result = await harness.coordinator.sendMessage(
+        SCHEDULE_PEER,
+        unscheduleContent(SCHEDULE_PEER)
+    )
+
+    const [node] = harness.published
+    assert.equal(node.attrs.type, 'text')
+    assert.equal(node.attrs.edit, '7')
+    assert.equal(findNodes(node, 'enc')[0].attrs['decrypt-fail'], 'hide')
+    const metas = findNodes(node, 'meta')
+    assert.equal(metas.length, 1)
+    assert.deepEqual(metas[0].attrs, { type: 'scheduled_message' })
+    assert.deepEqual(findNodes(metas[0], 'key'), [
+        { tag: 'key', attrs: { rkid: 'rk-1' }, content: undefined }
+    ])
+    assert.equal(findNodes(node, 'reporting').length, 0)
+    const sent = decodeSent(harness.encrypted[0]).protocolMessage
+    assert.equal(sent?.type, proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE)
+    assert.equal(sent?.key?.id, 'SCHEDULED1')
+    assert.ok(!sent?.key?.participant)
+    assert.equal('schedule' in result, false)
+})
+
+test('group unschedule fills the own participant in the group addressing mode', async () => {
+    for (const { participants, expected } of [
+        { participants: ['111111111111111@lid'], expected: '999999999999999@lid' },
+        { participants: [SCHEDULE_PEER], expected: SCHEDULE_ME }
+    ]) {
+        const harness = createScheduleHarness({
+            meLid: '999999999999999:3@lid',
+            groupParticipants: participants
+        })
+
+        await harness.coordinator.sendMessage(SCHEDULE_GROUP, unscheduleContent(SCHEDULE_GROUP))
+
+        const sent = decodeSent(harness.encrypted[0]).protocolMessage
+        assert.equal(sent?.key?.participant, expected)
+    }
+})
+
+test('group unschedule keeps a participant the caller passed', async () => {
+    const harness = createScheduleHarness({ groupParticipants: ['111111111111111@lid'] })
+
+    await harness.coordinator.sendMessage(
+        SCHEDULE_GROUP,
+        unscheduleContent(SCHEDULE_GROUP, SCHEDULE_PEER)
+    )
+
+    const sent = decodeSent(harness.encrypted[0]).protocolMessage
+    assert.equal(sent?.key?.participant, SCHEDULE_PEER)
+})
+
+test('group republish drops the scheduled meta and keeps mediatype and decrypt-fail', async () => {
+    const harness = createScheduleHarness({ acks: [{ phash: '2:mismatch' }] })
+
+    const result = await harness.coordinator.sendMessage(
+        SCHEDULE_GROUP,
+        { imageMessage: { caption: 'later' } },
+        { scheduleAt: SCHEDULE_AT }
+    )
+
+    assert.equal(harness.published.length, 2)
+    const [first, second] = harness.published
+    assert.equal(findNodes(first, 'meta').length, 1)
+    assert.equal(findNodes(second, 'meta').length, 0)
+    assert.equal(second.attrs.id, first.attrs.id)
+    for (const enc of findNodes(second, 'enc')) {
+        assert.equal(enc.attrs.mediatype, 'image')
+        assert.equal(enc.attrs['decrypt-fail'], 'hide')
+    }
+    assert.equal(findNodes(second, 'reporting').length, 1)
+    // The server holds the key of the first seal: a second one could never be opened.
+    assert.deepEqual(harness.encrypted[1], harness.encrypted[0])
+    assert.equal(result.schedule?.scheduleAt, SCHEDULE_AT)
+})
+
+test('group republish drops the unschedule meta and keeps the edit attribute', async () => {
+    const harness = createScheduleHarness({ acks: [{ phash: '2:mismatch' }] })
+
+    await harness.coordinator.sendMessage(SCHEDULE_GROUP, unscheduleContent(SCHEDULE_GROUP))
+
+    assert.equal(harness.published.length, 2)
+    assert.equal(findNodes(harness.published[0], 'meta').length, 1)
+    assert.equal(findNodes(harness.published[1], 'meta').length, 0)
+    assert.equal(harness.published[1].attrs.edit, '7')
+})
+
+test('group republish keeps a scheduled_message meta passed by the caller', async () => {
+    const harness = createScheduleHarness({ acks: [{ phash: '2:mismatch' }] })
+
+    await harness.coordinator.sendMessage(SCHEDULE_GROUP, 'now', {
+        customNodes: [{ tag: 'meta', attrs: { type: 'scheduled_message' } }]
+    })
+
+    assert.equal(harness.published.length, 2)
+    assert.equal(findNodes(harness.published[1], 'meta').length, 1)
+})
+
+test('status and broadcast list sends refuse the scheduling options', async () => {
+    const harness = createScheduleHarness({ meLid: '999999999999999@lid' })
+    const message = { extendedTextMessage: { text: 'later' } }
+
+    await assert.rejects(
+        () =>
+            harness.coordinator.publishStatusMessage({
+                message,
+                recipients: [SCHEDULE_PEER],
+                options: { scheduleAt: SCHEDULE_AT }
+            }),
+        /not available for this chat/
+    )
+    await assert.rejects(
+        () =>
+            harness.coordinator.publishBroadcastListMessage({
+                listJid: '1800000000@broadcast',
+                message,
+                recipients: [SCHEDULE_PEER],
+                options: { revealKeyId: 'rk' }
+            }),
+        /not available for this chat/
+    )
+    assert.equal(harness.published.length, 0)
+})
+
+test('scheduled send carries the device list metadata on the envelope only', async () => {
+    const harness = createScheduleHarness()
+
+    await harness.coordinator.sendMessage(SCHEDULE_PEER, 'later', { scheduleAt: SCHEDULE_AT })
+
+    const [node] = harness.published
+    const envelope = decodeSent(harness.encrypted[0])
+    const inner = proto.Message.decode(revealSent(node, harness.encrypted[0]))
+    assert.ok(envelope.messageContextInfo?.deviceListMetadata)
+    assert.ok(!inner.messageContextInfo?.deviceListMetadata)
 })
