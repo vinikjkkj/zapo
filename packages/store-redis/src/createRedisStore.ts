@@ -126,10 +126,12 @@ function isRedis(value: Redis | RedisOptions): value is Redis {
  * under a single key namespace (controlled by `keyPrefix`).
  *
  * Cache domains use native Redis TTLs (`EX`/`PEXPIRE` on write); no
- * background cleanup job is needed. Needs Redis 4.0+ (multi-field `HSET`). Sliding-TTL reads
- * of string values use `GETEX` (6.2+; hash reads stay `HGETALL` + `PEXPIRE`) and `clear()`
- * uses `UNLINK`; only a server that answers `unknown command` to either falls back, to
- * `GET` + `PEXPIRE` (`MGET` + `PEXPIRE` for batches) and `DEL`. Other errors are handled as
+ * background cleanup job is needed. Needs Redis 4.0+ (multi-field `HSET`).
+ *
+ * The session, identity and sender-key reads slide the TTL with `GETEX` (Redis 6.2+); a
+ * server that answers `unknown command` to it gets `GET` + `PEXPIRE` (`MGET` + `PEXPIRE` for
+ * batches). Every other read keeps its own read plus `PEXPIRE`. Separately, `clear()` deletes
+ * with `UNLINK` and falls back to `DEL` on `unknown command`. Other errors are handled as
  * before: thrown, except a wrong-typed key in a batch read (`null`, as with `MGET`) and a
  * member `getGroupSenderKeyList` cannot read (skipped).
  *
