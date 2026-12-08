@@ -2,7 +2,7 @@ import { type SignalAddress, toSignalAddressParts } from 'zapo-js/signal'
 import type { WaIdentityStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys, toRedisBuffer } from './helpers'
+import { toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 export class WaIdentityRedisStore extends BaseRedisStore implements WaIdentityStore {
@@ -21,9 +21,8 @@ export class WaIdentityRedisStore extends BaseRedisStore implements WaIdentitySt
             target.server,
             String(target.device)
         )
-        const data = await this.redis.getBuffer(key)
+        const data = await this.getBufferWithTtl(key)
         if (!data) return null
-        await this.refreshTtl([key])
         return new Uint8Array(data)
     }
 
@@ -42,8 +41,7 @@ export class WaIdentityRedisStore extends BaseRedisStore implements WaIdentitySt
                 String(target.device)
             )
         }
-        const values = await this.redis.mgetBuffer(...keys)
-        await this.refreshTtl(keys.filter((_key, i) => values[i] !== null))
+        const values = await this.mgetBufferWithTtl(keys)
         return values.map((data) => (data ? new Uint8Array(data) : null))
     }
 
@@ -84,11 +82,6 @@ export class WaIdentityRedisStore extends BaseRedisStore implements WaIdentitySt
     // ── Clear ─────────────────────────────────────────────────────────
 
     public async clear(): Promise<void> {
-        const scanPatterns = [this.k('signal:ident', this.sessionId, '*')]
-        const scannedKeys = await Promise.all(scanPatterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = scannedKeys.flat()
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        await this.purge(this.glob('signal:ident'))
     }
 }

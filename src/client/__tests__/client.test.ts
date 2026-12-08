@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
 import type { WaAbPropName } from '@abprops-spec'
 import { parseDirtyBits } from '@client/events/dirty'
 import { processHistorySyncNotification } from '@client/persistence/history-sync'
-import type { WaClientOptions } from '@client/types'
+import type { WaClientOptions, WaLogoutStoreClearOptions } from '@client/types'
 import { WaClient } from '@client/WaClient'
 import { buildWaClientDependencies, resolveWaClientBase } from '@client/WaClientFactory'
 import { createNoopLogger } from '@infra/log/types'
 import { proto } from '@proto'
+import { createStore } from '@store/createStore'
 import { WaAuthMemoryStore } from '@store/memory/auth.store'
 import { WaPreKeyMemoryStore } from '@store/memory/pre-key.store'
 import { WaPrivacyTokenMemoryStore } from '@store/memory/privacy-token.store'
 import { WaSignalMemoryStore } from '@store/memory/signal.store'
+import type { WaStoreSession } from '@store/types'
 import { buildRegistrationPayload } from '@transport/noise/WaClientPayload'
 import type { BinaryNode } from '@transport/types'
 
@@ -925,146 +927,167 @@ function getCoordinatorGetterMethod(name: 'chat' | 'group' | 'privacy') {
     return descriptor.get as (this: unknown) => unknown
 }
 
-function createClearStoredStateHarness(logoutStoreClear?: {
-    readonly auth?: boolean
-    readonly signal?: boolean
-    readonly senderKey?: boolean
-    readonly appState?: boolean
-    readonly retry?: boolean
-    readonly groupMetadata?: boolean
-    readonly deviceList?: boolean
-    readonly messages?: boolean
-    readonly threads?: boolean
-    readonly contacts?: boolean
-    readonly privacyToken?: boolean
-}) {
-    const cleared: string[] = []
-    const fakeClient = {
-        options: {
-            logoutStoreClear
-        },
-        pauseIncomingEventsAndWaitDrain: async () => undefined,
-        writeBehind: {
-            destroy: async () => ({ remaining: 0 })
-        },
-        logger: createNoopLogger(),
-        deps: {
-            receiptQueue: {
-                take: () => []
-            },
-            authClient: {
-                clearStoredCredentials: async () => {
-                    cleared.push('auth')
-                }
-            }
-        },
-        stores: {
-            appState: {
-                clear: async () => {
-                    cleared.push('appState')
-                }
-            },
-            contacts: {
-                clear: async () => {
-                    cleared.push('contacts')
-                }
-            },
-            messages: {
-                clear: async () => {
-                    cleared.push('messages')
-                }
-            },
-            groupMetadata: {
-                clear: async () => {
-                    cleared.push('groupMetadata')
-                }
-            },
-            deviceList: {
-                clear: async () => {
-                    cleared.push('deviceList')
-                }
-            },
-            retry: {
-                clear: async () => {
-                    cleared.push('retry')
-                }
-            },
-            signal: {
-                clear: async () => {
-                    cleared.push('signal')
-                }
-            },
-            preKey: {
-                clear: async () => {
-                    cleared.push('preKey')
-                }
-            },
-            session: {
-                clear: async () => {
-                    cleared.push('session')
-                }
-            },
-            identity: {
-                clear: async () => {
-                    cleared.push('identity')
-                }
-            },
-            senderKey: {
-                clear: async () => {
-                    cleared.push('senderKey')
-                }
-            },
-            threads: {
-                clear: async () => {
-                    cleared.push('threads')
-                }
-            },
-            privacyToken: {
-                clear: async () => {
-                    cleared.push('privacyToken')
-                }
-            },
-            messageSecret: {
-                clear: async () => {
-                    cleared.push('messageSecret')
-                }
-            }
-        }
-    }
-    return { fakeClient, cleared }
+// Every member of the session bundle that exposes `clear()`; a new domain shows up here by itself.
+type StoreDomain = {
+    [K in keyof WaStoreSession]: WaStoreSession[K] extends { clear(): Promise<void> } ? K : never
+}[keyof WaStoreSession]
+
+// A new domain without an entry here fails to compile. `mailbox` domains are kept on logout unless
+// their `logoutStoreClear` toggle is on; every other domain must be wiped.
+const CLEAR_DECISIONS: Record<StoreDomain, 'cleared' | 'mailbox'> = {
+    auth: 'cleared',
+    signal: 'cleared',
+    preKey: 'cleared',
+    session: 'cleared',
+    identity: 'cleared',
+    senderKey: 'cleared',
+    appState: 'cleared',
+    retry: 'cleared',
+    groupMetadata: 'cleared',
+    chatMetadata: 'cleared',
+    deviceList: 'cleared',
+    messageSecret: 'cleared',
+    privacyToken: 'cleared',
+    messages: 'mailbox',
+    threads: 'mailbox',
+    contacts: 'mailbox'
 }
 
-test('clearStoredState clears non-mailbox domains by default and preserves mailbox archive', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness()
-    await getClearStoredStateMethod().call(fakeClient)
+// A domain without a `logoutStoreClear` toggle fails to compile here.
+const toToggle = (domain: StoreDomain): keyof WaLogoutStoreClearOptions => domain
 
-    assert.deepEqual(cleared, [
-        'auth',
-        'appState',
-        'messageSecret',
-        'groupMetadata',
-        'deviceList',
-        'retry',
-        'signal',
-        'preKey',
-        'session',
-        'identity',
-        'senderKey',
-        'privacyToken'
-    ])
+function mailboxToggles(): WaLogoutStoreClearOptions {
+    const toggles: Record<string, boolean> = {}
+    for (const [domain, decision] of Object.entries(CLEAR_DECISIONS)) {
+        if (decision === 'mailbox') toggles[toToggle(domain as StoreDomain)] = true
+    }
+    return toggles
+}
+
+function listStoreDomains(session: WaStoreSession): StoreDomain[] {
+    const members = session as unknown as Record<string, { clear?: unknown } | undefined>
+    return Object.keys(members).filter(
+        (key) => typeof members[key]?.clear === 'function'
+    ) as StoreDomain[]
+}
+
+function assertEveryDomainHasADecision(domains: readonly StoreDomain[]): void {
+    const decided = Object.keys(CLEAR_DECISIONS)
+    const undecided = domains.filter((domain) => !decided.includes(domain))
+    assert.deepEqual(
+        undecided,
+        [],
+        `store domains with no entry in CLEAR_DECISIONS: ${undecided.join(', ')}`
+    )
+    const gone = decided.filter((domain) => !domains.includes(domain as StoreDomain))
+    assert.deepEqual(gone, [], `CLEAR_DECISIONS lists domains the store lacks: ${gone.join(', ')}`)
+}
+
+/** Runs the real `clearStoredState` against a real memory session and reports what it cleared. */
+async function runClearStoredState(
+    t: TestContext,
+    logoutStoreClear?: WaLogoutStoreClearOptions
+): Promise<{
+    readonly domains: StoreDomain[]
+    readonly cleared: Set<string>
+    /** Calls to the auth client's `clearStoredCredentials`, the way credentials must be wiped. */
+    readonly credentialsClears: number
+    /** Calls to the auth store's own `clear()`, whoever made them. */
+    readonly authStoreClears: number
+}> {
+    const store = createStore({})
+    t.after(() => store.destroy())
+    const session = store.session('clear-stored-state')
+    const domains = listStoreDomains(session)
+    const cleared = new Set<string>()
+    let authStoreClears = 0
+    let credentialsClears = 0
+    for (const domain of domains) {
+        t.mock.method(session[domain] as { clear(): Promise<void> }, 'clear', async () => {
+            cleared.add(domain)
+            if (domain === 'auth') authStoreClears += 1
+        })
+    }
+    const fakeClient = {
+        options: { logoutStoreClear },
+        pauseIncomingEventsAndWaitDrain: async () => undefined,
+        writeBehind: { destroy: async () => ({ remaining: 0 }) },
+        logger: createNoopLogger(),
+        deps: {
+            receiptQueue: { take: () => [] },
+            // the real client also drops the credentials it holds in memory, then clears the store
+            authClient: {
+                clearStoredCredentials: async () => {
+                    credentialsClears += 1
+                    await session.auth.clear()
+                }
+            }
+        },
+        stores: session
+    }
+    await getClearStoredStateMethod().call(fakeClient)
+    return { domains, cleared, credentialsClears, authStoreClears }
+}
+
+/** A direct `stores.auth.clear()` would leave the credentials and auth state in memory. */
+function assertCredentialsWipedThroughTheAuthClient(
+    run: { readonly credentialsClears: number; readonly authStoreClears: number },
+    expectedCalls: 0 | 1
+): void {
+    assert.equal(run.credentialsClears, expectedCalls, 'calls to clearStoredCredentials')
+    assert.equal(
+        run.authStoreClears,
+        run.credentialsClears,
+        'stores.auth.clear() ran outside AuthClient.clearStoredCredentials'
+    )
+}
+
+test('clearStoredState clears every store domain except the mailbox archive by default', async (t) => {
+    const run = await runClearStoredState(t)
+    const { domains, cleared } = run
+
+    assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
+    for (const domain of domains) {
+        const expected = CLEAR_DECISIONS[domain] === 'cleared'
+        assert.equal(
+            cleared.has(domain),
+            expected,
+            expected
+                ? `${domain} was not cleared by clearStoredState`
+                : `${domain} is mailbox and must be preserved by default`
+        )
+    }
 })
 
-test('clearStoredState wipes mailbox when explicitly opted in', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness({
-        messages: true,
-        threads: true,
-        contacts: true
-    })
-    await getClearStoredStateMethod().call(fakeClient)
+test('clearStoredState clears every store domain once the mailbox toggles are on', async (t) => {
+    const run = await runClearStoredState(t, mailboxToggles())
+    const { domains, cleared } = run
 
-    assert.ok(cleared.includes('messages'))
-    assert.ok(cleared.includes('threads'))
-    assert.ok(cleared.includes('contacts'))
+    assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
+    const missed = domains.filter((domain) => !cleared.has(domain))
+    assert.deepEqual(missed, [], `clearStoredState did not clear: ${missed.join(', ')}`)
+})
+
+test('clearStoredState skips exactly the domain whose logoutStoreClear toggle is false', async (t) => {
+    for (const skipped of Object.keys(CLEAR_DECISIONS) as StoreDomain[]) {
+        const run = await runClearStoredState(t, {
+            ...mailboxToggles(),
+            [toToggle(skipped)]: false
+        })
+        const { domains, cleared } = run
+
+        assertEveryDomainHasADecision(domains)
+        assertCredentialsWipedThroughTheAuthClient(run, skipped === 'auth' ? 0 : 1)
+        assert.equal(
+            cleared.has(skipped),
+            false,
+            `${skipped} was cleared although logoutStoreClear.${skipped} is false`
+        )
+        const missed = domains.filter((domain) => domain !== skipped && !cleared.has(domain))
+        assert.deepEqual(missed, [], `opting out of ${skipped} also skipped: ${missed.join(', ')}`)
+    }
 })
 
 test('WaClient exposes chat/group/privacy coordinator getters', () => {
@@ -1082,27 +1105,6 @@ test('WaClient exposes chat/group/privacy coordinator getters', () => {
     assert.equal(getCoordinatorGetterMethod('chat').call(fakeClient), chatCoordinator)
     assert.equal(getCoordinatorGetterMethod('group').call(fakeClient), groupCoordinator)
     assert.equal(getCoordinatorGetterMethod('privacy').call(fakeClient), privacyCoordinator)
-})
-
-test('clearStoredState respects logoutStoreClear domain toggles', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness({
-        auth: false,
-        appState: false,
-        retry: false,
-        privacyToken: false
-    })
-    await getClearStoredStateMethod().call(fakeClient)
-
-    assert.deepEqual(cleared, [
-        'messageSecret',
-        'groupMetadata',
-        'deviceList',
-        'signal',
-        'preKey',
-        'session',
-        'identity',
-        'senderKey'
-    ])
 })
 
 test('uploadNewsletterMedia builds plaintext URL and parses response', async () => {
