@@ -987,15 +987,25 @@ function assertEveryDomainHasADecision(domains: readonly StoreDomain[]): void {
 async function runClearStoredState(
     t: TestContext,
     logoutStoreClear?: WaLogoutStoreClearOptions
-): Promise<{ readonly domains: StoreDomain[]; readonly cleared: Set<string> }> {
+): Promise<{
+    readonly domains: StoreDomain[]
+    readonly cleared: Set<string>
+    /** Calls to the auth client's `clearStoredCredentials`, the way credentials must be wiped. */
+    readonly credentialsClears: number
+    /** Calls to the auth store's own `clear()`, whoever made them. */
+    readonly authStoreClears: number
+}> {
     const store = createStore({})
     t.after(() => store.destroy())
     const session = store.session('clear-stored-state')
     const domains = listStoreDomains(session)
     const cleared = new Set<string>()
+    let authStoreClears = 0
+    let credentialsClears = 0
     for (const domain of domains) {
         t.mock.method(session[domain] as { clear(): Promise<void> }, 'clear', async () => {
             cleared.add(domain)
+            if (domain === 'auth') authStoreClears += 1
         })
     }
     const fakeClient = {
@@ -1005,19 +1015,39 @@ async function runClearStoredState(
         logger: createNoopLogger(),
         deps: {
             receiptQueue: { take: () => [] },
-            // credentials are wiped through the auth client, which clears the auth store
-            authClient: { clearStoredCredentials: () => session.auth.clear() }
+            // the real client also drops the credentials it holds in memory, then clears the store
+            authClient: {
+                clearStoredCredentials: async () => {
+                    credentialsClears += 1
+                    await session.auth.clear()
+                }
+            }
         },
         stores: session
     }
     await getClearStoredStateMethod().call(fakeClient)
-    return { domains, cleared }
+    return { domains, cleared, credentialsClears, authStoreClears }
+}
+
+/** A direct `stores.auth.clear()` would leave the credentials and auth state in memory. */
+function assertCredentialsWipedThroughTheAuthClient(
+    run: { readonly credentialsClears: number; readonly authStoreClears: number },
+    expectedCalls: 0 | 1
+): void {
+    assert.equal(run.credentialsClears, expectedCalls, 'calls to clearStoredCredentials')
+    assert.equal(
+        run.authStoreClears,
+        run.credentialsClears,
+        'stores.auth.clear() ran outside AuthClient.clearStoredCredentials'
+    )
 }
 
 test('clearStoredState clears every store domain except the mailbox archive by default', async (t) => {
-    const { domains, cleared } = await runClearStoredState(t)
+    const run = await runClearStoredState(t)
+    const { domains, cleared } = run
 
     assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
     for (const domain of domains) {
         const expected = CLEAR_DECISIONS[domain] === 'cleared'
         assert.equal(
@@ -1031,21 +1061,25 @@ test('clearStoredState clears every store domain except the mailbox archive by d
 })
 
 test('clearStoredState clears every store domain once the mailbox toggles are on', async (t) => {
-    const { domains, cleared } = await runClearStoredState(t, mailboxToggles())
+    const run = await runClearStoredState(t, mailboxToggles())
+    const { domains, cleared } = run
 
     assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
     const missed = domains.filter((domain) => !cleared.has(domain))
     assert.deepEqual(missed, [], `clearStoredState did not clear: ${missed.join(', ')}`)
 })
 
 test('clearStoredState skips exactly the domain whose logoutStoreClear toggle is false', async (t) => {
     for (const skipped of Object.keys(CLEAR_DECISIONS) as StoreDomain[]) {
-        const { domains, cleared } = await runClearStoredState(t, {
+        const run = await runClearStoredState(t, {
             ...mailboxToggles(),
             [toToggle(skipped)]: false
         })
+        const { domains, cleared } = run
 
         assertEveryDomainHasADecision(domains)
+        assertCredentialsWipedThroughTheAuthClient(run, skipped === 'auth' ? 0 : 1)
         assert.equal(
             cleared.has(skipped),
             false,
