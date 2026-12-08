@@ -73,6 +73,6 @@ export class WaGroupMetadataRedisStore extends BaseRedisStore implements WaGroup
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('participants', this.sessionId, '*'))
+        await this.purge(this.glob('participants'))
     }
 }

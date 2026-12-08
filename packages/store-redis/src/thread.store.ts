@@ -103,11 +103,7 @@ export class WaThreadRedisStore extends BaseRedisStore implements WaThreadStore 
 
     public async list(limit?: number): Promise<readonly WaStoredThreadRecord[]> {
         const resolved = safeLimit(limit, 100)
-        const keys = await scanKeys(
-            this.redis,
-            this.k('thread', this.sessionId, '*'),
-            this.scanCount
-        )
+        const keys = await scanKeys(this.redis, this.glob('thread'), this.scanCount)
 
         const records: WaStoredThreadRecord[] = []
         for (const key of keys) {
@@ -125,6 +121,6 @@ export class WaThreadRedisStore extends BaseRedisStore implements WaThreadStore 
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('thread', this.sessionId, '*'))
+        await this.purge(this.glob('thread'))
     }
 }

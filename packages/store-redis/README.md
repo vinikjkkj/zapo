@@ -97,6 +97,8 @@ createRedisStore({
 
 `scanCount` is the `COUNT` hint of those passes. A larger value means fewer round trips per pass, each one holding Redis a little longer; the total work done by Redis for a pass stays about the same. Raise it on a large database if the round trips dominate, lower it if you need the shortest possible pauses.
 
+Session ids are matched literally, glob characters (`*`, `?`, `[`, `]`, `\`) included. `:` is the exception: key names cannot tell session `loja` followed by `2:...` apart from session `loja:2`, so when an id starts with another id followed by `:`, clearing the shorter id also deletes keys of the longer one in the scanned stores. Use ids without `:`.
+
 ## Notes
 
 - Pass an externally-owned `Redis` when you want to control its lifecycle yourself (clusters, sentinel, etc.) - the library will not call `quit()` on it.

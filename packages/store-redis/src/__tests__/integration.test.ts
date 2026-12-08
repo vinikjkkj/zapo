@@ -7,6 +7,7 @@ import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
 
+import { escapeGlob } from '../helpers'
 import { createRedisStore, type WaRedisStoreResult } from '../index'
 
 const host = process.env.ZAPO_TEST_REDIS_HOST
@@ -2186,6 +2187,149 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             for (const [name, clear] of Object.entries(clearers)) {
                 const delta = await commandsDuring(client, clear)
                 assert.ok(delta.scan <= reference, `${name} scanned ${delta.scan} > ${reference}`)
+            }
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('escapeGlob neutralizes every MATCH metacharacter', () => {
+        assert.equal(escapeGlob('a*b?c[d]e\\f'), 'a\\*b\\?c\\[d\\]e\\\\f')
+        assert.equal(escapeGlob('plain:id-1'), 'plain:id-1')
+    })
+
+    it('rejects a keyPrefix that carries glob characters', (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        for (const keyPrefix of ['a*:', 'a?:', '[a]:', 'a\\b:']) {
+            assert.throws(
+                () => createRedisStore({ redis: client, keyPrefix }).stores.session('x'),
+                /keyPrefix must contain only/
+            )
+        }
+    })
+
+    // Ids whose glob reading differs from their literal one, next to the ids that reading hits.
+    const GLOB_IDS = ['a*', 'a?', '[ab]', 'a\\b', 'abc', 'a', 'b', 'ab']
+
+    it('clear matches the session id literally, so glob characters never reach other sessions', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        for (const target of GLOB_IDS) {
+            const prefix = nextPrefix('glob')
+            const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
+            try {
+                for (const sessionId of GLOB_IDS) await populateSession(bundle, sessionId)
+                const before = await scanAll(client, `${prefix}*`)
+                const others = before.filter((key) => !ownedBy(prefix, key, target))
+                assert.ok(before.length > others.length, `${target} owns no keys`)
+                const dumpOthers = await dumpKeys(client, others)
+
+                await clearEverything(bundle, target)
+
+                await assertOnlyDefaultMetaLeft(prefix, target)
+                const after = await scanAll(client, `${prefix}*`)
+                assert.deepEqual(
+                    after.filter((key) => !ownedBy(prefix, key, target)),
+                    others,
+                    `clearing ${target} changed other sessions`
+                )
+                assert.deepEqual(await dumpKeys(client, others), dumpOthers)
+            } finally {
+                await dropPrefix(prefix)
+            }
+        }
+    })
+
+    it('scanning reads and deletes match the session id literally', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('globread')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
+        const member = { user: '5511', server: 's.whatsapp.net', device: 1 } as const
+        try {
+            for (const sessionId of GLOB_IDS) {
+                await bundle.stores
+                    .threads(sessionId)
+                    .upsert({ jid: 'chat@s.whatsapp.net', name: sessionId })
+                await bundle.stores.appState(sessionId).upsertSyncKeys([
+                    {
+                        keyId: new TextEncoder().encode(sessionId),
+                        keyData: new Uint8Array([1]),
+                        timestamp: 1
+                    }
+                ])
+                await bundle.stores.appState(sessionId).setCollectionStates([
+                    {
+                        collection: WA_APP_STATE_COLLECTIONS.REGULAR,
+                        version: 1,
+                        hash: new Uint8Array([1]),
+                        indexValueMap: new Map()
+                    }
+                ])
+                const senderKey = bundle.stores.senderKey(sessionId)
+                await senderKey.upsertSenderKey(senderKeyRecord('group-1@g.us', member.user))
+                await senderKey.upsertSenderKeyDistribution({
+                    groupId: 'group-1@g.us',
+                    sender: member,
+                    keyId: 10,
+                    timestampMs: 1
+                })
+            }
+
+            for (const sessionId of GLOB_IDS) {
+                const threads = await bundle.stores.threads(sessionId).list()
+                assert.deepEqual(
+                    threads.map((thread) => thread.name),
+                    [sessionId],
+                    `threads.list of ${sessionId}`
+                )
+                const exported = await bundle.stores.appState(sessionId).exportData()
+                assert.deepEqual(
+                    exported.keys.map((key) => new TextDecoder().decode(key.keyId)),
+                    [sessionId],
+                    `appState.exportData keys of ${sessionId}`
+                )
+                assert.deepEqual(Object.keys(exported.collections), [
+                    WA_APP_STATE_COLLECTIONS.REGULAR
+                ])
+            }
+
+            for (const target of GLOB_IDS) {
+                const others = (await scanAll(client, `${prefix}*`)).filter(
+                    (key) => !ownedBy(prefix, key, target)
+                )
+                const dumpOthers = await dumpKeys(client, others)
+
+                // No group given: it walks every group index of the session.
+                const removed = await bundle.stores.senderKey(target).deleteDeviceSenderKey(member)
+
+                assert.ok(removed >= 2, `deleteDeviceSenderKey of ${target} removed ${removed}`)
+                const after = await scanAll(client, `${prefix}*`)
+                assert.deepEqual(
+                    after.filter((key) => !ownedBy(prefix, key, target)),
+                    others,
+                    `deleteDeviceSenderKey of ${target} changed other sessions`
+                )
+                assert.deepEqual(await dumpKeys(client, others), dumpOthers)
+                assert.deepEqual(
+                    after.filter(
+                        (key) =>
+                            ownedBy(prefix, key, target) &&
+                            /^(sk|skd|sk:grp):/.test(key.slice(prefix.length))
+                    ),
+                    []
+                )
+                // The next target starts from a fresh index, so rewrite what this one removed.
+                await bundle.stores
+                    .senderKey(target)
+                    .upsertSenderKey(senderKeyRecord('group-1@g.us', member.user))
+                await bundle.stores.senderKey(target).upsertSenderKeyDistribution({
+                    groupId: 'group-1@g.us',
+                    sender: member,
+                    keyId: 10,
+                    timestampMs: 1
+                })
             }
         } finally {
             await dropPrefix(prefix)

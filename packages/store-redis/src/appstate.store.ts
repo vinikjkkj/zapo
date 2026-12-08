@@ -33,9 +33,9 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
     }
 
     public async exportData(): Promise<WaAppStateStoreData> {
-        const keyPattern = this.k('appstate:key', this.sessionId, '*')
-        const colPattern = this.k('appstate:col', this.sessionId, '*')
-        const idxSetPattern = this.k('appstate:idx:set', this.sessionId, '*')
+        const keyPattern = this.glob('appstate:key')
+        const colPattern = this.glob('appstate:col')
+        const idxSetPattern = this.glob('appstate:idx:set')
 
         const [keyKeys, colKeys, idxSetKeys] = await Promise.all([
             scanKeys(this.redis, keyPattern, this.scanCount),
@@ -529,7 +529,7 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
 
     public async clear(): Promise<void> {
         await this.purge(
-            this.k('appstate:*', this.sessionId, '*'),
+            this.glob('appstate:*'),
             [
                 this.k('appstate:key', this.sessionId, ''),
                 this.k('appstate:col', this.sessionId, ''),

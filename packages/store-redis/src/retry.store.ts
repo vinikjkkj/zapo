@@ -258,7 +258,7 @@ export class WaRetryRedisStore extends BaseRedisStore implements WaRetryStore {
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('retry:*', this.sessionId, '*'), [
+        await this.purge(this.glob('retry:*'), [
             this.k('retry:out', this.sessionId, ''),
             this.k('retry:in', this.sessionId, '')
         ])

@@ -67,6 +67,6 @@ export class WaChatMetadataRedisStore extends BaseRedisStore implements WaChatMe
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('chat_metadata', this.sessionId, '*'))
+        await this.purge(this.glob('chat_metadata'))
     }
 }

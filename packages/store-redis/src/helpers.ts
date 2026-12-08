@@ -36,6 +36,11 @@ export function assertSafeKeyPrefix(prefix: string): void {
 
 export const DEFAULT_SCAN_COUNT = 1_000
 
+/** Escapes the glob metacharacters of `value` so a `MATCH` pattern reads it literally. */
+export function escapeGlob(value: string): string {
+    return value.replace(/[*?[\]\\]/g, '\\$&')
+}
+
 export function assertValidScanCount(count: number): void {
     if (!Number.isSafeInteger(count) || count <= 0) {
         throw new Error('store scanCount must be a positive integer')

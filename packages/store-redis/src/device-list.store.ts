@@ -97,7 +97,7 @@ export class WaDeviceListRedisStore extends BaseRedisStore implements WaDeviceLi
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('devlist*', this.sessionId, '*'), [
+        await this.purge(this.glob('devlist*'), [
             this.k('devlist', this.sessionId, ''),
             this.k('devlistalt', this.sessionId, '')
         ])

@@ -82,6 +82,6 @@ export class WaIdentityRedisStore extends BaseRedisStore implements WaIdentitySt
     // ── Clear ─────────────────────────────────────────────────────────
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('signal:ident', this.sessionId, '*'))
+        await this.purge(this.glob('signal:ident'))
     }
 }

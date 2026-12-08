@@ -82,7 +82,7 @@ export class WaPrivacyTokenRedisStore extends BaseRedisStore implements WaPrivac
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('privtoken', this.sessionId, '*'))
+        await this.purge(this.glob('privtoken'))
     }
 }
 

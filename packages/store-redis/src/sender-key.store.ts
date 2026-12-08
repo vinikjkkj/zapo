@@ -219,8 +219,7 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             return total
         }
 
-        const pattern = this.k('sk:grp', this.sessionId, '*')
-        const groupIdxKeys = await scanKeys(this.redis, pattern, this.scanCount)
+        const groupIdxKeys = await scanKeys(this.redis, this.glob('sk:grp'), this.scanCount)
         const grpPrefix = this.k('sk:grp', this.sessionId, '')
         let total = 0
         for (const idxKey of groupIdxKeys) {
@@ -292,7 +291,7 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('sk*', this.sessionId, '*'), [
+        await this.purge(this.glob('sk*'), [
             this.k('sk', this.sessionId, ''),
             this.k('skd', this.sessionId, ''),
             this.k('sk:grp', this.sessionId, '')

@@ -181,7 +181,7 @@ export class WaMessageRedisStore extends BaseRedisStore implements WaMessageStor
 
     public async clear(): Promise<void> {
         // `msg:*<sid>:*` keeps the sibling `msgsecret:` family out of the scan.
-        await this.purge(this.k(`msg:*${this.sessionId}`, '*'), [
+        await this.purge(this.glob('msg', '*'), [
             this.k('msg', this.sessionId, ''),
             this.k('msg:idx', this.sessionId, '')
         ])

@@ -100,6 +100,6 @@ export class WaMessageSecretRedisStore extends BaseRedisStore implements WaMessa
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('msgsecret', this.sessionId, '*'))
+        await this.purge(this.glob('msgsecret'))
     }
 }

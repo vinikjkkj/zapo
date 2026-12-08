@@ -326,7 +326,7 @@ export class WaPreKeyRedisStore extends BaseRedisStore implements WaPreKeyStore 
 
     public async clear(): Promise<void> {
         // The glob covers the hash layout and the legacy `<id>:pub` / `<id>:priv` keys.
-        await this.purge(this.k('signal:pk', this.sessionId, '*'), undefined, [
+        await this.purge(this.glob('signal:pk'), undefined, [
             this.k('signal:pk:ids', this.sessionId),
             this.k('signal:pk:avail', this.sessionId)
         ])

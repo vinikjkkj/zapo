@@ -5,6 +5,7 @@ import {
     assertSafeKeyPrefix,
     assertValidScanCount,
     DEFAULT_SCAN_COUNT,
+    escapeGlob,
     pipelineValues,
     scanKeys,
     unlinkKeys
@@ -43,6 +44,14 @@ export abstract class BaseRedisStore {
 
     protected k(...parts: readonly string[]): string {
         return `${this.keyPrefix}${parts.join(':')}`
+    }
+
+    /**
+     * `SCAN` pattern for the keys of `family` in this session. The key prefix and session id are
+     * escaped so they match literally; `family` and `lead` (text before the id) are glob text.
+     */
+    protected glob(family: string, lead = ''): string {
+        return `${escapeGlob(this.keyPrefix)}${family}:${lead}${escapeGlob(this.sessionId)}:*`
     }
 
     /**

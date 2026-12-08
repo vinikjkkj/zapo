@@ -134,7 +134,7 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
     }
 
     public async clear(): Promise<void> {
-        await this.purge(this.k('contact*', this.sessionId, '*'), [
+        await this.purge(this.glob('contact*'), [
             this.k('contact', this.sessionId, ''),
             this.k('contact_pn', this.sessionId, '')
         ])
