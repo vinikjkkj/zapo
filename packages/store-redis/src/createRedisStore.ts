@@ -127,8 +127,9 @@ function isRedis(value: Redis | RedisOptions): value is Redis {
  *
  * Cache domains use native Redis TTLs (`EX`/`PEXPIRE` on write); no
  * background cleanup job is needed. Needs Redis 4.0+ (multi-field `HSET`). Sliding-TTL reads
- * use `GETEX` (6.2+) and `clear()` uses `UNLINK`; a server that rejects either falls back to
- * `GET` + `PEXPIRE` and `DEL`.
+ * use `GETEX` (6.2+) and `clear()` uses `UNLINK`; a server that answers `unknown command` to
+ * either falls back to `GET` + `PEXPIRE` (`MGET` + `PEXPIRE` for batches) and `DEL`. Any other
+ * error is thrown.
  *
  * @example
  * ```ts
