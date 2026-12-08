@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { after, before, describe, it } from 'node:test'
+import { after, before, describe, it, mock } from 'node:test'
 
 import Redis from 'ioredis'
 import type { WaAuthCredentials } from 'zapo-js/auth'
@@ -1589,29 +1589,26 @@ async function dumpKeys(redis: Redis, keys: readonly string[]): Promise<Record<s
     return out
 }
 
-/** Server-side command counters, read straight from `INFO commandstats`. */
-async function commandCalls(redis: Redis): Promise<Record<string, number>> {
-    const info = await redis.info('commandstats')
-    const calls: Record<string, number> = {}
-    for (const match of info.matchAll(/^cmdstat_(\w+):calls=(\d+)/gm)) {
-        calls[match[1]] = Number(match[2])
-    }
-    return calls
-}
-
+/**
+ * Commands this client sends while `run` executes, counted at `sendCommand`: pipeline and multi
+ * commands go through it too, and traffic from other clients of a shared server never shows up.
+ */
 async function commandsDuring(
     redis: Redis,
     run: () => Promise<unknown>
 ): Promise<Record<string, number>> {
-    const before = await commandCalls(redis)
-    await run()
-    const after = await commandCalls(redis)
-    const delta: Record<string, number> = {}
-    for (const [name, calls] of Object.entries(after)) {
-        const diff = calls - (before[name] ?? 0)
-        if (diff > 0 && name !== 'info') delta[name] = diff
+    const spy = mock.method(redis, 'sendCommand')
+    try {
+        await run()
+    } finally {
+        spy.mock.restore()
     }
-    return delta
+    const counts: Record<string, number> = {}
+    for (const call of spy.mock.calls) {
+        const name = (call.arguments[0] as { name: string }).name.toLowerCase()
+        counts[name] = (counts[name] ?? 0) + 1
+    }
+    return counts
 }
 
 function ownedBy(prefix: string, key: string, sessionId: string): boolean {
@@ -1900,8 +1897,12 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             assert.equal(keysA.length + keysB.length, before.length)
             const dumpB = await dumpKeys(client, keysB)
             const ttlsB = await Promise.all(keysB.map((key) => client.pttl(key)))
+            const startedAt = Date.now()
 
+            // Long enough that a refresh of B's keys would show as a TTL above its earlier value.
+            await new Promise((resolve) => setTimeout(resolve, 300))
             await clearEverything(bundle, 'sess-a')
+            const elapsedMs = Date.now() - startedAt
 
             await assertOnlyDefaultMetaLeft(prefix, 'sess-a')
             assert.deepEqual(
@@ -1912,7 +1913,18 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             assert.deepEqual(await dumpKeys(client, keysB), dumpB, 'session B values changed')
             const ttlsAfter = await Promise.all(keysB.map((key) => client.pttl(key)))
             keysB.forEach((key, i) => {
-                assert.equal(ttlsAfter[i] > 0, ttlsB[i] > 0, `${key} TTL changed`)
+                if (ttlsB[i] < 0) {
+                    assert.equal(ttlsAfter[i], ttlsB[i], `${key} gained or lost its expiry`)
+                    return
+                }
+                assert.ok(
+                    ttlsAfter[i] <= ttlsB[i],
+                    `${key} TTL was renewed: ${ttlsB[i]} -> ${ttlsAfter[i]}`
+                )
+                assert.ok(
+                    ttlsAfter[i] >= ttlsB[i] - elapsedMs - 1_000,
+                    `${key} TTL was cut: ${ttlsB[i]} -> ${ttlsAfter[i]}`
+                )
             })
             if (options.ttl) assert.ok(ttlsB.filter((ttl) => ttl > 0).length > 20)
         } finally {
@@ -2375,9 +2387,9 @@ describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
         if (keys.length > 0) await (redis as Redis).unlink(...keys)
     }
 
-    /** Pretends time passed: every key is about to expire. */
+    /** Pretends time passed: far below the renewal floor, far above any stall of the runner. */
     async function nearExpiry(keys: readonly string[]): Promise<void> {
-        for (const key of keys) await (redis as Redis).pexpire(key, 2_000)
+        for (const key of keys) await (redis as Redis).pexpire(key, 30_000)
     }
 
     async function assertRenewed(keys: readonly string[]): Promise<void> {
