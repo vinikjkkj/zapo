@@ -81,6 +81,7 @@ interface PlaneInternals {
         setMediaFlowing: () => void
         sendMedia: (data: ArrayBuffer) => void
         hasConnection: () => boolean
+        sendBacklog: () => number
         cleanup: () => void
         setSubscriptionSsrc: (ssrc: number) => void
         resendSubscriptions: () => void
@@ -149,6 +150,7 @@ async function createPlane(
             sent.push(new Uint8Array(data))
         },
         hasConnection: () => true,
+        sendBacklog: () => 0,
         cleanup: () => {},
         setSubscriptionSsrc: () => {},
         resendSubscriptions: () => {}

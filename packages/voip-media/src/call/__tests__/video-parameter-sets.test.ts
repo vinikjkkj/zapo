@@ -40,6 +40,7 @@ async function createPlane(): Promise<{ plane: WaCallMediaPlane; sent: RtpPacket
             if ((bytes[1] & 0x7f) === H264_PAYLOAD_TYPE) sent.push(RtpPacket.decode(bytes))
         },
         hasConnection: () => true,
+        sendBacklog: () => 0,
         cleanup: () => {},
         setSubscriptionSsrc: () => {},
         resendSubscriptions: () => {}
