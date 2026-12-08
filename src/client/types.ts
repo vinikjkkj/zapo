@@ -72,6 +72,7 @@ export interface WaLogoutStoreClearOptions {
     readonly appState?: boolean
     readonly retry?: boolean
     readonly groupMetadata?: boolean
+    readonly chatMetadata?: boolean
     readonly deviceList?: boolean
     readonly messages?: boolean
     readonly messageSecret?: boolean

@@ -932,6 +932,7 @@ function createClearStoredStateHarness(logoutStoreClear?: {
     readonly appState?: boolean
     readonly retry?: boolean
     readonly groupMetadata?: boolean
+    readonly chatMetadata?: boolean
     readonly deviceList?: boolean
     readonly messages?: boolean
     readonly threads?: boolean
@@ -977,6 +978,11 @@ function createClearStoredStateHarness(logoutStoreClear?: {
             groupMetadata: {
                 clear: async () => {
                     cleared.push('groupMetadata')
+                }
+            },
+            chatMetadata: {
+                clear: async () => {
+                    cleared.push('chatMetadata')
                 }
             },
             deviceList: {
@@ -1043,6 +1049,7 @@ test('clearStoredState clears non-mailbox domains by default and preserves mailb
         'appState',
         'messageSecret',
         'groupMetadata',
+        'chatMetadata',
         'deviceList',
         'retry',
         'signal',
@@ -1084,6 +1091,14 @@ test('WaClient exposes chat/group/privacy coordinator getters', () => {
     assert.equal(getCoordinatorGetterMethod('privacy').call(fakeClient), privacyCoordinator)
 })
 
+test('clearStoredState keeps the chat metadata cache when logoutStoreClear opts out', async () => {
+    const { fakeClient, cleared } = createClearStoredStateHarness({ chatMetadata: false })
+    await getClearStoredStateMethod().call(fakeClient)
+
+    assert.equal(cleared.includes('chatMetadata'), false)
+    assert.equal(cleared.includes('groupMetadata'), true)
+})
+
 test('clearStoredState respects logoutStoreClear domain toggles', async () => {
     const { fakeClient, cleared } = createClearStoredStateHarness({
         auth: false,
@@ -1096,6 +1111,7 @@ test('clearStoredState respects logoutStoreClear domain toggles', async () => {
     assert.deepEqual(cleared, [
         'messageSecret',
         'groupMetadata',
+        'chatMetadata',
         'deviceList',
         'signal',
         'preKey',

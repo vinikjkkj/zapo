@@ -750,6 +750,7 @@ class WaClientImpl extends EventEmitter {
         if (shouldClear('messages')) await this.stores.messages.clear()
         if (shouldClear('messageSecret')) await this.stores.messageSecret.clear()
         if (shouldClear('groupMetadata')) await this.stores.groupMetadata.clear()
+        if (shouldClear('chatMetadata')) await this.stores.chatMetadata.clear()
         if (shouldClear('deviceList')) await this.stores.deviceList.clear()
         if (shouldClear('retry')) await this.stores.retry.clear()
         if (shouldClear('signal')) await this.stores.signal.clear()
