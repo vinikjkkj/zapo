@@ -45,7 +45,7 @@ const client = new WaClient({ store, sessionId: 'default' })
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `redis`      | A live `ioredis` instance **or** `RedisOptions` for a new client. When the store builds the client itself, `destroy()` will `quit()` it for you. |
 | `keyPrefix`  | String prepended to every key (e.g. `'wa:'`, `'tenant-A:'`).                                                                                     |
-| `scanCount`  | `COUNT` hint of the `SCAN` passes behind `clear()` (default `1000`). See [Clearing a session](#clearing-a-session).                              |
+| `scanCount`  | `COUNT` hint of every `SCAN` the stores run, not only the ones behind `clear()` (default `1000`). See [Clearing a session](#clearing-a-session). |
 | `cacheTtlMs` | TTLs for `retry`, `groupMetadata`, `deviceList`, `messageSecret` (Redis `EX`/`PEXPIRE`).                                                         |
 | `storeTtlMs` | Opt-in TTLs for the otherwise-persistent store domains (see [Store TTLs](#store-ttls)). Any domain left unset stays persistent.                  |
 
@@ -95,7 +95,7 @@ createRedisStore({
 
 `clear()` has to find the keys of one session without an index, so each store makes a single `SCAN` pass over the whole keyspace (none for `auth` and `signal`, which delete a fixed set of keys) and removes what it found with `UNLINK`. The cost of a pass grows with the total number of keys in the database, not with the size of the session, so a clear on a database with millions of keys takes seconds.
 
-`scanCount` is the `COUNT` hint of those passes. A larger value means fewer round trips per pass, each one holding Redis a little longer; the total work done by Redis for a pass stays about the same. Raise it on a large database if the round trips dominate, lower it if you need the shortest possible pauses.
+`scanCount` is the `COUNT` hint of those passes and of the other scans the stores run: `appState.exportData()`, `threads.list()` and `senderKey.deleteDeviceSenderKey()` without a group. A larger value means fewer round trips per pass, each one holding Redis a little longer; the total work done by Redis for a pass stays about the same. Raise it on a large database if the round trips dominate, lower it if you need the shortest possible pauses.
 
 Session ids are matched literally, glob characters (`*`, `?`, `[`, `]`, `\`) included. `:` is the exception: key names cannot tell session `loja` followed by `2:...` apart from session `loja:2`, so when an id starts with another id followed by `:`, clearing the shorter id also deletes keys of the longer one in the scanned stores. Use ids without `:`.
 
