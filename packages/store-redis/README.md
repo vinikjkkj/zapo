@@ -10,7 +10,7 @@ Built on [`ioredis`](https://github.com/redis/ioredis). All 11 persistent domain
 npm install @zapo-js/store-redis ioredis
 ```
 
-`ioredis` is a peer dependency.
+`ioredis` is a peer dependency. The server must be **Redis 6.2 or newer**: the sliding-TTL reads use `GETEX`, and `clear()` uses `UNLINK`.
 
 ## Quick start
 
@@ -45,6 +45,7 @@ const client = new WaClient({ store, sessionId: 'default' })
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `redis`      | A live `ioredis` instance **or** `RedisOptions` for a new client. When the store builds the client itself, `destroy()` will `quit()` it for you. |
 | `keyPrefix`  | String prepended to every key (e.g. `'wa:'`, `'tenant-A:'`).                                                                                     |
+| `scanCount`  | `COUNT` hint of the `SCAN` passes behind `clear()` (default `1000`). See [Clearing a session](#clearing-a-session).                              |
 | `cacheTtlMs` | TTLs for `retry`, `groupMetadata`, `deviceList`, `messageSecret` (Redis `EX`/`PEXPIRE`).                                                         |
 | `storeTtlMs` | Opt-in TTLs for the otherwise-persistent store domains (see [Store TTLs](#store-ttls)). Any domain left unset stays persistent.                  |
 
@@ -89,6 +90,12 @@ createRedisStore({
 > Set a crypto/session TTL short relative to how often a session connects at
 > your own risk - an idle window longer than the TTL evicts the Signal / app-state
 > keys and forces a re-handshake or re-sync on next use.
+
+## Clearing a session
+
+`clear()` has to find the keys of one session without an index, so each store makes a single `SCAN` pass over the whole keyspace (none for `auth` and `signal`, which delete a fixed set of keys) and removes what it found with `UNLINK`. The cost of a pass grows with the total number of keys in the database, not with the size of the session, so a clear on a database with millions of keys takes seconds.
+
+`scanCount` is the `COUNT` hint of those passes. A larger value means fewer round trips per pass, each one holding Redis a little longer; the total work done by Redis for a pass stays about the same. Raise it on a large database if the round trips dominate, lower it if you need the shortest possible pauses.
 
 ## Notes
 

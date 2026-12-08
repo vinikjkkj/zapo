@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import Redis from 'ioredis'
+import type { WaAuthCredentials } from 'zapo-js/auth'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
@@ -1540,5 +1541,942 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
                 }).stores.messages('x'),
             /ttlMs must be a positive integer/
         )
+    })
+})
+
+function makeCredentials(): WaAuthCredentials {
+    return {
+        noiseKeyPair: { pubKey: new Uint8Array(32).fill(1), privKey: new Uint8Array(32).fill(2) },
+        registrationInfo: {
+            registrationId: 9,
+            identityKeyPair: { pubKey: new Uint8Array(33).fill(3), privKey: new Uint8Array(32) }
+        },
+        signedPreKey: {
+            keyId: 4,
+            keyPair: { pubKey: new Uint8Array(33).fill(5), privKey: new Uint8Array(32).fill(6) },
+            signature: new Uint8Array(64).fill(7),
+            uploaded: false
+        },
+        advSecretKey: new Uint8Array(32).fill(8),
+        signedIdentity: { details: new Uint8Array([1, 2, 3]) },
+        companionEncStatic: new Uint8Array(32).fill(9),
+        serverStaticKey: new Uint8Array(32).fill(10),
+        routingInfo: new Uint8Array([11, 12])
+    }
+}
+
+async function scanAll(redis: Redis, match: string): Promise<string[]> {
+    const keys: string[] = []
+    let cursor = '0'
+    do {
+        const [next, batch] = await redis.scan(cursor, 'MATCH', match, 'COUNT', 1_000)
+        cursor = next
+        keys.push(...batch)
+    } while (cursor !== '0')
+    return keys.sort()
+}
+
+/** Byte-exact fingerprint (`DUMP`) of each key, so "untouched" is not just "still exists". */
+async function dumpKeys(redis: Redis, keys: readonly string[]): Promise<Record<string, string>> {
+    const pipeline = redis.pipeline()
+    for (const key of keys) pipeline.dumpBuffer(key)
+    const results = (await pipeline.exec()) ?? []
+    const out: Record<string, string> = {}
+    keys.forEach((key, i) => {
+        out[key] = (results[i][1] as Buffer | null)?.toString('hex') ?? 'missing'
+    })
+    return out
+}
+
+/** Server-side command counters, read straight from `INFO commandstats`. */
+async function commandCalls(redis: Redis): Promise<Record<string, number>> {
+    const info = await redis.info('commandstats')
+    const calls: Record<string, number> = {}
+    for (const match of info.matchAll(/^cmdstat_(\w+):calls=(\d+)/gm)) {
+        calls[match[1]] = Number(match[2])
+    }
+    return calls
+}
+
+async function commandsDuring(
+    redis: Redis,
+    run: () => Promise<unknown>
+): Promise<Record<string, number>> {
+    const before = await commandCalls(redis)
+    await run()
+    const after = await commandCalls(redis)
+    const delta: Record<string, number> = {}
+    for (const [name, calls] of Object.entries(after)) {
+        const diff = calls - (before[name] ?? 0)
+        if (diff > 0 && name !== 'info') delta[name] = diff
+    }
+    return delta
+}
+
+function ownedBy(prefix: string, key: string, sessionId: string): boolean {
+    const rest = key.slice(prefix.length)
+    return KEY_FAMILIES.some(
+        (family) => rest === `${family}:${sessionId}` || rest.startsWith(`${family}:${sessionId}:`)
+    )
+}
+
+const ALL_STORE_TTLS = {
+    preKeyMs: 600_000,
+    sessionMs: 600_000,
+    identityMs: 600_000,
+    signalMs: 600_000,
+    senderKeyMs: 600_000,
+    appStateMs: 600_000,
+    messagesMs: 600_000,
+    threadsMs: 600_000,
+    contactsMs: 600_000,
+    privacyTokenMs: 600_000
+}
+
+// Every key family a session can own; a populated session must hit all of them.
+const KEY_FAMILIES = [
+    'auth',
+    'appstate:key',
+    'appstate:key:idx',
+    'appstate:col',
+    'appstate:idx',
+    'appstate:idx:set',
+    'contact',
+    'contact_pn',
+    'msg',
+    'msg:idx',
+    'msgsecret',
+    'participants',
+    'chat_metadata',
+    'devlist',
+    'devlistalt',
+    'retry:out',
+    'retry:in',
+    'signal:reg',
+    'signal:spk',
+    'signal:meta',
+    'signal:pk',
+    'signal:pk:ids',
+    'signal:pk:avail',
+    'signal:sess',
+    'signal:ident',
+    'sk',
+    'skd',
+    'sk:grp',
+    'thread',
+    'privtoken'
+] as const
+
+function senderKeyRecord(groupId: string, user: string, device = 1) {
+    return {
+        groupId,
+        sender: { user, server: 's.whatsapp.net', device },
+        keyId: 10,
+        iteration: 1,
+        chainKey: new Uint8Array(32).fill(1),
+        signingPublicKey: new Uint8Array(32).fill(2),
+        signingPrivateKey: new Uint8Array(32).fill(3)
+    }
+}
+
+describe('store-redis clear', { timeout: 120_000 }, () => {
+    let redis: Redis | undefined
+    let prefixSeed = 0
+
+    before(() => {
+        if (!host || !port) return
+        redis = new Redis({ host, port: Number(port) })
+    })
+
+    after(async () => {
+        if (redis) await redis.quit()
+    })
+
+    function nextPrefix(label: string): string {
+        prefixSeed += 1
+        return `clr${label}${Date.now()}x${prefixSeed}:`
+    }
+
+    async function dropPrefix(prefix: string): Promise<void> {
+        const keys = await scanAll(redis as Redis, `${prefix}*`)
+        if (keys.length > 0) await (redis as Redis).unlink(...keys)
+    }
+
+    async function populateSession(
+        bundle: WaRedisStoreResult,
+        sessionId: string,
+        bulk = 3
+    ): Promise<void> {
+        const now = Date.now()
+        const record = await makeSessionRecord(1)
+        const addresses = Array.from({ length: bulk }, (_, i) => makeAddress(`55119${i}`, i % 3))
+        const stores = bundle.stores
+        const caches = bundle.caches
+
+        await stores.auth(sessionId).save(makeCredentials())
+
+        const signal = stores.signal(sessionId)
+        await signal.setRegistrationInfo({
+            registrationId: 7,
+            identityKeyPair: {
+                pubKey: new Uint8Array(33).fill(1),
+                privKey: new Uint8Array(32).fill(2)
+            }
+        })
+        await signal.setSignedPreKey({
+            keyId: 3,
+            keyPair: { pubKey: new Uint8Array(33).fill(4), privKey: new Uint8Array(32).fill(5) },
+            signature: new Uint8Array(64).fill(6),
+            uploaded: true
+        })
+        await signal.setSignedPreKeyRotationTs(now)
+        await stores.preKey(sessionId).getOrGenPreKeys(3, (keyId) => ({
+            keyId,
+            keyPair: {
+                pubKey: new Uint8Array(33).fill(keyId % 255),
+                privKey: new Uint8Array(32).fill((keyId + 1) % 255)
+            },
+            uploaded: false
+        }))
+
+        await stores
+            .session(sessionId)
+            .setSessionsBatch(addresses.map((address) => ({ address, session: record })))
+        await stores.identity(sessionId).setRemoteIdentities(
+            addresses.map((address, i) => ({
+                address,
+                identityKey: new Uint8Array(33).fill(i % 255)
+            }))
+        )
+
+        const senderKey = stores.senderKey(sessionId)
+        const record1 = senderKeyRecord('group-1@g.us', '5511')
+        await senderKey.upsertSenderKey(record1)
+        await senderKey.upsertSenderKeyDistribution({
+            groupId: 'group-1@g.us',
+            sender: record1.sender,
+            keyId: 10,
+            timestampMs: now
+        })
+
+        const appState = stores.appState(sessionId)
+        await appState.upsertSyncKeys([
+            {
+                keyId: new Uint8Array([1, 2, 3, 4]),
+                keyData: new Uint8Array([9, 8, 7, 6]),
+                timestamp: 1
+            }
+        ])
+        await appState.setCollectionStates([
+            {
+                collection: WA_APP_STATE_COLLECTIONS.REGULAR_LOW,
+                version: 2,
+                hash: new Uint8Array([5, 6, 7]),
+                indexValueMap: new Map([['aa11', new Uint8Array([4, 2])]])
+            }
+        ])
+
+        await stores.messages(sessionId).upsertBatch(
+            Array.from({ length: bulk }, (_, i) => ({
+                id: `msg-${i}`,
+                threadJid: `chat-${i % 2}@s.whatsapp.net`,
+                fromMe: true,
+                timestampMs: 1_000 + i,
+                messageBytes: new Uint8Array([i % 255])
+            }))
+        )
+        await stores.threads(sessionId).upsert({ jid: 'chat-0@s.whatsapp.net', name: 'Chat' })
+        await stores.contacts(sessionId).upsert({
+            jid: 'alice@s.whatsapp.net',
+            phoneNumber: '5511999999999',
+            lastUpdatedMs: 1
+        })
+        await stores.privacyToken(sessionId).upsert({
+            jid: 'alice@s.whatsapp.net',
+            tcToken: new Uint8Array([1]),
+            nctSalt: new Uint8Array([2]),
+            updatedAtMs: 1
+        })
+
+        await caches.messageSecret(sessionId).set('secret-1', {
+            secret: new Uint8Array([1, 2]),
+            senderJid: 'alice@s.whatsapp.net'
+        })
+        await caches.groupMetadata(sessionId).upsertGroupMetadata({
+            groupJid: 'group-1@g.us',
+            participants: ['a@s.whatsapp.net'],
+            updatedAtMs: now
+        })
+        await caches.chatMetadata(sessionId).upsertChatMetadata({
+            chatJid: 'chat-0@s.whatsapp.net',
+            ephemeralExpiration: 60,
+            updatedAtMs: now
+        })
+        await caches.deviceList(sessionId).upsertUserDevicesBatch([
+            {
+                userJid: 'alice@s.whatsapp.net',
+                altUserJid: 'alice@lid',
+                deviceJids: ['alice:1@s.whatsapp.net'],
+                updatedAtMs: now
+            }
+        ])
+        const retry = caches.retry(sessionId)
+        await retry.upsertOutboundMessage({
+            messageId: 'retry-1',
+            toJid: 'alice@s.whatsapp.net',
+            replayMode: 'plaintext',
+            replayPayload: new Uint8Array([1]),
+            state: 'pending',
+            updatedAtMs: now,
+            expiresAtMs: now + 600_000,
+            eligibleRequesterDeviceJids: ['alice:1@s.whatsapp.net']
+        })
+        await retry.incrementInboundCounter('retry-1', 'alice:1@s.whatsapp.net', now, now + 600_000)
+    }
+
+    /** Same order `WaClient.clearStoredState` uses. */
+    async function clearEverything(bundle: WaRedisStoreResult, sessionId: string): Promise<void> {
+        const { stores, caches } = bundle
+        await stores.auth(sessionId).clear()
+        await stores.appState(sessionId).clear()
+        await stores.contacts(sessionId).clear()
+        await stores.messages(sessionId).clear()
+        await caches.messageSecret(sessionId).clear()
+        await caches.groupMetadata(sessionId).clear()
+        await caches.chatMetadata(sessionId).clear()
+        await caches.deviceList(sessionId).clear()
+        await caches.retry(sessionId).clear()
+        await stores.signal(sessionId).clear()
+        await stores.preKey(sessionId).clear()
+        await stores.session(sessionId).clear()
+        await stores.identity(sessionId).clear()
+        await stores.senderKey(sessionId).clear()
+        await stores.threads(sessionId).clear()
+        await stores.privacyToken(sessionId).clear()
+    }
+
+    /**
+     * `preKey.clear()` resets `signal:meta` to its defaults instead of deleting it, so
+     * after a full clear that one hash is all a session may still own.
+     */
+    async function assertOnlyDefaultMetaLeft(prefix: string, sessionId: string): Promise<void> {
+        const client = redis as Redis
+        const left = (await scanAll(client, `${prefix}*`)).filter((key) =>
+            ownedBy(prefix, key, sessionId)
+        )
+        assert.deepEqual(left, [`${prefix}signal:meta:${sessionId}`])
+        assert.deepEqual(await client.hgetall(left[0]), {
+            server_has_prekeys: '0',
+            next_prekey_id: '1'
+        })
+    }
+
+    async function assertIsolation(
+        prefix: string,
+        options: { readonly ttl?: boolean; readonly bulk?: number; readonly scanCount?: number }
+    ): Promise<void> {
+        const client = redis as Redis
+        const bundle = createRedisStore({
+            redis: client,
+            keyPrefix: prefix,
+            scanCount: options.scanCount,
+            storeTtlMs: options.ttl ? ALL_STORE_TTLS : undefined
+        })
+        try {
+            await populateSession(bundle, 'sess-a', options.bulk)
+            await populateSession(bundle, 'sess-b', options.bulk)
+
+            const before = await scanAll(client, `${prefix}*`)
+            const keysA = before.filter((key) => ownedBy(prefix, key, 'sess-a'))
+            const keysB = before.filter((key) => ownedBy(prefix, key, 'sess-b'))
+            for (const family of KEY_FAMILIES) {
+                assert.ok(
+                    keysA.some((key) => key.startsWith(`${prefix}${family}:sess-a`)),
+                    `fixture wrote no ${family} key`
+                )
+            }
+            assert.equal(keysA.length, keysB.length)
+            assert.equal(keysA.length + keysB.length, before.length)
+            const dumpB = await dumpKeys(client, keysB)
+            const ttlsB = await Promise.all(keysB.map((key) => client.pttl(key)))
+
+            await clearEverything(bundle, 'sess-a')
+
+            await assertOnlyDefaultMetaLeft(prefix, 'sess-a')
+            assert.deepEqual(
+                await scanAll(client, `${prefix}*`),
+                [...keysB, `${prefix}signal:meta:sess-a`].sort(),
+                'session B key set changed'
+            )
+            assert.deepEqual(await dumpKeys(client, keysB), dumpB, 'session B values changed')
+            const ttlsAfter = await Promise.all(keysB.map((key) => client.pttl(key)))
+            keysB.forEach((key, i) => {
+                assert.equal(ttlsAfter[i] > 0, ttlsB[i] > 0, `${key} TTL changed`)
+            })
+            if (options.ttl) assert.ok(ttlsB.filter((ttl) => ttl > 0).length > 20)
+        } finally {
+            await dropPrefix(prefix)
+        }
+    }
+
+    it('clearing one session removes all of its keys and leaves the other byte-identical', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        await assertIsolation(nextPrefix('iso'), {})
+    })
+
+    it('isolates sessions when a keyPrefix namespaces the keys', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('pfx')
+        const prefixed = createRedisStore({ redis: client, keyPrefix: `${prefix}tenant1:` })
+        const sibling = createRedisStore({ redis: client, keyPrefix: `${prefix}tenant10:` })
+        try {
+            await populateSession(prefixed, 'sess-a')
+            await populateSession(sibling, 'sess-a')
+            const siblingKeys = await scanAll(client, `${prefix}tenant10:*`)
+            const siblingDump = await dumpKeys(client, siblingKeys)
+
+            await clearEverything(prefixed, 'sess-a')
+
+            assert.deepEqual(await scanAll(client, `${prefix}tenant1:*`), [
+                `${prefix}tenant1:signal:meta:sess-a`
+            ])
+            assert.deepEqual(await scanAll(client, `${prefix}tenant10:*`), siblingKeys)
+            assert.deepEqual(await dumpKeys(client, siblingKeys), siblingDump)
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('clears sessions that span several SCAN pages and several delete lots', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        for (const bulk of [210, 520]) {
+            await assertIsolation(nextPrefix(`bulk${bulk}`), { bulk, scanCount: 50 })
+        }
+
+        const prefix = nextPrefix('lots')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix, scanCount: 25 })
+        try {
+            const record = await makeSessionRecord(1)
+            const entries = Array.from({ length: 1_300 }, (_, i) => ({
+                address: makeAddress(`user${i}`, 0),
+                session: record
+            }))
+            await bundle.stores.session('sess-a').setSessionsBatch(entries)
+            await bundle.stores.session('sess-b').setSessionsBatch(entries.slice(0, 5))
+            assert.equal((await scanAll(client, `${prefix}*sess-a*`)).length, 1_300)
+
+            const delta = await commandsDuring(client, () =>
+                bundle.stores.session('sess-a').clear()
+            )
+
+            assert.equal(delta.unlink, 3, '1300 keys are 500 + 500 + 300')
+            assert.equal(delta.del, undefined)
+            assert.ok(delta.scan > 10, `scan was ${delta.scan}`)
+            assert.equal((await scanAll(client, `${prefix}*sess-a*`)).length, 0)
+            assert.equal((await scanAll(client, `${prefix}*sess-b*`)).length, 5)
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('scanCount sets the SCAN COUNT and is validated', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('count')
+        const fine = createRedisStore({ redis: client, keyPrefix: prefix, scanCount: 20 })
+        const coarse = createRedisStore({ redis: client, keyPrefix: prefix })
+        try {
+            const record = await makeSessionRecord(1)
+            await fine.stores.session('sess-a').setSessionsBatch(
+                Array.from({ length: 600 }, (_, i) => ({
+                    address: makeAddress(`user${i}`, 0),
+                    session: record
+                }))
+            )
+            const fineDelta = await commandsDuring(client, () =>
+                fine.stores.session('sess-z').clear()
+            )
+            const coarseDelta = await commandsDuring(client, () =>
+                coarse.stores.session('sess-z').clear()
+            )
+            assert.ok(
+                fineDelta.scan > coarseDelta.scan * 5,
+                `fine=${fineDelta.scan} coarse=${coarseDelta.scan}`
+            )
+        } finally {
+            await dropPrefix(prefix)
+        }
+        for (const scanCount of [0, -1, 1.5, Number.NaN]) {
+            assert.throws(
+                () => createRedisStore({ redis: client, scanCount }).stores.session('x'),
+                /scanCount must be a positive integer/
+            )
+        }
+    })
+
+    it('clears a session whose keys expire under storeTtlMs', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        await assertIsolation(nextPrefix('ttl'), { ttl: true })
+    })
+
+    it('does not touch another session whose keys embed this session id', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('fp')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
+        const { stores, caches } = bundle
+        const now = Date.now()
+        try {
+            await populateSession(bundle, 'zz1')
+            // Keys of session `bb1` that the widened globs of `zz1` also match: the glob
+            // alone cannot tell `sk:bb1:zz1:...` from `sk:zz1:...`, the prefix filter can.
+            await stores.senderKey('bb1').upsertSenderKey(senderKeyRecord('zz1', '5511', 0))
+            await stores.messages('bb1').upsert({ id: 'zz1:1', threadJid: 't', fromMe: true })
+            await stores.contacts('bb1').upsert({ jid: 'zz1:c', lastUpdatedMs: 1 })
+            await caches
+                .deviceList('bb1')
+                .upsertUserDevicesBatch([{ userJid: 'zz1:d', deviceJids: ['x'], updatedAtMs: now }])
+            await caches.retry('bb1').upsertOutboundMessage({
+                messageId: 'zz1:r',
+                toJid: 'x',
+                replayMode: 'plaintext',
+                replayPayload: new Uint8Array([1]),
+                state: 'pending',
+                updatedAtMs: now,
+                expiresAtMs: now + 600_000
+            })
+            await client.set(`${prefix}appstate:key:bb1:zz1:data`, 'x')
+
+            const foreign = (await scanAll(client, `${prefix}*`)).filter((key) =>
+                ownedBy(prefix, key, 'bb1')
+            )
+            assert.ok(foreign.length >= 6, `foreign keys: ${foreign.length}`)
+            const dump = await dumpKeys(client, foreign)
+
+            // `msg*` globs also reach the sibling `msgsecret:` family of the same session.
+            await stores.messages('zz1').clear()
+            assert.ok(
+                (await scanAll(client, `${prefix}msgsecret:zz1:*`)).length > 0,
+                'messages.clear() removed message secrets'
+            )
+
+            await clearEverything(bundle, 'zz1')
+
+            assert.deepEqual(
+                (await scanAll(client, `${prefix}*`)).filter((key) => ownedBy(prefix, key, 'bb1')),
+                foreign
+            )
+            assert.deepEqual(await dumpKeys(client, foreign), dump)
+            await assertOnlyDefaultMetaLeft(prefix, 'zz1')
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('removes layouts written before the per-group hash and the prekey hash', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('legacy')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
+        try {
+            for (const sessionId of ['sess-a', 'sess-b']) {
+                await client.set(
+                    `${prefix}skd:${sessionId}:group-1@g.us:5511:s.whatsapp.net:0`,
+                    'v'
+                )
+                await client.set(
+                    `${prefix}skd:${sessionId}:group-1@g.us:5512:s.whatsapp.net:3`,
+                    'v'
+                )
+                await client.set(`${prefix}signal:pk:${sessionId}:7:pub`, Buffer.from([1]))
+                await client.set(`${prefix}signal:pk:${sessionId}:7:priv`, Buffer.from([2]))
+                await client.set(`${prefix}signal:pk:${sessionId}:8:pub`, Buffer.from([3]))
+                await client.set(`${prefix}signal:pk:${sessionId}:8:priv`, Buffer.from([4]))
+            }
+            const keysB = (await scanAll(client, `${prefix}*`)).filter((key) =>
+                ownedBy(prefix, key, 'sess-b')
+            )
+            assert.equal(keysB.length, 6)
+
+            await bundle.stores.senderKey('sess-a').clear()
+            await bundle.stores.preKey('sess-a').clear()
+
+            const left = await scanAll(client, `${prefix}*`)
+            assert.deepEqual(
+                left.filter(
+                    (key) => ownedBy(prefix, key, 'sess-a') && !key.includes('signal:meta')
+                ),
+                []
+            )
+            assert.deepEqual(
+                left.filter((key) => ownedBy(prefix, key, 'sess-b')),
+                keysB
+            )
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('auth and signal delete a fixed key set without scanning', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('fixed')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
+        const signalKeysOf = async (sessionId: string): Promise<string[]> =>
+            (await scanAll(client, `${prefix}signal:*`)).filter(
+                (key) => ownedBy(prefix, key, sessionId) && !/signal:(pk|sess|ident)/.test(key)
+            )
+        try {
+            await populateSession(bundle, 'sess-a')
+            await populateSession(bundle, 'sess-b')
+            assert.equal(
+                (await scanAll(client, `${prefix}auth:sess-a*`)).length,
+                13,
+                'the hash plus its 12 binary fields'
+            )
+            assert.equal((await signalKeysOf('sess-a')).length, 8, 'reg x3, spk x4 and meta')
+            const keysB = (await scanAll(client, `${prefix}*`)).filter((key) =>
+                ownedBy(prefix, key, 'sess-b')
+            )
+            const dumpB = await dumpKeys(client, keysB)
+
+            const delta = await commandsDuring(client, async () => {
+                await bundle.stores.auth('sess-a').clear()
+                await bundle.stores.signal('sess-a').clear()
+            })
+
+            assert.equal(delta.scan, undefined)
+            assert.equal(delta.unlink, 2)
+            assert.deepEqual(await scanAll(client, `${prefix}auth:sess-a*`), [])
+            assert.deepEqual(await signalKeysOf('sess-a'), [])
+            assert.deepEqual(await dumpKeys(client, keysB), dumpB)
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+
+    it('stores with several key families clear in a single SCAN pass', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const prefix = nextPrefix('onepass')
+        const bundle = createRedisStore({ redis: client, keyPrefix: prefix, scanCount: 100 })
+        try {
+            await populateSession(bundle, 'sess-a', 400)
+            const clearers: Record<string, () => Promise<void>> = {
+                appState: () => bundle.stores.appState('sess-a').clear(),
+                senderKey: () => bundle.stores.senderKey('sess-a').clear(),
+                retry: () => bundle.caches.retry('sess-a').clear(),
+                deviceList: () => bundle.caches.deviceList('sess-a').clear(),
+                contacts: () => bundle.stores.contacts('sess-a').clear(),
+                messages: () => bundle.stores.messages('sess-a').clear()
+            }
+            // One full SCAN over this keyspace with the same COUNT.
+            const reference = (
+                await commandsDuring(client, async () => {
+                    let cursor = '0'
+                    do {
+                        const [next] = await client.scan(cursor, 'MATCH', 'none*', 'COUNT', 100)
+                        cursor = next
+                    } while (cursor !== '0')
+                })
+            ).scan
+            assert.ok(reference > 3, `reference pass was ${reference}`)
+            for (const [name, clear] of Object.entries(clearers)) {
+                const delta = await commandsDuring(client, clear)
+                assert.ok(delta.scan <= reference, `${name} scanned ${delta.scan} > ${reference}`)
+            }
+        } finally {
+            await dropPrefix(prefix)
+        }
+    })
+})
+
+describe('store-redis TTL-sliding reads', { timeout: 60_000 }, () => {
+    const TTL = 600_000
+    const group = 'group-1@g.us'
+    let redis: Redis | undefined
+    let prefixSeed = 0
+
+    before(() => {
+        if (!host || !port) return
+        redis = new Redis({ host, port: Number(port) })
+    })
+
+    after(async () => {
+        if (redis) await redis.quit()
+    })
+
+    function open(ttl: boolean, label: string) {
+        prefixSeed += 1
+        const prefix = `slide${label}${Date.now()}x${prefixSeed}:`
+        const bundle = createRedisStore({
+            redis: redis as Redis,
+            keyPrefix: prefix,
+            storeTtlMs: ttl ? { sessionMs: TTL, identityMs: TTL, senderKeyMs: TTL } : undefined
+        })
+        return { prefix, bundle }
+    }
+
+    const sessionKey = (prefix: string, user: string, device = 0): string =>
+        `${prefix}signal:sess:s1:${user}:s.whatsapp.net:${device}`
+    const identityKey = (prefix: string, user: string, device = 0): string =>
+        `${prefix}signal:ident:s1:${user}:s.whatsapp.net:${device}`
+    const senderKeyKey = (prefix: string, user: string, device = 1): string =>
+        `${prefix}sk:s1:${group}:${user}:s.whatsapp.net:${device}`
+
+    async function cleanup(prefix: string): Promise<void> {
+        const keys = await scanAll(redis as Redis, `${prefix}*`)
+        if (keys.length > 0) await (redis as Redis).unlink(...keys)
+    }
+
+    /** Pretends time passed: every key is about to expire. */
+    async function nearExpiry(keys: readonly string[]): Promise<void> {
+        for (const key of keys) await (redis as Redis).pexpire(key, 2_000)
+    }
+
+    async function assertRenewed(keys: readonly string[]): Promise<void> {
+        for (const key of keys) {
+            const pttl = await (redis as Redis).pttl(key)
+            assert.ok(pttl > TTL - 60_000 && pttl <= TTL, `${key} pttl=${pttl}`)
+        }
+    }
+
+    it('getSession is one GETEX and renews the key', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'get')
+        try {
+            const session = bundle.stores.session('s1')
+            const record = await makeSessionRecord(1)
+            await session.setSession(makeAddress('111', 0), record)
+            await nearExpiry([sessionKey(prefix, '111')])
+
+            let loaded: SignalSessionRecord | null = null
+            const delta = await commandsDuring(redis, async () => {
+                loaded = await session.getSession(makeAddress('111', 0))
+            })
+
+            assert.deepEqual(delta, { getex: 1 })
+            assert.equal((loaded as SignalSessionRecord | null)?.local.regId, record.local.regId)
+            await assertRenewed([sessionKey(prefix, '111')])
+            assert.equal(await session.getSession(makeAddress('404', 0)), null)
+            assert.equal(await redis.exists(sessionKey(prefix, '404')), 0)
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('getSessionsBatch is one pipeline of GETEX with no MGET or PEXPIRE', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'batch')
+        try {
+            const session = bundle.stores.session('s1')
+            const [a, b] = [await makeSessionRecord(1), await makeSessionRecord(2)]
+            await session.setSessionsBatch([
+                { address: makeAddress('111', 0), session: a },
+                { address: makeAddress('222', 0), session: b }
+            ])
+            const keys = [sessionKey(prefix, '111'), sessionKey(prefix, '222')]
+            await nearExpiry(keys)
+
+            let loaded: readonly (SignalSessionRecord | null)[] = []
+            const delta = await commandsDuring(redis, async () => {
+                loaded = await session.getSessionsBatch([
+                    makeAddress('222', 0),
+                    makeAddress('404', 0),
+                    makeAddress('111', 0)
+                ])
+            })
+
+            assert.deepEqual(delta, { getex: 3 })
+            assert.equal(loaded[0]?.local.regId, b.local.regId)
+            assert.equal(loaded[1], null)
+            assert.equal(loaded[2]?.local.regId, a.local.regId)
+            await assertRenewed(keys)
+            assert.equal(await redis.exists(sessionKey(prefix, '404')), 0)
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('hasSession and hasSessions answer with PEXPIRE: renewed on a hit, nothing on a miss', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'has')
+        try {
+            const session = bundle.stores.session('s1')
+            const record = await makeSessionRecord(1)
+            await session.setSessionsBatch([
+                { address: makeAddress('111', 0), session: record },
+                { address: makeAddress('222', 0), session: record }
+            ])
+            const keys = [sessionKey(prefix, '111'), sessionKey(prefix, '222')]
+            await nearExpiry(keys)
+
+            let single: boolean[] = []
+            const singleDelta = await commandsDuring(redis, async () => {
+                single = [
+                    await session.hasSession(makeAddress('111', 0)),
+                    await session.hasSession(makeAddress('404', 0))
+                ]
+            })
+            assert.deepEqual(single, [true, false])
+            assert.deepEqual(singleDelta, { pexpire: 2 })
+            await assertRenewed([keys[0]])
+
+            await nearExpiry(keys)
+            let batch: readonly boolean[] = []
+            const batchDelta = await commandsDuring(redis, async () => {
+                batch = await session.hasSessions([
+                    makeAddress('222', 0),
+                    makeAddress('404', 0),
+                    makeAddress('111', 0)
+                ])
+            })
+            assert.deepEqual(batch, [true, false, true])
+            assert.deepEqual(batchDelta, { pexpire: 3 })
+            await assertRenewed(keys)
+            assert.equal(await redis.exists(sessionKey(prefix, '404')), 0)
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('identity reads use GETEX and renew the key', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'ident')
+        try {
+            const identity = bundle.stores.identity('s1')
+            await identity.setRemoteIdentities([
+                { address: makeAddress('111', 0), identityKey: new Uint8Array([1]) },
+                { address: makeAddress('222', 0), identityKey: new Uint8Array([2]) }
+            ])
+            const keys = [identityKey(prefix, '111'), identityKey(prefix, '222')]
+            await nearExpiry(keys)
+
+            let one: Uint8Array | null = null
+            const oneDelta = await commandsDuring(redis, async () => {
+                one = await identity.getRemoteIdentity(makeAddress('111', 0))
+            })
+            assert.deepEqual(oneDelta, { getex: 1 })
+            assert.deepEqual(Array.from((one as Uint8Array | null) ?? []), [1])
+            await assertRenewed([keys[0]])
+
+            await nearExpiry(keys)
+            let many: readonly (Uint8Array | null)[] = []
+            const manyDelta = await commandsDuring(redis, async () => {
+                many = await identity.getRemoteIdentities([
+                    makeAddress('222', 0),
+                    makeAddress('404', 0),
+                    makeAddress('111', 0)
+                ])
+            })
+            assert.deepEqual(manyDelta, { getex: 3 })
+            assert.deepEqual(
+                many.map((value) => (value ? Array.from(value) : null)),
+                [[2], null, [1]]
+            )
+            await assertRenewed(keys)
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('upsertSenderKey stamps the TTL in SET and only PEXPIREs the group index', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'upsert')
+        try {
+            const senderKey = bundle.stores.senderKey('s1')
+            const record = senderKeyRecord(group, '111')
+            const delta = await commandsDuring(redis, () => senderKey.upsertSenderKey(record))
+
+            assert.deepEqual(delta, { set: 1, sadd: 1, pexpire: 1 })
+            await assertRenewed([senderKeyKey(prefix, '111'), `${prefix}sk:grp:s1:${group}`])
+            assert.equal((await senderKey.getDeviceSenderKey(group, record.sender))?.keyId, 10)
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('sender key reads renew the key, and the group list renews every member', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const { prefix, bundle } = open(true, 'skread')
+        try {
+            const senderKey = bundle.stores.senderKey('s1')
+            const first = senderKeyRecord(group, '111')
+            await senderKey.upsertSenderKey(first)
+            await senderKey.upsertSenderKey(senderKeyRecord(group, '222'))
+            await senderKey.upsertSenderKeyDistribution({
+                groupId: group,
+                sender: first.sender,
+                keyId: 10,
+                timestampMs: 1
+            })
+            const members = [senderKeyKey(prefix, '111'), senderKeyKey(prefix, '222')]
+            const shared = [`${prefix}sk:grp:s1:${group}`, `${prefix}skd:s1:${group}`]
+
+            await nearExpiry(members)
+            const oneDelta = await commandsDuring(redis, () =>
+                senderKey.getDeviceSenderKey(group, first.sender)
+            )
+            assert.deepEqual(oneDelta, { getex: 1 })
+            await assertRenewed([members[0]])
+
+            await nearExpiry([...members, ...shared])
+            let list: Awaited<ReturnType<typeof senderKey.getGroupSenderKeyList>> | undefined
+            const listDelta = await commandsDuring(redis, async () => {
+                list = await senderKey.getGroupSenderKeyList(group)
+            })
+            assert.equal(list?.skList.length, 2)
+            assert.equal(list?.skDistribList.length, 1)
+            assert.deepEqual(listDelta, { smembers: 1, hgetall: 1, getex: 2, pexpire: 2 })
+            await assertRenewed([...members, ...shared])
+        } finally {
+            await cleanup(prefix)
+        }
+    })
+
+    it('without a TTL the reads stay plain and no key gains an expiry', async (t) => {
+        if (!redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+        const client = redis
+        const { prefix, bundle } = open(false, 'plain')
+        try {
+            const session = bundle.stores.session('s1')
+            const identity = bundle.stores.identity('s1')
+            const senderKey = bundle.stores.senderKey('s1')
+            const record = senderKeyRecord(group, '111')
+            const addresses = [makeAddress('111', 0), makeAddress('404', 0)]
+            await session.setSession(addresses[0], await makeSessionRecord(1))
+            await identity.setRemoteIdentity(addresses[0], new Uint8Array([1]))
+
+            const calls = (run: () => Promise<unknown>) => commandsDuring(client, run)
+            assert.deepEqual(await calls(() => session.getSession(addresses[0])), { get: 1 })
+            assert.deepEqual(await calls(() => session.getSessionsBatch(addresses)), { mget: 1 })
+            assert.deepEqual(await calls(() => session.hasSession(addresses[0])), { exists: 1 })
+            assert.deepEqual(await calls(() => session.hasSessions(addresses)), { exists: 2 })
+            assert.deepEqual(await calls(() => identity.getRemoteIdentity(addresses[0])), {
+                get: 1
+            })
+            assert.deepEqual(await calls(() => identity.getRemoteIdentities(addresses)), {
+                mget: 1
+            })
+            assert.deepEqual(await calls(() => senderKey.upsertSenderKey(record)), {
+                set: 1,
+                sadd: 1
+            })
+            assert.deepEqual(
+                await calls(() => senderKey.getDeviceSenderKey(group, record.sender)),
+                {
+                    get: 1
+                }
+            )
+            assert.deepEqual(await session.hasSessions(addresses), [true, false])
+
+            for (const key of await scanAll(client, `${prefix}*`)) {
+                assert.equal(await client.pttl(key), -1, `${key} gained an expiry`)
+            }
+        } finally {
+            await cleanup(prefix)
+        }
     })
 })

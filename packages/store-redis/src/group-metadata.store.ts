@@ -1,7 +1,6 @@
 import type { WaGroupMetadataSnapshot, WaGroupMetadataStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const DEFAULT_GROUP_METADATA_TTL_MS = 5 * 60 * 1000
@@ -74,10 +73,6 @@ export class WaGroupMetadataRedisStore extends BaseRedisStore implements WaGroup
     }
 
     public async clear(): Promise<void> {
-        const pattern = this.k('participants', this.sessionId, '*')
-        const keys = await scanKeys(this.redis, pattern)
-        if (keys.length > 0) {
-            await deleteKeysChunked(this.redis, keys)
-        }
+        await this.purge(this.k('participants', this.sessionId, '*'))
     }
 }

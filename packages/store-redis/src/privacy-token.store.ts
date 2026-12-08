@@ -1,7 +1,7 @@
 import type { WaPrivacyTokenStore, WaStoredPrivacyTokenRecord } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { scanKeys, toBytesOrNull, toRedisBuffer, toStringOrNull } from './helpers'
+import { toBytesOrNull, toRedisBuffer, toStringOrNull } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const BINARY_FIELDS = ['tc_token', 'nct_salt'] as const
@@ -82,14 +82,7 @@ export class WaPrivacyTokenRedisStore extends BaseRedisStore implements WaPrivac
     }
 
     public async clear(): Promise<void> {
-        const keys = await scanKeys(this.redis, this.k('privtoken', this.sessionId, '*'))
-        if (keys.length === 0) return
-
-        const pipeline = this.redis.pipeline()
-        for (const key of keys) {
-            pipeline.del(key)
-        }
-        await pipeline.exec()
+        await this.purge(this.k('privtoken', this.sessionId, '*'))
     }
 }
 

@@ -1,7 +1,14 @@
 import type { ChainableCommander, default as Redis } from 'ioredis'
 import type { Logger } from 'zapo-js'
 
-import { assertSafeKeyPrefix } from './helpers'
+import {
+    assertSafeKeyPrefix,
+    assertValidScanCount,
+    DEFAULT_SCAN_COUNT,
+    pipelineValues,
+    scanKeys,
+    unlinkKeys
+} from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 export abstract class BaseRedisStore {
@@ -14,6 +21,7 @@ export abstract class BaseRedisStore {
      * predates this and is managed independently in those subclasses.
      */
     protected readonly keyTtlMs: number | undefined
+    protected readonly scanCount: number
     protected readonly logger: Logger | undefined
 
     protected constructor(options: WaRedisStorageOptions) {
@@ -21,8 +29,10 @@ export abstract class BaseRedisStore {
         this.sessionId = options.sessionId
         this.keyPrefix = options.keyPrefix ?? ''
         this.keyTtlMs = options.ttlMs
+        this.scanCount = options.scanCount ?? DEFAULT_SCAN_COUNT
         this.logger = options.logger
         assertSafeKeyPrefix(this.keyPrefix)
+        assertValidScanCount(this.scanCount)
         if (
             this.keyTtlMs !== undefined &&
             (!Number.isSafeInteger(this.keyTtlMs) || this.keyTtlMs <= 0)
@@ -105,6 +115,60 @@ export abstract class BaseRedisStore {
             pipeline.pexpire(key, this.keyTtlMs)
         }
         await pipeline.exec()
+    }
+
+    /**
+     * Single-key read that slides the TTL in the same command (`GETEX ... PX`,
+     * Redis 6.2+). Plain `GET` when `ttlMs` is unset. String keys only.
+     */
+    protected getBufferWithTtl(key: string): Promise<Buffer | null> {
+        if (this.keyTtlMs === undefined) return this.redis.getBuffer(key)
+        return this.redis.getexBuffer(key, 'PX', this.keyTtlMs)
+    }
+
+    /**
+     * Batch of {@link getBufferWithTtl}: one pipeline of `GETEX` (one round trip)
+     * with a TTL, a single `MGET` without. String keys only.
+     */
+    protected async mgetBufferWithTtl(keys: readonly string[]): Promise<(Buffer | null)[]> {
+        if (this.keyTtlMs === undefined) return this.redis.mgetBuffer(...keys)
+        const pipeline = this.redis.pipeline()
+        for (const key of keys) {
+            pipeline.getexBuffer(key, 'PX', this.keyTtlMs)
+        }
+        return pipelineValues(await pipeline.exec()) as (Buffer | null)[]
+    }
+
+    /**
+     * Existence check that never transfers the value. With a TTL, `PEXPIRE` both
+     * answers (1 when the key exists) and slides the expiry; `EXISTS` otherwise.
+     */
+    protected async existsWithTtl(key: string): Promise<boolean> {
+        if (this.keyTtlMs === undefined) return (await this.redis.exists(key)) === 1
+        return (await this.redis.pexpire(key, this.keyTtlMs)) === 1
+    }
+
+    /** Batch of {@link existsWithTtl}: one pipeline, one round trip. */
+    protected async existsManyWithTtl(keys: readonly string[]): Promise<boolean[]> {
+        const pipeline = this.redis.pipeline()
+        for (const key of keys) {
+            if (this.keyTtlMs === undefined) pipeline.exists(key)
+            else pipeline.pexpire(key, this.keyTtlMs)
+        }
+        return pipelineValues(await pipeline.exec()).map((found) => found === 1)
+    }
+
+    /**
+     * Deletes `fixedKeys` plus every key `glob` yields that starts with one of
+     * `prefixes` (any match when omitted), in one `SCAN` pass.
+     */
+    protected async purge(
+        glob: string,
+        prefixes?: readonly string[],
+        fixedKeys: readonly string[] = []
+    ): Promise<void> {
+        const scanned = await scanKeys(this.redis, glob, this.scanCount, prefixes)
+        await unlinkKeys(this.redis, fixedKeys.length > 0 ? [...fixedKeys, ...scanned] : scanned)
     }
 
     public async destroy(): Promise<void> {

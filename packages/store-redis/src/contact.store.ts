@@ -2,7 +2,7 @@ import { isUserJid } from 'zapo-js'
 import type { WaContactStore, WaStoredContactRecord } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { scanKeys, toStringOrNull } from './helpers'
+import { toStringOrNull } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 function hashToRecord(data: Record<string, string>): WaStoredContactRecord {
@@ -134,15 +134,9 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
     }
 
     public async clear(): Promise<void> {
-        const contactKeys = await scanKeys(this.redis, this.k('contact', this.sessionId, '*'))
-        const phoneKeys = await scanKeys(this.redis, this.k('contact_pn', this.sessionId, '*'))
-        const all = [...contactKeys, ...phoneKeys]
-        if (all.length === 0) return
-
-        const pipeline = this.redis.pipeline()
-        for (const key of all) {
-            pipeline.del(key)
-        }
-        await pipeline.exec()
+        await this.purge(this.k('contact*', this.sessionId, '*'), [
+            this.k('contact', this.sessionId, ''),
+            this.k('contact_pn', this.sessionId, '')
+        ])
     }
 }

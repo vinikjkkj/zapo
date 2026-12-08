@@ -18,6 +18,11 @@ export interface WaRedisStorageOptions {
      */
     readonly ttlMs?: number
     /**
+     * `COUNT` hint of the `SCAN` calls behind `clear()`. Larger values mean fewer
+     * round trips per pass at a slightly longer main-thread slice each. Default 1000.
+     */
+    readonly scanCount?: number
+    /**
      * Logger passed through by `createRedisStore`. The factory binds
      * `{ scope: 'store', provider: 'redis' }` for Redis connection lifecycle
      * logs, then adds `{ domain: '<name>', sessionId }` on the child logger

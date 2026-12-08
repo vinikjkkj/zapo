@@ -34,36 +34,77 @@ export function assertSafeKeyPrefix(prefix: string): void {
     }
 }
 
-export async function scanKeys(redis: Redis, pattern: string): Promise<string[]> {
+export const DEFAULT_SCAN_COUNT = 1_000
+
+export function assertValidScanCount(count: number): void {
+    if (!Number.isSafeInteger(count) || count <= 0) {
+        throw new Error('store scanCount must be a positive integer')
+    }
+}
+
+/** Unwraps a pipeline `exec()`, rejecting on the first failed command. */
+export function pipelineValues(results: [Error | null, unknown][] | null): unknown[] {
+    if (!results) throw new Error('redis pipeline returned no results')
+    const values = new Array<unknown>(results.length)
+    for (let i = 0; i < results.length; i += 1) {
+        const [error, value] = results[i]
+        if (error) throw error
+        values[i] = value
+    }
+    return values
+}
+
+/**
+ * Full `SCAN` for `pattern`. `prefixes` keeps only keys starting with one of them: a glob
+ * wide enough to cover several key families also matches other sessions' keys.
+ */
+export async function scanKeys(
+    redis: Redis,
+    pattern: string,
+    count = DEFAULT_SCAN_COUNT,
+    prefixes?: readonly string[]
+): Promise<string[]> {
     const keys: string[] = []
     let cursor = '0'
     do {
-        const [nextCursor, batch] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 200)
+        const [nextCursor, batch] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', count)
         cursor = nextCursor
-        keys.push(...batch)
+        for (const key of batch) {
+            if (prefixes === undefined || startsWithAny(key, prefixes)) keys.push(key)
+        }
     } while (cursor !== '0')
     return keys
 }
 
-const DEFAULT_DELETE_CHUNK_SIZE = 500
+function startsWithAny(key: string, prefixes: readonly string[]): boolean {
+    for (const prefix of prefixes) {
+        if (key.startsWith(prefix)) return true
+    }
+    return false
+}
 
-export async function deleteKeysChunked(
-    redis: Redis,
-    keys: readonly string[],
-    chunkSize = DEFAULT_DELETE_CHUNK_SIZE
-): Promise<number> {
-    if (keys.length === 0) {
-        return 0
+const UNLINK_CHUNK_SIZE = 500
+// Caps the commands buffered per round trip for sessions with millions of keys.
+const UNLINK_CHUNKS_PER_PIPELINE = 20
+
+/**
+ * `UNLINK` in pipelined chunks of 500: the value is freed off the main thread, so a large
+ * set does not stall Redis the way `DEL` does.
+ */
+export async function unlinkKeys(redis: Redis, keys: readonly string[]): Promise<number> {
+    const waveSize = UNLINK_CHUNK_SIZE * UNLINK_CHUNKS_PER_PIPELINE
+    let removed = 0
+    for (let wave = 0; wave < keys.length; wave += waveSize) {
+        const waveEnd = Math.min(wave + waveSize, keys.length)
+        const pipeline = redis.pipeline()
+        for (let start = wave; start < waveEnd; start += UNLINK_CHUNK_SIZE) {
+            pipeline.unlink(...keys.slice(start, Math.min(start + UNLINK_CHUNK_SIZE, waveEnd)))
+        }
+        for (const count of pipelineValues(await pipeline.exec())) {
+            removed += Number(count)
+        }
     }
-    if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
-        throw new Error('delete keys chunkSize must be a positive safe integer')
-    }
-    let deleted = 0
-    for (let start = 0; start < keys.length; start += chunkSize) {
-        const end = Math.min(start + chunkSize, keys.length)
-        deleted += await redis.del(...keys.slice(start, end))
-    }
-    return deleted
+    return removed
 }
 
 export function toRedisBuffer(bytes: Uint8Array): Buffer {

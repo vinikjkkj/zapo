@@ -1,7 +1,6 @@
 import type { WaDeviceListSnapshot, WaDeviceListStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const DEFAULT_DEVICE_LIST_TTL_MS = 5 * 60 * 1000
@@ -98,16 +97,10 @@ export class WaDeviceListRedisStore extends BaseRedisStore implements WaDeviceLi
     }
 
     public async clear(): Promise<void> {
-        const patterns = [
-            this.k('devlist', this.sessionId, '*'),
-            this.k('devlistalt', this.sessionId, '*')
-        ]
-        for (const pattern of patterns) {
-            const keys = await scanKeys(this.redis, pattern)
-            if (keys.length > 0) {
-                await deleteKeysChunked(this.redis, keys)
-            }
-        }
+        await this.purge(this.k('devlist*', this.sessionId, '*'), [
+            this.k('devlist', this.sessionId, ''),
+            this.k('devlistalt', this.sessionId, '')
+        ])
     }
 }
 

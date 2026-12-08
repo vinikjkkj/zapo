@@ -1,7 +1,7 @@
 import type { WaMessageSecretEntry, WaMessageSecretStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys, toBytesOrNull, toRedisBuffer } from './helpers'
+import { toBytesOrNull, toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const DEFAULT_MESSAGE_SECRET_TTL_MS = 30 * 60 * 1000
@@ -100,10 +100,6 @@ export class WaMessageSecretRedisStore extends BaseRedisStore implements WaMessa
     }
 
     public async clear(): Promise<void> {
-        const pattern = this.k('msgsecret', this.sessionId, '*')
-        const keys = await scanKeys(this.redis, pattern)
-        if (keys.length > 0) {
-            await deleteKeysChunked(this.redis, keys)
-        }
+        await this.purge(this.k('msgsecret', this.sessionId, '*'))
     }
 }

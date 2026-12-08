@@ -2,7 +2,7 @@ import type { PreKeyRecord } from 'zapo-js/signal'
 import type { WaPreKeyStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, safeLimit, scanKeys, toRedisBuffer } from './helpers'
+import { safeLimit, toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const LUA_CONSUME_PREKEY = `
@@ -325,16 +325,11 @@ export class WaPreKeyRedisStore extends BaseRedisStore implements WaPreKeyStore 
     // ── Clear ─────────────────────────────────────────────────────────
 
     public async clear(): Promise<void> {
-        const patterns = [
+        // The glob covers the hash layout and the legacy `<id>:pub` / `<id>:priv` keys.
+        await this.purge(this.k('signal:pk', this.sessionId, '*'), undefined, [
             this.k('signal:pk:ids', this.sessionId),
             this.k('signal:pk:avail', this.sessionId)
-        ]
-        const scanPatterns = [this.k('signal:pk', this.sessionId, '*')]
-        const scannedKeys = await Promise.all(scanPatterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = [...patterns, ...scannedKeys.flat()]
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        ])
         const metaKey = this.k('signal:meta', this.sessionId)
         await this.redis.hmset(metaKey, {
             server_has_prekeys: '0',

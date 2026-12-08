@@ -8,7 +8,7 @@ import {
 import type { WaSessionStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys, toRedisBuffer } from './helpers'
+import { toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStore {
@@ -27,16 +27,11 @@ export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStor
             target.server,
             String(target.device)
         )
-        const exists = (await this.redis.exists(key)) === 1
-        if (exists) await this.refreshTtl([key])
-        return exists
+        return this.existsWithTtl(key)
     }
 
     public async hasSessions(addresses: readonly SignalAddress[]): Promise<readonly boolean[]> {
         if (addresses.length === 0) return []
-        // Single EXISTS with variadic keys: redis returns total matched count,
-        // so we need per-key results via MGET-on-existence pattern. Simplest:
-        // MGET the keys and treat null == missing.
         const keys = new Array<string>(addresses.length)
         for (let i = 0; i < addresses.length; i += 1) {
             const target = toSignalAddressParts(addresses[i])
@@ -48,9 +43,7 @@ export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStor
                 String(target.device)
             )
         }
-        const values = await this.redis.mget(...keys)
-        await this.refreshTtl(keys.filter((_key, i) => values[i] !== null))
-        return values.map((v) => v !== null)
+        return this.existsManyWithTtl(keys)
     }
 
     public async getSession(address: SignalAddress): Promise<SignalSessionRecord | null> {
@@ -62,9 +55,8 @@ export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStor
             target.server,
             String(target.device)
         )
-        const data = await this.redis.getBuffer(key)
+        const data = await this.getBufferWithTtl(key)
         if (!data) return null
-        await this.refreshTtl([key])
         return decodeSignalSessionRecord(new Uint8Array(data))
     }
 
@@ -83,9 +75,7 @@ export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStor
                 String(target.device)
             )
         }
-        // mgetBuffer: single MGET command server-side returning binary values.
-        const values = await this.redis.mgetBuffer(...keys)
-        await this.refreshTtl(keys.filter((_key, i) => values[i] !== null))
+        const values = await this.mgetBufferWithTtl(keys)
         return values.map((data) => {
             if (!data) return null
             return decodeSignalSessionRecord(new Uint8Array(data))
@@ -142,11 +132,6 @@ export class WaSessionRedisStore extends BaseRedisStore implements WaSessionStor
     // ── Clear ─────────────────────────────────────────────────────────
 
     public async clear(): Promise<void> {
-        const scanPatterns = [this.k('signal:sess', this.sessionId, '*')]
-        const scannedKeys = await Promise.all(scanPatterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = scannedKeys.flat()
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        await this.purge(this.k('signal:sess', this.sessionId, '*'))
     }
 }

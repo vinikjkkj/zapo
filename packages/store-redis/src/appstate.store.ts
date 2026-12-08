@@ -16,7 +16,6 @@ import type {
 import { BaseRedisStore } from './BaseRedisStore'
 import {
     bytesToHex,
-    deleteKeysChunked,
     hexToBytes,
     scanKeys,
     toBytesOrNull,
@@ -39,9 +38,9 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
         const idxSetPattern = this.k('appstate:idx:set', this.sessionId, '*')
 
         const [keyKeys, colKeys, idxSetKeys] = await Promise.all([
-            scanKeys(this.redis, keyPattern),
-            scanKeys(this.redis, colPattern),
-            scanKeys(this.redis, idxSetPattern)
+            scanKeys(this.redis, keyPattern, this.scanCount),
+            scanKeys(this.redis, colPattern, this.scanCount),
+            scanKeys(this.redis, idxSetPattern, this.scanCount)
         ])
 
         const keys: WaAppStateSyncKey[] = []
@@ -529,18 +528,15 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
     }
 
     public async clear(): Promise<void> {
-        const fixedKeys = [this.k('appstate:key:idx', this.sessionId)]
-        const scanPatterns = [
-            this.k('appstate:key', this.sessionId, '*'),
-            this.k('appstate:col', this.sessionId, '*'),
-            this.k('appstate:idx', this.sessionId, '*'),
-            this.k('appstate:idx:set', this.sessionId, '*')
-        ]
-
-        const scannedKeys = await Promise.all(scanPatterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = [...fixedKeys, ...scannedKeys.flat()]
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        await this.purge(
+            this.k('appstate:*', this.sessionId, '*'),
+            [
+                this.k('appstate:key', this.sessionId, ''),
+                this.k('appstate:col', this.sessionId, ''),
+                this.k('appstate:idx', this.sessionId, ''),
+                this.k('appstate:idx:set', this.sessionId, '')
+            ],
+            [this.k('appstate:key:idx', this.sessionId)]
+        )
     }
 }

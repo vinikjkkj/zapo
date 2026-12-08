@@ -2,13 +2,7 @@ import type { WaRetryOutboundMessageRecord, WaRetryOutboundState } from 'zapo-js
 import type { WaRetryStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import {
-    deleteKeysChunked,
-    scanKeys,
-    toBytesOrNull,
-    toRedisBuffer,
-    toStringOrNull
-} from './helpers'
+import { toBytesOrNull, toRedisBuffer, toStringOrNull } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 interface RetryRequesterStatusPayload {
@@ -264,16 +258,10 @@ export class WaRetryRedisStore extends BaseRedisStore implements WaRetryStore {
     }
 
     public async clear(): Promise<void> {
-        const outPattern = this.k('retry:out', this.sessionId, '*')
-        const inPattern = this.k('retry:in', this.sessionId, '*')
-        const [outKeys, inKeys] = await Promise.all([
-            scanKeys(this.redis, outPattern),
-            scanKeys(this.redis, inPattern)
+        await this.purge(this.k('retry:*', this.sessionId, '*'), [
+            this.k('retry:out', this.sessionId, ''),
+            this.k('retry:in', this.sessionId, '')
         ])
-        const allKeys = [...outKeys, ...inKeys]
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
     }
 
     private serializeRequesterStatusPayload(

@@ -34,6 +34,12 @@ export interface WaRedisStoreConfig {
      */
     readonly keyPrefix?: string
     /**
+     * `COUNT` hint for the `SCAN` passes that `clear()` runs over the keyspace
+     * (default 1000). Raise it on a large keyspace to cut the number of round
+     * trips; each call then walks more keys in one main-thread slice.
+     */
+    readonly scanCount?: number
+    /**
      * Override default TTLs (in ms) for the cache domains. Implemented as
      * Redis `EX`/`PEXPIRE` on each write, so expired entries are pruned by
      * Redis itself - no background cleanup needed.
@@ -120,7 +126,7 @@ function isRedis(value: Redis | RedisOptions): value is Redis {
  * under a single key namespace (controlled by `keyPrefix`).
  *
  * Cache domains use native Redis TTLs (`EX`/`PEXPIRE` on write); no
- * background cleanup job is needed.
+ * background cleanup job is needed. Requires Redis 6.2 or newer (`GETEX`, `UNLINK`).
  *
  * @example
  * ```ts
@@ -172,6 +178,7 @@ export function createRedisStore(config: WaRedisStoreConfig): WaRedisStoreResult
         sessionId,
         keyPrefix,
         ttlMs,
+        scanCount: config.scanCount,
         logger: baseLogger?.child({ domain, sessionId })
     })
 
