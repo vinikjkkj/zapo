@@ -17,6 +17,7 @@ export class WaPreKeyMemoryStore implements WaPreKeyStoreContract, WaPqPreKeySto
     private readonly preKeys: Map<number, PreKeyRecord>
     private readonly uploadedPreKeys: Set<number>
     private readonly kyberPreKeys: Map<number, KyberPreKeyRecord>
+    private readonly lastResortKyberPreKeys: Map<number, KyberPreKeyRecord>
     private serverHasPreKeys: boolean
     private nextPreKeyId: number
     private nextKyberPreKeyId: number
@@ -27,6 +28,7 @@ export class WaPreKeyMemoryStore implements WaPreKeyStoreContract, WaPqPreKeySto
         this.preKeys = new Map()
         this.uploadedPreKeys = new Set()
         this.kyberPreKeys = new Map()
+        this.lastResortKyberPreKeys = new Map()
         this.serverHasPreKeys = false
         this.nextPreKeyId = 1
         this.nextKyberPreKeyId = 1
@@ -135,37 +137,43 @@ export class WaPreKeyMemoryStore implements WaPreKeyStoreContract, WaPqPreKeySto
         return this.serverHasPreKeys
     }
 
+    /** Last-resort keys live outside the bounded one-time map so eviction never drops them. */
     public async putKyberPreKeys(records: readonly KyberPreKeyRecord[]): Promise<void> {
         for (const record of records) {
-            setBoundedMapEntry(this.kyberPreKeys, record.keyId, record, this.maxPreKeys)
+            if (record.lastResort === true) {
+                this.kyberPreKeys.delete(record.keyId)
+                this.lastResortKyberPreKeys.set(record.keyId, record)
+            } else {
+                this.lastResortKyberPreKeys.delete(record.keyId)
+                setBoundedMapEntry(this.kyberPreKeys, record.keyId, record, this.maxPreKeys)
+            }
         }
     }
 
     public async getKyberPreKeyById(keyId: number): Promise<KyberPreKeyRecord | null> {
-        return this.kyberPreKeys.get(keyId) ?? null
+        return this.kyberPreKeys.get(keyId) ?? this.lastResortKyberPreKeys.get(keyId) ?? null
     }
 
     public async consumeKyberPreKeyById(keyId: number): Promise<KyberPreKeyRecord | null> {
-        const record = this.kyberPreKeys.get(keyId) ?? null
-        if (!record) {
-            return null
-        }
-        if (record.lastResort !== true) {
+        const oneTime = this.kyberPreKeys.get(keyId)
+        if (oneTime) {
             this.kyberPreKeys.delete(keyId)
+            return oneTime
         }
-        return record
+        return this.lastResortKyberPreKeys.get(keyId) ?? null
     }
 
     public async removeKyberPreKeys(keyIds: readonly number[]): Promise<void> {
         for (let index = 0; index < keyIds.length; index += 1) {
             this.kyberPreKeys.delete(keyIds[index])
+            this.lastResortKyberPreKeys.delete(keyIds[index])
         }
     }
 
     public async getLatestKyberLastResortKey(): Promise<KyberPreKeyRecord | null> {
         let latest: KyberPreKeyRecord | null = null
-        for (const record of this.kyberPreKeys.values()) {
-            if (record.lastResort === true && (latest === null || record.keyId > latest.keyId)) {
+        for (const record of this.lastResortKyberPreKeys.values()) {
+            if (latest === null || record.keyId > latest.keyId) {
                 latest = record
             }
         }
@@ -193,6 +201,7 @@ export class WaPreKeyMemoryStore implements WaPreKeyStoreContract, WaPqPreKeySto
         this.preKeys.clear()
         this.uploadedPreKeys.clear()
         this.kyberPreKeys.clear()
+        this.lastResortKyberPreKeys.clear()
         this.serverHasPreKeys = false
         this.nextPreKeyId = 1
         this.nextKyberPreKeyId = 1

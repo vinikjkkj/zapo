@@ -43,6 +43,7 @@ import type { SignalMissingPreKeysSyncApi } from '@signal/api/SignalMissingPreKe
 import { generatePreKeyPair } from '@signal/registration/keygen'
 import {
     deleteSessionScopes,
+    findPqSessionAddress,
     SIGNAL_PQ_DISABLED,
     type SignalPqPolicy,
     toPqSessionAddress
@@ -885,6 +886,10 @@ export class WaRetryCoordinator {
         }
     }
 
+    /**
+     * Compares the base key of the session the resend encrypts with: the
+     * post-quantum twin for a direct resend that uses it, the classic one otherwise.
+     */
     private async applySessionBaseKeyPolicy(
         request: WaParsedRetryRequest,
         requesterJid: string,
@@ -894,7 +899,12 @@ export class WaRetryCoordinator {
         if (request.retryCount < 2) {
             return true
         }
-        const currentSession = await this.deps.sessionStore.getSession(requesterAddress)
+        const pqAddress = isGroupOrBroadcastJid(request.from)
+            ? null
+            : await findPqSessionAddress(this.deps.sessionStore, this.pqPolicy, requesterAddress)
+        const currentSession = await this.deps.sessionStore.getSession(
+            pqAddress ?? requesterAddress
+        )
         const sessionBaseKey = currentSession?.aliceBaseKey ?? null
         if (!sessionBaseKey) {
             return true

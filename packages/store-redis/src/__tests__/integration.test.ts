@@ -6,7 +6,7 @@ import type { WaAuthCredentials } from 'zapo-js/auth'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
-import { hasPqPreKeyStore } from 'zapo-js/store'
+import { hasPqPreKeyStore, type WaPqPreKeyStore } from 'zapo-js/store'
 
 import { escapeGlob, isUnknownCommandError } from '../helpers'
 import { createRedisStore, type WaRedisStoreResult } from '../index'
@@ -1690,7 +1690,80 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
 
         await preKey.clear()
     })
+
+    const refusedPipelines: ReadonlyArray<{
+        label: string
+        results: () => PipelineResults
+        error: RegExp
+    }> = [
+        {
+            label: 'a failed command',
+            results: () => [[new Error('OOM command not allowed when used memory'), null]],
+            error: /OOM/
+        },
+        { label: 'no results', results: () => null, error: /no results/ }
+    ]
+    const kyberWrites: ReadonlyArray<{
+        method: string
+        write: (preKey: WaPqPreKeyStore) => Promise<void>
+    }> = [
+        {
+            method: 'putKyberPreKeys',
+            write: (preKey) => preKey.putKyberPreKeys([kyberRecord(1, false), kyberRecord(2, true)])
+        },
+        { method: 'removeKyberPreKeys', write: (preKey) => preKey.removeKyberPreKeys([1, 2]) }
+    ]
+    for (const { label, results, error } of refusedPipelines) {
+        for (const { method, write } of kyberWrites) {
+            it(`signal: ${method} rejects when its pipeline reports ${label}`, async (t) => {
+                if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+                const preKey = store.stores.preKey(`kyber-refused-${Date.now()}`)
+                assert.ok(hasPqPreKeyStore(preKey))
+                stubPipelineResults(t, redis, results())
+
+                await assert.rejects(write(preKey), error)
+            })
+        }
+    }
+
+    it('signal: kyber prekey writes reject, and store nothing, when Redis refuses the commands', async (t) => {
+        if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const preKey = store.stores.preKey(`kyber-refused-real-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(1, false)])
+        failCommands(t, redis, (name) => {
+            if (name === 'hset') {
+                return new ReplyError("OOM command not allowed when used memory > 'maxmemory'.")
+            }
+            if (name === 'del') {
+                return new ReplyError("READONLY You can't write against a read only replica.")
+            }
+            return undefined
+        })
+
+        await assert.rejects(preKey.putKyberPreKeys([kyberRecord(2, false)]), /OOM/)
+        await assert.rejects(preKey.removeKyberPreKeys([1]), /READONLY/)
+
+        assert.equal(await preKey.getKyberPreKeyById(2), null)
+        assert.equal((await preKey.getKyberPreKeyById(1))?.keyId, 1)
+
+        await preKey.clear()
+    })
 })
+
+type PipelineResults = [Error | null, unknown][] | null
+
+/** Makes every pipeline `client` creates resolve `results` from `exec()`, sending nothing. */
+function stubPipelineResults(t: TestContext, client: Redis, results: PipelineResults): void {
+    const create = client.pipeline.bind(client)
+    t.mock.method(client, 'pipeline', () => {
+        const pipeline = create()
+        pipeline.exec = async () => results
+        return pipeline
+    })
+}
 
 function makeCredentials(): WaAuthCredentials {
     return {

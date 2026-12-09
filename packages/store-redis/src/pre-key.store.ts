@@ -2,7 +2,7 @@ import type { KyberPreKeyRecord, PreKeyRecord } from 'zapo-js/signal'
 import type { WaPqPreKeyStore, WaPreKeyStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { safeLimit, toRedisBuffer } from './helpers'
+import { pipelineValues, safeLimit, toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 /** Kyber pre-key ids are 3 bytes on the wire; the id counter wraps just before 2^24. */
@@ -379,7 +379,7 @@ export class WaPreKeyRedisStore extends BaseRedisStore implements WaPreKeyStore,
             }
         }
         this.touch(pipeline, touchedKeys)
-        await pipeline.exec()
+        pipelineValues(await pipeline.exec())
     }
 
     public async getKyberPreKeyById(keyId: number): Promise<KyberPreKeyRecord | null> {
@@ -418,7 +418,7 @@ export class WaPreKeyRedisStore extends BaseRedisStore implements WaPreKeyStore,
             pipeline.del(this.k('signal:kyberprekey', this.sessionId, String(keyId)))
             pipeline.zrem(lastResortKey, String(keyId))
         }
-        await pipeline.exec()
+        pipelineValues(await pipeline.exec())
     }
 
     public async getLatestKyberLastResortKey(): Promise<KyberPreKeyRecord | null> {

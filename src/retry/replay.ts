@@ -22,7 +22,7 @@ import type {
     WaRetryOutboundMessageRecord,
     WaRetryPlaintextReplayPayload
 } from '@retry/types'
-import { type SignalPqPolicy, toPqSessionAddress } from '@signal/session/pq-scope'
+import { findPqSessionAddress, type SignalPqPolicy } from '@signal/session/pq-scope'
 import type { SignalSessionResolver } from '@signal/session/resolver'
 import type { SignalProtocol } from '@signal/session/SignalProtocol'
 import type { SignalAddress } from '@signal/types'
@@ -176,11 +176,9 @@ export class WaRetryReplayService {
 
     private async findPqSessionAddress(address: SignalAddress): Promise<SignalAddress | null> {
         const { sessionStore, pqPolicy } = this.options
-        if (!sessionStore || !pqPolicy?.isOneToOneEnabled()) {
-            return null
-        }
-        const twin = toPqSessionAddress(address)
-        return twin && (await sessionStore.hasSession(twin)) ? twin : null
+        return sessionStore && pqPolicy
+            ? findPqSessionAddress(sessionStore, pqPolicy, address)
+            : null
     }
 
     private resolveSignedDeviceIdentity(context: string): Uint8Array | undefined {

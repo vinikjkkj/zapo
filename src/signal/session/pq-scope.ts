@@ -68,6 +68,22 @@ export function toClassicSessionAddress(address: SignalAddress): SignalAddress {
     return { user: address.user, server: WA_DEFAULTS.LID_SERVER, device: address.device }
 }
 
+/**
+ * The post-quantum twin a direct resend encrypts with: the 1:1 policy is on and
+ * the twin exists. `null` means the resend uses the classic session.
+ */
+export async function findPqSessionAddress(
+    store: Pick<WaSessionStore, 'hasSession'>,
+    policy: SignalPqPolicy,
+    address: SignalAddress
+): Promise<SignalAddress | null> {
+    if (!policy.isOneToOneEnabled()) {
+        return null
+    }
+    const twin = toPqSessionAddress(address)
+    return twin && (await store.hasSession(twin)) ? twin : null
+}
+
 /** Deletes the classic session and its post-quantum twin, if any. */
 export async function deleteSessionScopes(
     store: Pick<WaSessionStore, 'deleteSession'>,
