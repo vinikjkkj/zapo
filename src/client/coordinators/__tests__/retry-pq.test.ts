@@ -59,25 +59,66 @@ interface Calls {
     readonly deleted: string[]
     readonly established: { address: SignalAddress; bundle: SignalPreKeyBundle }[]
     readonly missingFetchOptions: unknown[]
+    readonly encryptedFor: string[]
+    readonly resentTo: string[]
+}
+
+const OUTBOUND_TO = '551100000000@lid'
+
+function buildOutbound(): WaRetryOutboundMessageRecord {
+    const now = Date.now()
+    return {
+        messageId: 'msg-1',
+        toJid: OUTBOUND_TO,
+        replayMode: 'plaintext',
+        replayPayload: encodeRetryReplayPayload({
+            mode: 'plaintext',
+            to: OUTBOUND_TO,
+            type: 'text',
+            plaintext: new Uint8Array([1, 2, 3])
+        }),
+        state: 'pending',
+        updatedAtMs: now,
+        expiresAtMs: now + 60_000
+    }
 }
 
 function buildCoordinator(
     policy: SignalPqPolicy | undefined,
     options: {
         readonly failPqEstablish?: boolean
+        readonly failPqDelete?: boolean
+        /** Session address servers (`lid`, `lid_pq`) that already exist for the requester. */
+        readonly existingSessions?: readonly string[]
     } = {}
 ) {
-    const calls: Calls = { deleted: [], established: [], missingFetchOptions: [] }
+    const calls: Calls = {
+        deleted: [],
+        established: [],
+        missingFetchOptions: [],
+        encryptedFor: [],
+        resentTo: []
+    }
+    const sessions = new Set(options.existingSessions ?? [])
     const key = (address: SignalAddress) => `${address.user}|${address.server}|${address.device}`
     const coordinator = new WaRetryCoordinator({
         logger: createNoopLogger(),
-        retryStore: { getTtlMs: () => 60_000 } as unknown as WaRetryStore,
+        retryStore: {
+            getTtlMs: () => 60_000,
+            getOutboundMessage: async () => buildOutbound(),
+            getOutboundRequesterStatus: async () => ({ eligible: true, delivered: false })
+        } as unknown as WaRetryStore,
         signalStore: {} as never,
         preKeyStore: {} as never,
         sessionStore: {
             getSession: async () => null,
+            hasSession: async (address: SignalAddress) => sessions.has(address.server ?? ''),
             deleteSession: async (address: SignalAddress) => {
+                if (options.failPqDelete && address.server === 'lid_pq') {
+                    throw new Error('store failure')
+                }
                 calls.deleted.push(key(address))
+                sessions.delete(address.server ?? '')
             }
         } as never,
         senderKeyStore: {} as never,
@@ -87,13 +128,18 @@ function buildCoordinator(
                 bundle: SignalPreKeyBundle
             ) => {
                 if (options.failPqEstablish && address.server === 'lid_pq') {
-                    throw new Error('pq failure')
+                    throw new Error('signal pqxdh pre-key signature invalid')
                 }
                 calls.established.push({ address, bundle })
+                sessions.add(address.server ?? '')
                 return {}
+            },
+            encryptMessage: async (address: SignalAddress) => {
+                calls.encryptedFor.push(address.server ?? '')
+                return { type: 'msg' as const, ciphertext: new Uint8Array([1]) }
             }
         } as never,
-        sessionResolver: {} as never,
+        sessionResolver: { ensureSession: async () => undefined } as never,
         signalDeviceSync: {} as never,
         signalMissingPreKeysSync: {
             fetchMissingPreKeys: async (_targets: unknown, _timeout: unknown, opts: unknown) => {
@@ -101,7 +147,11 @@ function buildCoordinator(
                 return []
             }
         } as never,
-        messageClient: {} as never,
+        messageClient: {
+            sendEncrypted: async (params: { readonly to: string }) => {
+                calls.resentTo.push(params.to)
+            }
+        } as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () => null,
         ...(policy ? { pqPolicy: policy } : {})
@@ -113,6 +163,7 @@ function buildCoordinator(
             requesterAddress: SignalAddress,
             requesterNormalizedDeviceJid: string
         ) => Promise<boolean>
+        processRetryRequest: (request: WaParsedRetryRequest) => Promise<void>
     }
     const run = (request: WaParsedRetryRequest, requesterJid: string) => {
         const parsed = parseJidFull(requesterJid)
@@ -123,7 +174,9 @@ function buildCoordinator(
             parsed.normalizedJid
         )
     }
-    return { calls, run }
+    const resend = (request: WaParsedRetryRequest) => internals.processRetryRequest(request)
+    const hasSession = (server: string) => sessions.has(server)
+    return { calls, run, resend, hasSession }
 }
 
 test('a retry bundle with a Kyber key rebuilds the post-quantum session', async () => {
@@ -161,12 +214,81 @@ test('refetching missing keys for a retry marks the request post-quantum capable
     assert.deepEqual(off.calls.missingFetchOptions, [{ pqSupport: false }])
 })
 
-test('a failing post-quantum rebuild keeps the classic retry session', async () => {
+const STALE_SESSIONS = ['lid', 'lid_pq'] as const
+
+test('a rejected Kyber key refuses the retry and keeps the classic session', async () => {
     const { calls, run } = buildCoordinator(ON, { failPqEstablish: true })
 
-    assert.equal(await run(bundleRequest(LID_REQUESTER), LID_REQUESTER), true)
+    assert.equal(await run(bundleRequest(LID_REQUESTER), LID_REQUESTER), false)
 
     assert.equal(calls.established.length, 1)
+    assert.equal(calls.established[0].address.server, 'lid')
+})
+
+test('a retry bundle with an invalid Kyber signature produces no resend', async () => {
+    const { calls, resend, hasSession } = buildCoordinator(ON, {
+        failPqEstablish: true,
+        existingSessions: STALE_SESSIONS
+    })
+
+    await resend(bundleRequest(LID_REQUESTER))
+
+    assert.deepEqual(calls.resentTo, [])
+    assert.deepEqual(calls.encryptedFor, [])
+    assert.equal(hasSession('lid_pq'), false)
+})
+
+test('a failed deletion of the stale post-quantum session refuses the retry', async () => {
+    const refused = buildCoordinator(ON, { failPqDelete: true })
+    assert.equal(await refused.run(bundleRequest(LID_REQUESTER), LID_REQUESTER), false)
+    assert.deepEqual(
+        refused.calls.established.map((entry) => entry.address.server),
+        ['lid']
+    )
+
+    const { calls, resend, hasSession } = buildCoordinator(ON, {
+        failPqDelete: true,
+        existingSessions: STALE_SESSIONS
+    })
+    await resend(bundleRequest(LID_REQUESTER))
+
+    assert.equal(hasSession('lid_pq'), true)
+    assert.deepEqual(calls.resentTo, [])
+    assert.deepEqual(calls.encryptedFor, [])
+})
+
+test('a valid Kyber retry bundle resends through the rebuilt post-quantum session', async () => {
+    const { calls, resend } = buildCoordinator(ON, { existingSessions: STALE_SESSIONS })
+
+    await resend(bundleRequest(LID_REQUESTER))
+
+    assert.deepEqual(calls.resentTo, [LID_REQUESTER])
+    assert.deepEqual(calls.encryptedFor, ['lid_pq'])
+})
+
+test('a retry bundle without a Kyber key resends on the classic session', async () => {
+    const { calls, resend, hasSession } = buildCoordinator(ON, {
+        existingSessions: STALE_SESSIONS
+    })
+
+    await resend(bundleRequest(LID_REQUESTER, {}, false))
+
+    assert.deepEqual(calls.resentTo, [LID_REQUESTER])
+    assert.deepEqual(calls.encryptedFor, ['lid'])
+    assert.equal(hasSession('lid_pq'), false)
+})
+
+test('a failed deletion of the stale post-quantum session refuses a retry without a Kyber key', async () => {
+    const { calls, resend, hasSession } = buildCoordinator(ON, {
+        failPqDelete: true,
+        existingSessions: STALE_SESSIONS
+    })
+
+    await resend(bundleRequest(LID_REQUESTER, {}, false))
+
+    assert.equal(hasSession('lid_pq'), true)
+    assert.deepEqual(calls.resentTo, [])
+    assert.deepEqual(calls.encryptedFor, [])
 })
 
 test('the retry leaves post-quantum sessions alone off policy, off LID and in groups', async () => {

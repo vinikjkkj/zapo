@@ -6,12 +6,7 @@ import { StoreLock } from '@infra/perf/StoreLock'
 import { signalAddressKey } from '@protocol/jid'
 import { MAX_PREV_SESSIONS } from '@signal/constants'
 import { encodeSignalSessionSnapshot } from '@signal/session/encoding'
-import {
-    isPqSessionAddress,
-    SIGNAL_PQ_DISABLED,
-    type SignalPqPolicy,
-    toClassicSessionAddress
-} from '@signal/session/pq-scope'
+import { isPqSessionAddress, toClassicSessionAddress } from '@signal/session/pq-scope'
 import {
     decryptMsg,
     decryptMsgFromSession,
@@ -77,17 +72,11 @@ export class SignalProtocol {
     private readonly stores: SignalProtocolStores
     private readonly logger: Logger
     private readonly sessionMutationLock: StoreLock
-    private readonly pqPolicy: SignalPqPolicy
 
-    public constructor(
-        stores: SignalProtocolStores,
-        logger: Logger = new ConsoleLogger('info'),
-        pqPolicy: SignalPqPolicy = SIGNAL_PQ_DISABLED
-    ) {
+    public constructor(stores: SignalProtocolStores, logger: Logger = new ConsoleLogger('info')) {
         this.stores = stores
         this.logger = logger
         this.sessionMutationLock = new StoreLock()
-        this.pqPolicy = pqPolicy
     }
 
     /**
@@ -355,7 +344,6 @@ export class SignalProtocol {
                 readonly baseKey: Uint8Array | null
             }>(requests.length)
 
-            const pq = this.pqPolicy.isOneToOneEnabled()
             for (let index = 0; index < requests.length; index += 1) {
                 const request = requests[index]
                 const address = request.address
@@ -371,7 +359,7 @@ export class SignalProtocol {
                     throw new Error('identity mismatch')
                 }
 
-                const [updatedSession, encrypted] = encryptMsg(session, request.plaintext, pq)
+                const [updatedSession, encrypted] = encryptMsg(session, request.plaintext)
                 latestSessionByAddress.set(addressKey, updatedSession)
                 sessionUpdatesByAddress.set(addressKey, {
                     address,

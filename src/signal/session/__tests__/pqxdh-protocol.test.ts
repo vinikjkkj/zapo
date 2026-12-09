@@ -4,7 +4,7 @@ import test from 'node:test'
 import { X25519 } from '@crypto'
 import { isMlKemSupported } from '@crypto/kem/MlKem'
 import { createNoopLogger } from '@infra/log/types'
-import { SIGNAL_PQXDH_VERSION, SIGNAL_VERSION } from '@signal/constants'
+import { SIGNAL_PQXDH_VERSION } from '@signal/constants'
 import {
     generateKyberPreKey,
     generatePreKeyPair,
@@ -12,6 +12,7 @@ import {
     generateSignedPreKey
 } from '@signal/registration/keygen'
 import { type SignalPqPolicy, toPqSessionAddress } from '@signal/session/pq-scope'
+import { createSignalSessionResolver } from '@signal/session/resolver'
 import { SignalProtocol } from '@signal/session/SignalProtocol'
 import { deserializePkMsg } from '@signal/session/SignalSerializer'
 import type { SignalAddress, SignalPreKeyBundle } from '@signal/types'
@@ -22,14 +23,6 @@ import { WaSignalMemoryStore } from '@store/memory/signal.store'
 import { TEXT_ENCODER, uint8Equal } from '@util/bytes'
 
 const skip = !isMlKemSupported()
-const PQ_ON: SignalPqPolicy = {
-    isKeyUploadEnabled: () => true,
-    isOneToOneEnabled: () => true
-}
-const PQ_OFF: SignalPqPolicy = {
-    isKeyUploadEnabled: () => false,
-    isOneToOneEnabled: () => false
-}
 
 const ALICE: SignalAddress = { user: '5511000000001', server: 'lid', device: 0 }
 const BOB: SignalAddress = { user: '5511000000002', server: 'lid', device: 0 }
@@ -45,7 +38,7 @@ function newStores() {
     }
 }
 
-async function buildParties(policy: SignalPqPolicy = PQ_ON) {
+async function buildParties() {
     const aliceStores = newStores()
     const bobStores = newStores()
     const [aliceRegistration, bobRegistration] = await Promise.all([
@@ -83,8 +76,8 @@ async function buildParties(policy: SignalPqPolicy = PQ_ON) {
         bobRegistration,
         bobKyber,
         bundle,
-        alice: new SignalProtocol(aliceStores, createNoopLogger(), policy),
-        bob: new SignalProtocol(bobStores, createNoopLogger(), PQ_ON)
+        alice: new SignalProtocol(aliceStores, createNoopLogger()),
+        bob: new SignalProtocol(bobStores, createNoopLogger())
     }
 }
 
@@ -165,17 +158,48 @@ test('a classic address ignores the Kyber key in the bundle', { skip }, async ()
 })
 
 test(
-    'with the policy off a post-quantum session writes version 3 and no Kyber fields',
+    'a post-quantum session keeps writing v4 and the Kyber fields after the 1:1 policy turns off',
     { skip },
     async () => {
-        const { alice, bundle } = await buildParties(PQ_OFF)
-        await alice.establishOutgoingSession(BOB_PQ, bundle)
+        const { alice, bob, bundle, aliceStores, bobKyber } = await buildParties()
+        let enabled = true
+        const policy: SignalPqPolicy = {
+            isKeyUploadEnabled: () => enabled,
+            isOneToOneEnabled: () => enabled
+        }
+        const resolver = createSignalSessionResolver({
+            signalProtocol: alice,
+            sessionStore: aliceStores.session,
+            identityStore: aliceStores.identity,
+            signalIdentitySync: { syncIdentityKeys: async () => undefined } as never,
+            signalSessionSync: {
+                fetchKeyBundles: async (targets: readonly { readonly jid: string }[]) =>
+                    targets.map((target) => ({ jid: target.jid, bundle }))
+            } as never,
+            logger: createNoopLogger(),
+            pqPolicy: policy
+        })
+        const [target] = await resolver.ensureSessionsBatch(
+            [`${BOB.user}@${BOB.server}`],
+            undefined,
+            { oneToOne: true }
+        )
+        assert.deepEqual(target.address, BOB_PQ)
 
-        const encrypted = await alice.encryptMessage(BOB_PQ, TEXT_ENCODER.encode('quiet'))
+        enabled = false
+        const plaintext = TEXT_ENCODER.encode('still post-quantum')
+        const [encrypted] = await alice.encryptMessagesBatch(
+            [{ address: target.address, plaintext }],
+            [{ address: target.address, session: target.session }]
+        )
 
-        assert.equal(encrypted.ciphertext[0] >>> 4, SIGNAL_VERSION)
+        assert.equal(encrypted.type, 'pkmsg')
+        assert.equal(encrypted.ciphertext[0], 0x44)
         const parsed = deserializePkMsg(encrypted.ciphertext)
-        assert.equal(parsed.kemCiphertext, null)
+        assert.equal(parsed.localKyberPreKeyId, bobKyber.keyId)
+        assert.equal(parsed.kemCiphertext?.length, 1568)
+        const decrypted = await bob.decryptMessage(ALICE_PQ, encrypted)
+        assert.ok(uint8Equal(decrypted, plaintext))
     }
 )
 
@@ -293,8 +317,8 @@ test('a state holding Kyber keys still receives classic messages on any runtime'
             lastResort: true
         }
     ])
-    const alice = new SignalProtocol(aliceStores, createNoopLogger(), PQ_OFF)
-    const bob = new SignalProtocol(bobStores, createNoopLogger(), PQ_OFF)
+    const alice = new SignalProtocol(aliceStores, createNoopLogger())
+    const bob = new SignalProtocol(bobStores, createNoopLogger())
 
     await alice.establishOutgoingSession(BOB, {
         regId: bobRegistration.registrationId,
@@ -373,8 +397,8 @@ test('a failed session write keeps the classic one-time key for the redelivery',
     const bobOneTime = await generatePreKeyPair(9)
     await bobStores.signal.setSignedPreKey(bobSigned)
     await bobStores.preKey.putPreKey(bobOneTime)
-    const alice = new SignalProtocol(aliceStores, createNoopLogger(), PQ_OFF)
-    const bob = new SignalProtocol(bobStores, createNoopLogger(), PQ_OFF)
+    const alice = new SignalProtocol(aliceStores, createNoopLogger())
+    const bob = new SignalProtocol(bobStores, createNoopLogger())
     await alice.establishOutgoingSession(BOB, {
         regId: bobRegistration.registrationId,
         identity: bobRegistration.identityKeyPair.pubKey,

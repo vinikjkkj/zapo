@@ -40,7 +40,7 @@ test(
     async () => {
         const { session, kemCiphertext, kyberPreKeyId } = await buildPqSession()
 
-        const [, out] = encryptMsg(session, TEXT_ENCODER.encode('hi'), true)
+        const [, out] = encryptMsg(session, TEXT_ENCODER.encode('hi'))
         assert.equal(out.type, 'pkmsg')
         assert.equal(out.ciphertext[0] >>> 4, 4)
 
@@ -78,7 +78,7 @@ test('a classic session still emits a v3 pre-key message with no kyber', { skip 
         toSerializedKeyPair(aliceBase)
     )
 
-    const [, out] = encryptMsg(session, TEXT_ENCODER.encode('hi'), true)
+    const [, out] = encryptMsg(session, TEXT_ENCODER.encode('hi'))
     assert.equal(out.ciphertext[0] >>> 4, 3)
 
     const parsed = deserializePkMsg(out.ciphertext)
@@ -87,17 +87,28 @@ test('a classic session still emits a v3 pre-key message with no kyber', { skip 
 })
 
 test(
-    'without the pq flag a PQXDH session writes a v3 message with no kyber fields',
+    'a PQXDH session keeps writing v4 and the kyber fields while the pre-key message is pending',
     { skip },
     async () => {
-        const { session } = await buildPqSession()
+        const { session, kemCiphertext, kyberPreKeyId } = await buildPqSession()
 
-        const [, out] = encryptMsg(session, TEXT_ENCODER.encode('hi'))
-        assert.equal(out.type, 'pkmsg')
-        assert.equal(out.ciphertext[0], 0x33)
+        const [afterFirst] = encryptMsg(session, TEXT_ENCODER.encode('one'))
+        const [, second] = encryptMsg(afterFirst, TEXT_ENCODER.encode('two'))
 
-        const parsed = deserializePkMsg(out.ciphertext)
-        assert.equal(parsed.localKyberPreKeyId, null)
-        assert.equal(parsed.kemCiphertext, null)
+        assert.equal(second.type, 'pkmsg')
+        assert.equal(second.ciphertext[0], 0x44)
+        const parsed = deserializePkMsg(second.ciphertext)
+        assert.equal(parsed.localKyberPreKeyId, kyberPreKeyId)
+        assert.ok(parsed.kemCiphertext)
+        assert.ok(uint8Equal(parsed.kemCiphertext, kemCiphertext))
     }
 )
+
+test('a PQXDH session past the pre-key exchange writes a v4 plain message', { skip }, async () => {
+    const { session } = await buildPqSession()
+
+    const [, out] = encryptMsg({ ...session, initialExchangeInfo: null }, TEXT_ENCODER.encode('hi'))
+
+    assert.equal(out.type, 'msg')
+    assert.equal(out.ciphertext[0], 0x44)
+})

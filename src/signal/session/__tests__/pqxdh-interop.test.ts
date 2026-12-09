@@ -9,7 +9,7 @@ import { createNoopLogger } from '@infra/log/types'
 import { proto } from '@proto'
 import { createLegacyPreKeyStore } from '@signal/__tests__/_legacy-pre-key-store'
 import { SIGNAL_PQXDH_VERSION } from '@signal/constants'
-import { SIGNAL_PQ_DISABLED, toPqSessionAddress } from '@signal/session/pq-scope'
+import { toPqSessionAddress } from '@signal/session/pq-scope'
 import { SignalProtocol } from '@signal/session/SignalProtocol'
 import { deserializePkMsg } from '@signal/session/SignalSerializer'
 import type { SignalAddress, SignalPreKeyBundle } from '@signal/types'
@@ -117,7 +117,7 @@ async function buildBob(options: { readonly withKyberKey?: boolean } = {}) {
             }
         ])
     }
-    return { stores, protocol: new SignalProtocol(stores, createNoopLogger(), SIGNAL_PQ_DISABLED) }
+    return { stores, protocol: new SignalProtocol(stores, createNoopLogger()) }
 }
 
 test(
@@ -311,10 +311,7 @@ test(
             registrationId: alice.registrationId,
             identityKeyPair: await X25519.generateKeyPair()
         })
-        const aliceProtocol = new SignalProtocol(aliceStores, createNoopLogger(), {
-            isKeyUploadEnabled: () => true,
-            isOneToOneEnabled: () => true
-        })
+        const aliceProtocol = new SignalProtocol(aliceStores, createNoopLogger())
         const bundle: SignalPreKeyBundle = {
             regId: bob.registrationId,
             identity: toRawPubKey(hexToBytes(bob.identityPublicKey33Hex)),
@@ -389,7 +386,7 @@ test(
                 privKey: hexToBytes(bob.oneTimePreKey.privateKeyHex)
             }
         })
-        const protocol = new SignalProtocol(stores, createNoopLogger(), SIGNAL_PQ_DISABLED)
+        const protocol = new SignalProtocol(stores, createNoopLogger())
 
         await assert.rejects(
             () =>

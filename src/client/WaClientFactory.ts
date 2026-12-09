@@ -579,8 +579,7 @@ export function buildWaClientDependencies(input: {
             session: sessionStore.session,
             identity: sessionStore.identity
         },
-        logger,
-        pqPolicy
+        logger
     )
     const signalSystemQuery: WaClientBuildRuntime['query'] = (node, timeoutMs) =>
         runtime.query(node, timeoutMs, { useSystemId: true })

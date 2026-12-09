@@ -796,7 +796,15 @@ export class WaRetryCoordinator {
                 },
                 { reuseExisting: true }
             )
-            await this.refreshPqSessionFromRetryBundle(request, requesterAddress, requestLogger)
+            if (
+                !(await this.refreshPqSessionFromRetryBundle(
+                    request,
+                    requesterAddress,
+                    requestLogger
+                ))
+            ) {
+                return false
+            }
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
@@ -836,25 +844,26 @@ export class WaRetryCoordinator {
     /**
      * A 1:1 retry bundle resets the post-quantum session: the old one is
      * dropped and, when the bundle offers a Kyber key, a fresh one is built.
-     * Failures keep the classic session that was just rebuilt.
+     * Returns `false` when the refresh failed, so the resend uses neither a
+     * stale post-quantum session nor the classic one in place of a rejected Kyber key.
      */
     private async refreshPqSessionFromRetryBundle(
         request: WaParsedRetryRequest,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requestLogger: Logger
-    ): Promise<void> {
+    ): Promise<boolean> {
         const bundle = request.keyBundle
         const pqAddress =
             bundle && this.pqPolicy.isOneToOneEnabled() && !isGroupOrBroadcastJid(request.from)
                 ? toPqSessionAddress(requesterAddress)
                 : null
         if (!bundle || !pqAddress) {
-            return
+            return true
         }
         try {
             await this.deps.sessionStore.deleteSession(pqAddress)
             if (!bundle.kyberKey || !bundle.key) {
-                return
+                return true
             }
             await this.deps.signalProtocol.establishOutgoingSession(pqAddress, {
                 regId: request.regId,
@@ -867,10 +876,12 @@ export class WaRetryCoordinator {
                 oneTimeKey: { id: bundle.key.id, publicKey: bundle.key.publicKey },
                 kyberKey: bundle.kyberKey
             })
+            return true
         } catch (error) {
             requestLogger.warn('retry request pq session rebuild failed', {
                 message: toError(error).message
             })
+            return false
         }
     }
 

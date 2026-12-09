@@ -97,10 +97,7 @@ export interface SignalSessionSnapshot {
     readonly initialExchangeInfo: SignalInitialExchangeInfo | null
     readonly prevSendChainHighestIndex: number
     readonly aliceBaseKey: Uint8Array | null
-    /**
-     * Signal session format version, written into the message version byte
-     * while post-quantum 1:1 is on. 3 (classic) when absent; 4 for a PQXDH session.
-     */
+    /** Message version byte this session writes: 3 (classic) when absent, 4 for PQXDH. */
     readonly version?: number
 }
 

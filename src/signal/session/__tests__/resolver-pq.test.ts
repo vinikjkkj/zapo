@@ -93,7 +93,7 @@ async function buildHarness(policy: SignalPqPolicy) {
         }
     }
     const logger = createNoopLogger()
-    const signalProtocol = new SignalProtocol(stores, logger, policy)
+    const signalProtocol = new SignalProtocol(stores, logger)
     const resolver = createSignalSessionResolver({
         signalProtocol,
         sessionStore: stores.session,

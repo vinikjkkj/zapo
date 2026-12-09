@@ -162,14 +162,13 @@ function deriveMsgKeyFromChainKey(
 }
 
 /**
- * Encrypts one message on `session`. `pq` lets a post-quantum session write its
- * own version byte and the Kyber fields of the first pre-key message; without
- * it the output is classic v3 whatever the session derived.
+ * Encrypts one message on `session`. The version byte and the Kyber fields of a
+ * pending pre-key message follow the session, which fixed its key derivation at
+ * creation, never the current 1:1 policy.
  */
 export function encryptMsg(
     session: SignalSessionRecord,
-    plaintext: Uint8Array,
-    pq = false
+    plaintext: Uint8Array
 ): readonly [SignalSessionRecord, { type: 'msg' | 'pkmsg'; ciphertext: Uint8Array }] {
     const { nextChainKey, messageKey } = deriveMsgKey(
         session.sendChain.nextMsgIndex,
@@ -183,7 +182,7 @@ export function encryptMsg(
         previousCounter: session.prevSendChainHighestIndex,
         ciphertext
     }).finish()
-    const version = pq ? (session.version ?? SIGNAL_VERSION) : SIGNAL_VERSION
+    const version = session.version ?? SIGNAL_VERSION
     const versionedLength = 1 + signalPayload.length
     const signalMessage = new Uint8Array(versionedLength + SIGNAL_MAC_SIZE)
     signalMessage[0] = ((version << 4) | version) & 0xff
@@ -205,7 +204,7 @@ export function encryptMsg(
             baseKey: session.initialExchangeInfo.localOneTimePubKey,
             identityKey: session.local.pubKey,
             message: signalMessage,
-            ...(pq && typeof session.initialExchangeInfo.kyberPreKeyId === 'number'
+            ...(typeof session.initialExchangeInfo.kyberPreKeyId === 'number'
                 ? {
                       kyberPreKeyId: session.initialExchangeInfo.kyberPreKeyId,
                       kyberCiphertext: session.initialExchangeInfo.kemCiphertext ?? undefined
