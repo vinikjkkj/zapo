@@ -1,8 +1,8 @@
 import { setBoundedMapEntry } from '../collections.js'
 import { isLogLevelEnabled, type Logger } from '../logger.js'
 import { H264Depacketizer } from '../media/h264.js'
-import { type RtpHeader, WA_RTP_EXTENSION_PROFILE } from '../media/rtp.js'
-import type { InboundVideoFrame } from '../types.js'
+import { findRtpExtensionElement, type RtpHeader } from '../media/rtp.js'
+import type { InboundVideoFrame, VideoRotation } from '../types.js'
 
 /** Reassembly buffers kept per inbound video SSRC, at least; the oldest is dropped on overflow. */
 export const MAX_H264_DEPACKETIZERS = 8
@@ -10,38 +10,23 @@ export const MAX_H264_DEPACKETIZERS = 8
 /** Shortest gap between two key frame requests while no key frame has arrived. */
 const KEY_FRAME_REQUEST_INTERVAL_MS = 300
 
-/**
- * Rotation (0..3) the peer stamps in the low two bits of its id3 frame-info element
- * (one-byte RFC 8285 elements), or null when the packet carries none.
- */
-export function videoRotation(
-    header: Pick<RtpHeader, 'extension' | 'extensionProfile' | 'extensionData'>
-): number | null {
-    const data = header.extensionData
-    if (!header.extension || !data) return null
-    if (
-        header.extensionProfile !== WA_RTP_EXTENSION_PROFILE &&
-        header.extensionProfile !== 0xbede
-    ) {
-        return null
-    }
-    for (let offset = 0; offset < data.length; ) {
-        const head = data[offset]
-        if (head === 0) {
-            offset++
-            continue
-        }
-        const id = head >> 4
-        if (id === 15) return null
-        if (id === 3) return offset + 1 < data.length ? data[offset + 1] & 3 : null
-        offset += 2 + (head & 0x0f)
-    }
-    return null
+/** Id of the frame-info extension element; the sender's rotation rides in its first byte. */
+const FRAME_INFO_ELEMENT_ID = 3
+
+/** The bits of that byte that carry the rotation. */
+const FRAME_INFO_ROTATION_MASK = 0x03
+
+/** The rotation a packet's frame-info element carries, or null when it has none. */
+export function videoRotation(header: RtpHeader): VideoRotation | null {
+    const at = findRtpExtensionElement(header, FRAME_INFO_ELEMENT_ID)
+    if (at < 0) return null
+    return (header.extensionData[at] & FRAME_INFO_ROTATION_MASK) as VideoRotation
 }
 
-/** Reassembly and key frame requests of one inbound video SSRC; a request names one stream. */
+/** Reassembly, rotation and key frame requests of one inbound video SSRC. */
 interface InboundVideoStream {
     readonly depacketizer: H264Depacketizer
+    rotation: VideoRotation | null
     keyFrameReceived: boolean
     lastKeyFrameRequestAt: number
 }
@@ -76,6 +61,7 @@ export class WaInboundVideo {
         if (!stream) {
             stream = {
                 depacketizer: new H264Depacketizer(),
+                rotation: null,
                 keyFrameReceived: false,
                 lastKeyFrameRequestAt: 0
             }
@@ -87,6 +73,9 @@ export class WaInboundVideo {
                 (_ssrc, evicted) => evicted.depacketizer.reset()
             )
         }
+        const rotationBefore = stream.rotation
+        const packetRotation = videoRotation(header)
+        if (packetRotation !== null) stream.rotation = packetRotation
         const frames = stream.depacketizer.push(
             payload,
             header.timestamp,
@@ -119,7 +108,8 @@ export class WaInboundVideo {
                 keyFrame: frame.keyFrame,
                 data: frame.data,
                 senderId,
-                rotation: videoRotation(header)
+                // A frame flushed by this packet's timestamp change predates the packet.
+                rotation: frame.timestamp === header.timestamp ? stream.rotation : rotationBefore
             })
         }
     }

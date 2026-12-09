@@ -10,6 +10,9 @@ const RTP_VERSION = 2
  */
 export const WA_RTP_EXTENSION_PROFILE = 0xdebe
 
+/** Element id that ends a one-byte extension: nothing after it is read. */
+const RTP_EXTENSION_STOP_ID = 15
+
 const MIN_HEADER_SIZE = 12
 
 const EMPTY_CSRC: readonly number[] = Object.freeze([])
@@ -140,6 +143,29 @@ export class RtpHeader {
 
         return header
     }
+}
+
+/**
+ * Offset in `header.extensionData` of the first data byte of the one-byte element `id`, or -1
+ * when it is absent, cut short, behind the stop id, or the header is not of the WA profile.
+ */
+export function findRtpExtensionElement(header: RtpHeader, id: number): number {
+    if (!header.extension || header.extensionProfile !== WA_RTP_EXTENSION_PROFILE) return -1
+    const data = header.extensionData
+    for (let offset = 0; offset < data.length; ) {
+        const head = data[offset]
+        if (head === 0) {
+            offset++
+            continue
+        }
+        const elementId = head >> 4
+        if (elementId === RTP_EXTENSION_STOP_ID) return -1
+        const end = offset + 2 + (head & 0x0f)
+        if (end > data.length) return -1
+        if (elementId === id) return offset + 1
+        offset = end
+    }
+    return -1
 }
 
 export class RtpPacket {

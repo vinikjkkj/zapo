@@ -34,6 +34,9 @@ export interface InboundVideoRtpPacket {
     readonly senderId?: string
 }
 
+/** Quarter turns, counter-clockwise as seen on iPhone calls; 0 is upright. */
+export type VideoRotation = 0 | 1 | 2 | 3
+
 /** One H.264 access unit of the peer, reassembled from its RTP packets. */
 export interface InboundVideoFrame {
     readonly codec: 'h264'
@@ -50,12 +53,10 @@ export interface InboundVideoFrame {
     /** The group sender whose stream this is; absent on a 1:1 call or an unlisted stream. */
     readonly senderId?: string
     /**
-     * Rotation (0..3) the sender stamped in the low two bits of the id3 frame-info
-     * RTP extension of the packet that completed this frame; null when it carried
-     * none. The official clients convey the camera pose this way on calls they
-     * originate, where the signaling `device_orientation` stays 0.
+     * The sender's rotation, the last one its stream carried; `null` until it carries one.
+     * On iPhone calls 3 is the pose the signaling `device_orientation` calls 1.
      */
-    readonly rotation?: number | null
+    readonly rotation: VideoRotation | null
 }
 
 export const SRTP_AUTH_TAG_LEN = 4
