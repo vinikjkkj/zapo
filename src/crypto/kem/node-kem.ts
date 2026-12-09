@@ -9,7 +9,7 @@ interface KemEncapsulateResult {
 
 /**
  * The ML-KEM surface of `node:crypto`. Native KEM ships in the runtime with
- * OpenSSL 3.5 (Node >= 24), ahead of the pinned `@types/node`, so it is absent
+ * OpenSSL 3.5 (Node >= 24.7), ahead of the pinned `@types/node`, so it is absent
  * from the module's type declarations. Every cast to this ahead-of-types shape
  * is contained in this file; the rest of the KEM code is fully typed against it.
  */

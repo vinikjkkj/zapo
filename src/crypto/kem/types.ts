@@ -3,9 +3,9 @@
  *
  * `pubKey` is the raw 1568-byte ML-KEM-1024 encapsulation key, exactly as it
  * travels on the wire and is signed. `privKey` is the local decapsulation key
- * held in an opaque node-native encoding (PKCS8 DER); it never leaves the
- * device, so its byte layout is an internal storage detail and does not need
- * to match any peer's representation.
+ * held in an opaque node-native encoding (PKCS8 DER); it is never sent to a
+ * peer, so its byte layout is an internal storage detail and does not need to
+ * match any peer's representation.
  *
  * @sensitive `privKey` is secret key material. Do not `JSON.stringify` or log
  * instances; the consumer is responsible for encryption-at-rest.

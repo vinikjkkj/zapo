@@ -21,9 +21,9 @@ let supported: boolean | null = null
  * Whether ML-KEM-1024 is available in the running runtime.
  *
  * Native KEM (`crypto.encapsulate`/`decapsulate` + `ml-kem-1024` keygen) lands
- * with OpenSSL 3.5, i.e. Node >= 24. On older runtimes this returns `false` and
- * the whole post-quantum path stays disabled, so classic Signal continues to
- * work unchanged. Probed once and cached.
+ * with OpenSSL 3.5, i.e. Node >= 24.7. On older runtimes this returns `false`
+ * and the whole post-quantum path stays disabled, so classic Signal continues
+ * to work unchanged. Probed once and cached.
  */
 export function isMlKemSupported(): boolean {
     if (supported === null) {

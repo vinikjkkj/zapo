@@ -46,16 +46,27 @@ export interface WaPreKeyStore extends Partial<WaPqPreKeyStore> {
     clear(): Promise<void>
 }
 
+const PQ_PRE_KEY_STORE_METHODS: Record<keyof WaPqPreKeyStore, true> = {
+    putKyberPreKeys: true,
+    getKyberPreKeyById: true,
+    consumeKyberPreKeyById: true,
+    removeKyberPreKeys: true,
+    getLatestKyberLastResortKey: true,
+    reserveKyberPreKeyIds: true,
+    getPqMigrated: true,
+    setPqMigrated: true
+}
+
+const PQ_PRE_KEY_STORE_METHOD_NAMES = Object.keys(
+    PQ_PRE_KEY_STORE_METHODS
+) as readonly (keyof WaPqPreKeyStore)[]
+
 /** Whether `store` implements every post-quantum method. */
 export function hasPqPreKeyStore(store: WaPreKeyStore): store is WaPreKeyStore & WaPqPreKeyStore {
-    return (
-        typeof store.putKyberPreKeys === 'function' &&
-        typeof store.getKyberPreKeyById === 'function' &&
-        typeof store.consumeKyberPreKeyById === 'function' &&
-        typeof store.removeKyberPreKeys === 'function' &&
-        typeof store.getLatestKyberLastResortKey === 'function' &&
-        typeof store.reserveKyberPreKeyIds === 'function' &&
-        typeof store.getPqMigrated === 'function' &&
-        typeof store.setPqMigrated === 'function'
-    )
+    for (let index = 0; index < PQ_PRE_KEY_STORE_METHOD_NAMES.length; index += 1) {
+        if (typeof store[PQ_PRE_KEY_STORE_METHOD_NAMES[index]] !== 'function') {
+            return false
+        }
+    }
+    return true
 }

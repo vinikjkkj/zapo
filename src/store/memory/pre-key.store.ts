@@ -8,6 +8,7 @@ import { resolvePositive } from '@util/coercion'
 import { setBoundedMapEntry } from '@util/collections'
 
 const DEFAULT_MAX_PRE_KEYS = 4_096
+const MAX_LAST_RESORT_KYBER_PRE_KEYS = 8
 
 export interface WaPreKeyMemoryStoreOptions {
     readonly maxPreKeys?: number
@@ -142,7 +143,12 @@ export class WaPreKeyMemoryStore implements WaPreKeyStoreContract, WaPqPreKeySto
         for (const record of records) {
             if (record.lastResort === true) {
                 this.kyberPreKeys.delete(record.keyId)
-                this.lastResortKyberPreKeys.set(record.keyId, record)
+                setBoundedMapEntry(
+                    this.lastResortKyberPreKeys,
+                    record.keyId,
+                    record,
+                    MAX_LAST_RESORT_KYBER_PRE_KEYS
+                )
             } else {
                 this.lastResortKyberPreKeys.delete(record.keyId)
                 setBoundedMapEntry(this.kyberPreKeys, record.keyId, record, this.maxPreKeys)

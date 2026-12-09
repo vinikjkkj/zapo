@@ -82,7 +82,7 @@ export interface SignalInitialExchangeInfo {
     /**
      * PQXDH: the id of the remote Kyber pre-key consumed, and the KEM
      * ciphertext the initiator must carry in the first pre-key message so the
-     * responder can decapsulate. Both null on a classic (non-PQ) session.
+     * responder can decapsulate. Both absent on a classic (non-PQ) session.
      */
     readonly kyberPreKeyId?: number | null
     readonly kemCiphertext?: Uint8Array | null

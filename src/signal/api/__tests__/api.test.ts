@@ -2071,9 +2071,15 @@ test('signal session sync api marks the key request pqsupport only when asked', 
     })
     const targets = [{ jid: '5511999999999:1@lid' }]
 
-    await api.fetchKeyBundles(targets).catch(() => undefined)
-    await api.fetchKeyBundles(targets, undefined, { pqSupport: false }).catch(() => undefined)
-    await api.fetchKeyBundles(targets, undefined, { pqSupport: true }).catch(() => undefined)
+    await assert.rejects(() => api.fetchKeyBundles(targets), /missing list node/)
+    await assert.rejects(
+        () => api.fetchKeyBundles(targets, undefined, { pqSupport: false }),
+        /missing list node/
+    )
+    await assert.rejects(
+        () => api.fetchKeyBundles(targets, undefined, { pqSupport: true }),
+        /missing list node/
+    )
 
     const keyAttrs = requests.map((request) => (request.content as BinaryNode[])[0].attrs)
     assert.deepEqual(keyAttrs, [{}, {}, { pqsupport: 'true' }])

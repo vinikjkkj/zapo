@@ -175,7 +175,6 @@ test('a classic session is kept and never upgraded', async () => {
 test('with the policy off the post-quantum session is not looked up', async () => {
     const harness = await buildHarness(PQ_OFF)
     await harness.stores.session.setSession(LID_PQ_ADDRESS, fakeSession)
-    harness.setWithKyber(false)
 
     const [target] = await harness.resolver.ensureSessionsBatch([LID_DEVICE], undefined, {
         oneToOne: true
@@ -183,6 +182,7 @@ test('with the policy off the post-quantum session is not looked up', async () =
 
     assert.equal(harness.fetchCalls.length, 1)
     assert.deepEqual(target.address, LID_ADDRESS)
+    assert.equal(target.session.version, undefined)
 })
 
 test(

@@ -1203,6 +1203,17 @@ export function buildWaClientDependencies(input: {
 
             // <pq_count value="N"/> – server post-quantum prekeys running low
             if (hasPqCount) {
+                runtime.emitEvent('debug_notification', {
+                    rawNode: node,
+                    stanzaId: node.attrs.id,
+                    chatJid: node.attrs.from,
+                    stanzaType: WA_NOTIFICATION_TYPES.ENCRYPT,
+                    offline: node.attrs.offline !== undefined,
+                    notificationType: WA_NOTIFICATION_TYPES.ENCRYPT,
+                    classification: 'core',
+                    details: { firstChildTag: childTag }
+                })
+
                 const ackNode = buildAckNode({
                     kind: 'notification',
                     node,

@@ -45,5 +45,5 @@ test('ml-kem-1024 rejects a tampered ciphertext with a different secret', { skip
 })
 
 test('ml-kem-1024 encapsulate validates the public key length', { skip }, () => {
-    assert.throws(() => kemEncapsulate(new Uint8Array(10)))
+    assert.throws(() => kemEncapsulate(new Uint8Array(10)), /ml-kem public key/)
 })

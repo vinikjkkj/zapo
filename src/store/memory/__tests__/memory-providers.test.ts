@@ -588,6 +588,28 @@ test('memory prekey store keeps last-resort kyber keys out of the one-time evict
     assert.equal(await store.getLatestKyberLastResortKey(), null)
 })
 
+test('memory prekey store bounds superseded last-resort kyber keys and keeps the newest', async () => {
+    const store = new WaPreKeyMemoryStore()
+    const key = (keyId: number) => ({
+        keyId,
+        keyPair: { pubKey: new Uint8Array([keyId]), privKey: new Uint8Array([keyId]) },
+        signature: new Uint8Array([keyId]),
+        lastResort: true
+    })
+
+    for (let keyId = 1; keyId <= 12; keyId += 1) {
+        await store.putKyberPreKeys([key(keyId)])
+    }
+
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 12)
+    for (let keyId = 1; keyId <= 4; keyId += 1) {
+        assert.equal(await store.getKyberPreKeyById(keyId), null)
+    }
+    for (let keyId = 5; keyId <= 12; keyId += 1) {
+        assert.equal((await store.getKyberPreKeyById(keyId))?.keyId, keyId)
+    }
+})
+
 test('memory prekey store tracks kyber ids, the last-resort key and the migrated flag', async () => {
     const store = new WaPreKeyMemoryStore()
     const key = (keyId: number, lastResort: boolean) => ({

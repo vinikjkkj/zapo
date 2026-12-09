@@ -633,6 +633,7 @@ export class WaPassiveTasksCoordinator {
 
             if (result.shouldDigestKey) {
                 await this.validateDigestAndRecoverPreKeys()
+                void this.uploadPqPreKeys()
             }
         } catch (error) {
             this.logger.warn('signal rotate key failed', {

@@ -61,7 +61,7 @@ test('a PQXDH session round-trips version + kyber through storage', { skip }, as
     assert.ok(uint8Equal(decoded.initialExchangeInfo.kemCiphertext, kemCiphertext))
 })
 
-test('a classic session still emits a v3 pre-key message with no kyber', { skip }, async () => {
+test('a classic session still emits a v3 pre-key message with no kyber', async () => {
     const [aliceIdentity, aliceBase, bobIdentity, bobSigned] = await Promise.all([
         X25519.generateKeyPair(),
         X25519.generateKeyPair(),

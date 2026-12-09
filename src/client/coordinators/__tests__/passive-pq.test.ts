@@ -52,6 +52,8 @@ interface HarnessOptions {
     readonly digest?: () =>
         | { valid: false; shouldReupload: boolean; preKeyCount: number }
         | undefined
+    /** Makes the signed pre-key rotation due and fails it as given. */
+    readonly rotation?: { readonly shouldDigestKey: boolean; readonly errorCode?: number }
 }
 
 async function buildHarness(options: HarnessOptions = {}) {
@@ -63,6 +65,9 @@ async function buildHarness(options: HarnessOptions = {}) {
         await generateSignedPreKey(1, registration.identityKeyPair.privKey)
     )
     await preKeyStore.setServerHasPreKeys(options.serverHasPreKeys ?? true)
+    if (options.rotation) {
+        await signalStore.setSignedPreKeyRotationTs(0)
+    }
     const coordinatorStore: WaPreKeyStore = options.legacyStore
         ? createLegacyPreKeyStore()
         : preKeyStore
@@ -84,7 +89,9 @@ async function buildHarness(options: HarnessOptions = {}) {
             validateLocalKeyBundle: async () =>
                 options.digest?.() ?? { valid: true, preKeyCount: 10 }
         } as never,
-        signalRotateKey: { rotateSignedPreKey: async () => undefined } as never,
+        signalRotateKey: {
+            rotateSignedPreKey: async () => options.rotation
+        } as never,
         pqPolicy: options.policyFor?.(coordinatorStore) ?? options.policy ?? ENABLED,
         runtime: {
             queryWithContext: async (context: string, node: BinaryNode) => {
@@ -552,6 +559,69 @@ test(
         await harness.coordinator.handleDigestNotification()
         await delay(30)
 
+        assert.deepEqual(
+            harness.sent.map((entry) => entry.context),
+            ['prekeys.upload']
+        )
+        assert.equal(await harness.preKeyStore.getLatestKyberLastResortKey(), null)
+    }
+)
+
+test(
+    'a failed signed pre-key rotation that re-uploads the pre-keys is followed by a post-quantum upload',
+    { skip },
+    async () => {
+        let digestCalls = 0
+        const harness = await buildHarness({
+            batchSize: 10,
+            maxKeys: 10,
+            rotation: { shouldDigestKey: true, errorCode: 409 },
+            digest: () =>
+                ++digestCalls === 1
+                    ? undefined
+                    : { valid: false, shouldReupload: true, preKeyCount: 0 }
+        })
+        await shrinkClassicUpload(harness.preKeyStore)
+        await harness.preKeyStore.setPqMigrated(true)
+
+        harness.coordinator.startPassiveTasksAfterConnect()
+        await waitFor(() => harness.isSettled(), 'passive tasks did not settle')
+        await waitFor(() => harness.pqSent().length === 1, 'no post-quantum SET followed')
+        await waitFor(
+            async () => await harness.preKeyStore.getPqMigrated(),
+            'upload did not finish'
+        )
+
+        assert.equal(digestCalls, 2)
+        assert.deepEqual(
+            harness.sent.map((entry) => entry.context),
+            ['prekeys.upload', 'prekeys.upload.pq']
+        )
+        assert.deepEqual(harness.migratedWhenClassicSent, [false])
+    }
+)
+
+test(
+    'a failed signed pre-key rotation that re-uploads the pre-keys sends no post-quantum keys with the upload off',
+    { skip },
+    async () => {
+        let digestCalls = 0
+        const harness = await buildHarness({
+            policy: DISABLED,
+            rotation: { shouldDigestKey: true, errorCode: 409 },
+            digest: () =>
+                ++digestCalls === 1
+                    ? undefined
+                    : { valid: false, shouldReupload: true, preKeyCount: 0 }
+        })
+        await shrinkClassicUpload(harness.preKeyStore)
+        await harness.preKeyStore.setPqMigrated(true)
+
+        harness.coordinator.startPassiveTasksAfterConnect()
+        await waitFor(() => harness.isSettled(), 'passive tasks did not settle')
+        await delay(30)
+
+        assert.equal(digestCalls, 2)
         assert.deepEqual(
             harness.sent.map((entry) => entry.context),
             ['prekeys.upload']

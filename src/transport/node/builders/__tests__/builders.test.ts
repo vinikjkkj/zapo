@@ -2237,7 +2237,7 @@ test('buildKyberPreKeyAddIq sends op add before the pq_list and no last-resort k
 })
 
 test('buildKyberPreKeySetIq writes a 3-byte big-endian id', () => {
-    const iq = buildKyberPreKeySetIq([], kyberKeyRecord(0x010203 & 0xff, true))
+    const iq = buildKyberPreKeySetIq([], kyberKeyRecord(3, true))
     const lastResort = (iq.content as BinaryNode[])[0].content as BinaryNode[]
     assert.deepEqual(lastResort[0].content, new Uint8Array([0, 0, 3]))
 
@@ -2287,4 +2287,32 @@ test('group sender key enc never carries session_type', () => {
     })
     const enc = (node.content as BinaryNode[]).find((child) => child.tag === 'enc')
     assert.deepEqual(enc?.attrs, { v: '2', type: 'skmsg' })
+})
+
+test('group retry enc carries session_type pq only for a version 4 ciphertext', () => {
+    const retry = (ciphertext: Uint8Array) =>
+        buildGroupRetryMessageNode({
+            to: '123@g.us',
+            type: 'text',
+            id: 'r1',
+            requesterJid: '5511:0@lid',
+            addressingMode: 'lid',
+            encType: 'msg',
+            ciphertext,
+            retryCount: 1
+        })
+    const encAttrs = (node: BinaryNode) =>
+        (node.content as BinaryNode[]).find((child) => child.tag === 'enc')?.attrs
+
+    assert.deepEqual(encAttrs(retry(new Uint8Array([0x44, 1, 2]))), {
+        v: '2',
+        type: 'msg',
+        session_type: 'pq',
+        count: '1'
+    })
+    assert.deepEqual(encAttrs(retry(new Uint8Array([0x33, 1, 2]))), {
+        v: '2',
+        type: 'msg',
+        count: '1'
+    })
 })

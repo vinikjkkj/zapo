@@ -43,7 +43,8 @@ export function prependVersion(content: Uint8Array, version: number): Uint8Array
 }
 
 /**
- * Reads versioned content, validating the version and extracting the body
+ * Reads versioned content, validating the version and extracting the body.
+ * Versions in `[expectedVersion, maxVersion]` are accepted; the matched version is not returned.
  */
 export function readVersionedContent(
     versionContent: Uint8Array,
