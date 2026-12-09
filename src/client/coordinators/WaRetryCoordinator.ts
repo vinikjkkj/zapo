@@ -17,6 +17,7 @@ import {
     isBotJid,
     isGroupOrBroadcastJid,
     isHostedDeviceJid,
+    isOwnAccountJid,
     normalizeDeviceJid,
     parseJidFull,
     parseSignalAddressFromJid,
@@ -43,7 +44,6 @@ import type { SignalMissingPreKeysSyncApi } from '@signal/api/SignalMissingPreKe
 import { generatePreKeyPair } from '@signal/registration/keygen'
 import {
     deleteSessionScopes,
-    findPqSessionAddress,
     SIGNAL_PQ_DISABLED,
     type SignalPqPolicy,
     toPqSessionAddress
@@ -712,16 +712,21 @@ export class WaRetryCoordinator {
         }
     }
 
-    /** The last-resort Kyber key a 1:1 retry receipt offers, once the PQ upload completed. */
+    /**
+     * The last-resort Kyber key a 1:1 retry receipt offers, once the PQ upload
+     * completed. Receipts to our own account never carry one.
+     */
     private async resolveRetryKyberKey(
         chatJid: string | undefined
     ): Promise<KyberPreKeyRecord | null> {
         const preKeyStore = this.deps.preKeyStore
+        const credentials = this.deps.getCurrentCredentials()
         if (
             !this.pqPolicy.isOneToOneEnabled() ||
             !chatJid ||
             isGroupOrBroadcastJid(chatJid) ||
             isBotJid(chatJid) ||
+            isOwnAccountJid(chatJid, credentials?.meJid, credentials?.meLid) ||
             !hasPqPreKeyStore(preKeyStore) ||
             !(await preKeyStore.getPqMigrated())
         ) {
@@ -797,15 +802,7 @@ export class WaRetryCoordinator {
                 },
                 { reuseExisting: true }
             )
-            if (
-                !(await this.refreshPqSessionFromRetryBundle(
-                    request,
-                    requesterAddress,
-                    requestLogger
-                ))
-            ) {
-                return false
-            }
+            await this.refreshPqSessionFromRetryBundle(request, requesterAddress, requestLogger)
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
@@ -843,28 +840,35 @@ export class WaRetryCoordinator {
     }
 
     /**
-     * A 1:1 retry bundle resets the post-quantum session: the old one is
-     * dropped and, when the bundle offers a Kyber key, a fresh one is built.
-     * Returns `false` when the refresh failed, so the resend uses neither a
-     * stale post-quantum session nor the classic one in place of a rejected Kyber key.
+     * A 1:1 retry bundle from another account resets the post-quantum session:
+     * the old one is dropped and, when the bundle offers a Kyber key, a fresh one
+     * is built. Failures keep the classic session that was just rebuilt.
      */
     private async refreshPqSessionFromRetryBundle(
         request: WaParsedRetryRequest,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requestLogger: Logger
-    ): Promise<boolean> {
+    ): Promise<void> {
         const bundle = request.keyBundle
+        const credentials = this.deps.getCurrentCredentials()
         const pqAddress =
-            bundle && this.pqPolicy.isOneToOneEnabled() && !isGroupOrBroadcastJid(request.from)
+            bundle &&
+            this.pqPolicy.isOneToOneEnabled() &&
+            !isGroupOrBroadcastJid(request.from) &&
+            !isOwnAccountJid(
+                `${requesterAddress.user}@${requesterAddress.server}`,
+                credentials?.meJid,
+                credentials?.meLid
+            )
                 ? toPqSessionAddress(requesterAddress)
                 : null
         if (!bundle || !pqAddress) {
-            return true
+            return
         }
         try {
             await this.deps.sessionStore.deleteSession(pqAddress)
             if (!bundle.kyberKey || !bundle.key) {
-                return true
+                return
             }
             await this.deps.signalProtocol.establishOutgoingSession(pqAddress, {
                 regId: request.regId,
@@ -877,19 +881,13 @@ export class WaRetryCoordinator {
                 oneTimeKey: { id: bundle.key.id, publicKey: bundle.key.publicKey },
                 kyberKey: bundle.kyberKey
             })
-            return true
         } catch (error) {
             requestLogger.warn('retry request pq session rebuild failed', {
                 message: toError(error).message
             })
-            return false
         }
     }
 
-    /**
-     * Compares the base key of the session the resend encrypts with: the
-     * post-quantum twin for a direct resend that uses it, the classic one otherwise.
-     */
     private async applySessionBaseKeyPolicy(
         request: WaParsedRetryRequest,
         requesterJid: string,
@@ -899,12 +897,7 @@ export class WaRetryCoordinator {
         if (request.retryCount < 2) {
             return true
         }
-        const pqAddress = isGroupOrBroadcastJid(request.from)
-            ? null
-            : await findPqSessionAddress(this.deps.sessionStore, this.pqPolicy, requesterAddress)
-        const currentSession = await this.deps.sessionStore.getSession(
-            pqAddress ?? requesterAddress
-        )
+        const currentSession = await this.deps.sessionStore.getSession(requesterAddress)
         const sessionBaseKey = currentSession?.aliceBaseKey ?? null
         if (!sessionBaseKey) {
             return true
@@ -983,21 +976,17 @@ export class WaRetryCoordinator {
     ): Promise<SignalPreKeyBundle | null> {
         const requesterLogger = this.deps.logger.child({ requester: requesterJid })
         try {
-            const results = await this.deps.signalMissingPreKeysSync.fetchMissingPreKeys(
-                [
-                    {
-                        userJid: `${requesterAddress.user}@${requesterAddress.server}`,
-                        devices: [
-                            {
-                                deviceId: requesterAddress.device,
-                                registrationId: requesterRegistrationId
-                            }
-                        ]
-                    }
-                ],
-                undefined,
-                { pqSupport: this.pqPolicy.isOneToOneEnabled() }
-            )
+            const results = await this.deps.signalMissingPreKeysSync.fetchMissingPreKeys([
+                {
+                    userJid: `${requesterAddress.user}@${requesterAddress.server}`,
+                    devices: [
+                        {
+                            deviceId: requesterAddress.device,
+                            registrationId: requesterRegistrationId
+                        }
+                    ]
+                }
+            ])
             const first = results[0]
             if (!first || !('devices' in first)) {
                 requesterLogger.debug('missing prekeys fetch returned user error', {

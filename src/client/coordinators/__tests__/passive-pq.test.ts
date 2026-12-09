@@ -70,6 +70,7 @@ async function buildHarness(options: HarnessOptions = {}) {
 
     const sent: Sent[] = []
     const storedWhenSent: number[] = []
+    const migratedWhenClassicSent: boolean[] = []
     let settled = false
     let releaseOffline: () => void = () => undefined
     const offlineGate = new Promise<void>((resolve) => {
@@ -93,6 +94,9 @@ async function buildHarness(options: HarnessOptions = {}) {
                 }
                 const entry = { context, node }
                 sent.push(entry)
+                if (context === 'prekeys.upload') {
+                    migratedWhenClassicSent.push(await preKeyStore.getPqMigrated())
+                }
                 const pqNode = node.attrs.xmlns === 'encrypt' && context.endsWith('.pq')
                 if (pqNode) {
                     storedWhenSent.push(
@@ -128,6 +132,7 @@ async function buildHarness(options: HarnessOptions = {}) {
         coordinatorStore,
         sent,
         storedWhenSent,
+        migratedWhenClassicSent,
         isSettled: () => settled,
         releaseOffline,
         pqSent: () => sent.filter((entry) => entry.context.endsWith('.pq'))
@@ -377,16 +382,71 @@ test(
         await delay(150)
         releaseClassic()
         await digest
-        await delay(150)
+        await waitFor(() => harness.pqSent().length === 6, 'the pool was not refilled')
+        await delay(100)
 
         const contexts = harness.sent.map((entry) => entry.context)
         const classicAt = contexts.indexOf('prekeys.upload')
         assert.ok(classicAt > 0)
+        assert.deepEqual(contexts.slice(classicAt + 1), [
+            'prekeys.upload.pq',
+            'prekeys.add.pq',
+            'prekeys.add.pq',
+            'prekeys.add.pq'
+        ])
+        assert.equal(await harness.preKeyStore.getPqMigrated(), true)
+    }
+)
+
+test('a digest recovery upload is followed by a post-quantum upload', { skip }, async () => {
+    const harness = await buildHarness({
+        batchSize: 10,
+        maxKeys: 10,
+        digest: () => ({ valid: false, shouldReupload: true, preKeyCount: 0 })
+    })
+    await shrinkClassicUpload(harness.preKeyStore)
+    await harness.preKeyStore.setPqMigrated(true)
+
+    await harness.coordinator.handleDigestNotification()
+
+    assert.deepEqual(
+        harness.sent.map((entry) => entry.context),
+        ['prekeys.upload', 'prekeys.upload.pq']
+    )
+    assert.deepEqual(harness.migratedWhenClassicSent, [false])
+    assert.equal(await harness.preKeyStore.getPqMigrated(), true)
+})
+
+test('a digest that validates sends nothing', { skip }, async () => {
+    const harness = await buildHarness()
+    await harness.preKeyStore.setPqMigrated(true)
+
+    await harness.coordinator.handleDigestNotification()
+    await delay(30)
+
+    assert.equal(harness.sent.length, 0)
+    assert.equal(await harness.preKeyStore.getPqMigrated(), true)
+})
+
+test(
+    'a digest recovery upload with post-quantum upload off sends no post-quantum keys',
+    { skip },
+    async () => {
+        const harness = await buildHarness({
+            policy: DISABLED,
+            digest: () => ({ valid: false, shouldReupload: true, preKeyCount: 0 })
+        })
+        await shrinkClassicUpload(harness.preKeyStore)
+        await harness.preKeyStore.setPqMigrated(true)
+
+        await harness.coordinator.handleDigestNotification()
+        await delay(30)
+
         assert.deepEqual(
-            contexts.slice(classicAt + 1).filter((context) => context === 'prekeys.add.pq'),
-            []
+            harness.sent.map((entry) => entry.context),
+            ['prekeys.upload']
         )
-        assert.equal(await harness.preKeyStore.getPqMigrated(), false)
+        assert.equal(await harness.preKeyStore.getLatestKyberLastResortKey(), null)
     }
 )
 

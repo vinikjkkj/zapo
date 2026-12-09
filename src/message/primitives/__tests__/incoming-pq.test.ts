@@ -48,39 +48,15 @@ test('an enc marked pq is decrypted on the post-quantum session of a LID sender'
     assert.deepEqual(addresses, [{ user: '5511999999999', server: 'lid_pq', device: 3 }])
 })
 
-test('every enc marked pq is decrypted on the post-quantum session', async () => {
+test('one pq enc moves every signal enc of the stanza to the post-quantum session', async () => {
     const addresses = await decryptAddresses('5511999999999@lid', [
-        { v: '2', type: 'pkmsg', session_type: 'pq' },
-        { v: '2', type: 'msg', session_type: 'pq' }
+        { v: '2', type: 'msg' },
+        { v: '2', type: 'pkmsg', session_type: 'pq' }
     ])
 
     assert.deepEqual(
         addresses.map((address) => address.server),
         ['lid_pq', 'lid_pq']
-    )
-})
-
-test('each enc of a mixed stanza is decrypted on the session its own session_type selects', async () => {
-    const addresses = await decryptAddresses('5511999999999:3@lid', [
-        { v: '2', type: 'msg' },
-        { v: '2', type: 'pkmsg', session_type: 'pq' }
-    ])
-
-    assert.deepEqual(addresses, [
-        { user: '5511999999999', server: 'lid', device: 3 },
-        { user: '5511999999999', server: 'lid_pq', device: 3 }
-    ])
-})
-
-test('a pq enc ahead of a classic enc does not move the classic one to the post-quantum session', async () => {
-    const addresses = await decryptAddresses('5511999999999@lid', [
-        { v: '2', type: 'pkmsg', session_type: 'pq' },
-        { v: '2', type: 'msg' }
-    ])
-
-    assert.deepEqual(
-        addresses.map((address) => address.server),
-        ['lid_pq', 'lid']
     )
 })
 

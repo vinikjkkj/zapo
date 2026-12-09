@@ -146,8 +146,10 @@ export class WaPassiveTasksCoordinator {
         await this.replenishPqPreKeys()
     }
 
+    /** A recovery upload clears the migrated marker, so post-quantum provisioning restarts here. */
     public async handleDigestNotification(): Promise<void> {
         await this.validateDigestAndRecoverPreKeys()
+        await this.uploadPqPreKeys()
     }
 
     public resetInFlightState(): void {

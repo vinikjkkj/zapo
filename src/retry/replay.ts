@@ -22,7 +22,7 @@ import type {
     WaRetryOutboundMessageRecord,
     WaRetryPlaintextReplayPayload
 } from '@retry/types'
-import { findPqSessionAddress, type SignalPqPolicy } from '@signal/session/pq-scope'
+import { type SignalPqPolicy, toPqSessionAddress } from '@signal/session/pq-scope'
 import type { SignalSessionResolver } from '@signal/session/resolver'
 import type { SignalProtocol } from '@signal/session/SignalProtocol'
 import type { SignalAddress } from '@signal/types'
@@ -49,7 +49,7 @@ export interface WaRetryReplayServiceOptions {
     readonly resolvePrivacyTokenNode?: (recipientJid: string) => Promise<BinaryNode | null>
     /**
      * With both set, a direct resend goes through the requester's post-quantum
-     * session when one exists.
+     * session when one exists, except for our own account's devices.
      */
     readonly sessionStore?: Pick<WaSessionStore, 'hasSession'>
     readonly pqPolicy?: SignalPqPolicy
@@ -143,7 +143,9 @@ export class WaRetryReplayService {
                 logContext: 'direct'
             })) ?? payload.plaintext
 
-        const pqSessionAddress = await this.findPqSessionAddress(requesterAddress)
+        const pqSessionAddress = requesterIsSelf
+            ? null
+            : await this.findPqSessionAddress(requesterAddress)
         if (!pqSessionAddress) {
             await this.options.sessionResolver.ensureSession(requesterAddress, requesterJid)
         }
@@ -176,9 +178,11 @@ export class WaRetryReplayService {
 
     private async findPqSessionAddress(address: SignalAddress): Promise<SignalAddress | null> {
         const { sessionStore, pqPolicy } = this.options
-        return sessionStore && pqPolicy
-            ? findPqSessionAddress(sessionStore, pqPolicy, address)
-            : null
+        if (!sessionStore || !pqPolicy?.isOneToOneEnabled()) {
+            return null
+        }
+        const twin = toPqSessionAddress(address)
+        return twin && (await sessionStore.hasSession(twin)) ? twin : null
     }
 
     private resolveSignedDeviceIdentity(context: string): Uint8Array | undefined {

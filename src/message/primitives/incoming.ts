@@ -650,6 +650,9 @@ export async function handleIncomingMessageAck(
         let skmsgFailure: DecryptEncNodeResult | null = null
         let encCount = 0
         let firstEncType: string | undefined
+        const postQuantum = nodeContent.some(
+            (child) => child.tag === WA_MESSAGE_TAGS.ENC && child.attrs.session_type === 'pq'
+        )
 
         for (const child of nodeContent) {
             if (child.tag !== WA_MESSAGE_TAGS.ENC) {
@@ -696,7 +699,6 @@ export async function handleIncomingMessageAck(
                         continue
                     }
                     const encType: 'msg' | 'pkmsg' = child.attrs.type === 'msg' ? 'msg' : 'pkmsg'
-                    const postQuantum = child.attrs.session_type === 'pq'
                     result = await decryptAndProcessEncNode(
                         node,
                         child,
