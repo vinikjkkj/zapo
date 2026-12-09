@@ -516,3 +516,128 @@ test('memory signal stores report hits, writes, removals and clears to their ent
         'clear'
     ])
 })
+
+test('memory prekey store persists and consumes kyber prekeys', async () => {
+    const store = new WaPreKeyMemoryStore()
+    const oneTime = {
+        keyId: 1,
+        keyPair: { pubKey: new Uint8Array([1, 1]), privKey: new Uint8Array([2, 2]) },
+        signature: new Uint8Array([3, 3]),
+        lastResort: false
+    }
+    const lastResort = {
+        keyId: 2,
+        keyPair: { pubKey: new Uint8Array([4, 4]), privKey: new Uint8Array([5, 5]) },
+        signature: new Uint8Array([6, 6]),
+        lastResort: true
+    }
+    await store.putKyberPreKeys([oneTime, lastResort])
+    assert.deepEqual(await store.getKyberPreKeyById(1), oneTime)
+    assert.deepEqual(await store.getKyberPreKeyById(2), lastResort)
+
+    // one-time key is deleted on consume
+    assert.deepEqual(await store.consumeKyberPreKeyById(1), oneTime)
+    assert.equal(await store.getKyberPreKeyById(1), null)
+
+    // last-resort key is returned but kept
+    assert.deepEqual(await store.consumeKyberPreKeyById(2), lastResort)
+    assert.ok(await store.getKyberPreKeyById(2))
+    assert.equal(await store.consumeKyberPreKeyById(99), null)
+
+    await store.clear()
+    assert.equal(await store.getKyberPreKeyById(2), null)
+})
+
+test('memory prekey store keeps last-resort kyber keys out of the one-time eviction bound', async () => {
+    const store = new WaPreKeyMemoryStore({ maxPreKeys: 3 })
+    const key = (keyId: number, lastResort: boolean) => ({
+        keyId,
+        keyPair: { pubKey: new Uint8Array([keyId]), privKey: new Uint8Array([keyId]) },
+        signature: new Uint8Array([keyId]),
+        lastResort
+    })
+
+    await store.putKyberPreKeys([key(100, true), key(1, false), key(2, false), key(3, false)])
+    await store.putKyberPreKeys([key(4, false), key(5, false)])
+
+    assert.equal((await store.getKyberPreKeyById(100))?.lastResort, true)
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 100)
+    assert.equal(await store.getKyberPreKeyById(1), null)
+    assert.equal(await store.getKyberPreKeyById(2), null)
+    for (const keyId of [3, 4, 5]) {
+        assert.equal((await store.getKyberPreKeyById(keyId))?.keyId, keyId)
+    }
+
+    assert.equal((await store.consumeKyberPreKeyById(3))?.keyId, 3)
+    assert.equal(await store.getKyberPreKeyById(3), null)
+    assert.equal((await store.consumeKyberPreKeyById(100))?.keyId, 100)
+    assert.equal((await store.getKyberPreKeyById(100))?.keyId, 100)
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 100)
+
+    await store.removeKyberPreKeys([100, 4])
+    assert.equal(await store.getKyberPreKeyById(100), null)
+    assert.equal(await store.getKyberPreKeyById(4), null)
+    assert.equal(await store.getLatestKyberLastResortKey(), null)
+    assert.equal((await store.getKyberPreKeyById(5))?.keyId, 5)
+
+    await store.putKyberPreKeys([key(200, true), key(201, true), key(6, false)])
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 201)
+    await store.clear()
+    assert.equal(await store.getKyberPreKeyById(200), null)
+    assert.equal(await store.getKyberPreKeyById(6), null)
+    assert.equal(await store.getLatestKyberLastResortKey(), null)
+})
+
+test('memory prekey store bounds superseded last-resort kyber keys and keeps the newest', async () => {
+    const store = new WaPreKeyMemoryStore()
+    const key = (keyId: number) => ({
+        keyId,
+        keyPair: { pubKey: new Uint8Array([keyId]), privKey: new Uint8Array([keyId]) },
+        signature: new Uint8Array([keyId]),
+        lastResort: true
+    })
+
+    for (let keyId = 1; keyId <= 12; keyId += 1) {
+        await store.putKyberPreKeys([key(keyId)])
+    }
+
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 12)
+    for (let keyId = 1; keyId <= 4; keyId += 1) {
+        assert.equal(await store.getKyberPreKeyById(keyId), null)
+    }
+    for (let keyId = 5; keyId <= 12; keyId += 1) {
+        assert.equal((await store.getKyberPreKeyById(keyId))?.keyId, keyId)
+    }
+})
+
+test('memory prekey store tracks kyber ids, the last-resort key and the migrated flag', async () => {
+    const store = new WaPreKeyMemoryStore()
+    const key = (keyId: number, lastResort: boolean) => ({
+        keyId,
+        keyPair: { pubKey: new Uint8Array([keyId]), privKey: new Uint8Array([keyId]) },
+        signature: new Uint8Array([keyId]),
+        lastResort
+    })
+
+    assert.equal(await store.reserveKyberPreKeyIds(201), 1)
+    assert.equal(await store.reserveKyberPreKeyIds(10), 202)
+    await assert.rejects(() => store.reserveKyberPreKeyIds(0), /invalid kyber prekey count/)
+    // the counter wraps at 16777215
+    assert.equal(await store.reserveKyberPreKeyIds(16_777_215 - 212), 212)
+    assert.equal(await store.reserveKyberPreKeyIds(1), 0)
+
+    assert.equal(await store.getLatestKyberLastResortKey(), null)
+    await store.putKyberPreKeys([key(5, true), key(9, true), key(7, false)])
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 9)
+
+    await store.removeKyberPreKeys([9, 7, 1234])
+    assert.equal((await store.getLatestKyberLastResortKey())?.keyId, 5)
+    assert.equal(await store.getKyberPreKeyById(7), null)
+
+    assert.equal(await store.getPqMigrated(), false)
+    await store.setPqMigrated(true)
+    assert.equal(await store.getPqMigrated(), true)
+    await store.clear()
+    assert.equal(await store.getPqMigrated(), false)
+    assert.equal(await store.reserveKyberPreKeyIds(1), 1)
+})

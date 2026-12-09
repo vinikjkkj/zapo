@@ -6,6 +6,7 @@ import type { WaAuthCredentials } from 'zapo-js/auth'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
+import { hasPqPreKeyStore, type WaPqPreKeyStore } from 'zapo-js/store'
 
 import { escapeGlob, isUnknownCommandError } from '../helpers'
 import { createRedisStore, type WaRedisStoreResult } from '../index'
@@ -17,6 +18,18 @@ let sessionSeed = 0
 function nextSessionId(label: string): string {
     sessionSeed += 1
     return `test-session-${label}-${Date.now()}-${sessionSeed}`
+}
+
+function kyberRecord(keyId: number, lastResort: boolean) {
+    return {
+        keyId,
+        keyPair: {
+            pubKey: new Uint8Array(1568).fill(keyId & 0xff),
+            privKey: new Uint8Array(3266).fill(7)
+        },
+        signature: new Uint8Array(64).fill(3),
+        lastResort
+    }
 }
 
 function makeAddress(user: string, device: number): SignalAddress {
@@ -1434,6 +1447,7 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
             redis,
             storeTtlMs: {
                 messagesMs: TTL,
+                preKeyMs: TTL,
                 signalMs: TTL,
                 appStateMs: TTL
             }
@@ -1503,6 +1517,49 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
         await signal.clear()
     })
 
+    it('kyber last-resort reads keep the lookup index alive with the key', async (t) => {
+        if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const sessionId = nextSessionId('ttl-kyber')
+        const preKey = store.stores.preKey(sessionId)
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(20, true)])
+
+        const indexKey = `signal:kyberlr:${sessionId}`
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const beforeRead = await redis.pttl(indexKey)
+        assert.ok(beforeRead > 0 && beforeRead < TTL, `index pttl out of range: ${beforeRead}`)
+
+        assert.equal((await preKey.getKyberPreKeyById(20))?.keyId, 20)
+        const afterGet = await redis.pttl(indexKey)
+        assert.ok(afterGet > beforeRead, `get did not refresh the index: ${beforeRead} ${afterGet}`)
+
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const beforeConsume = await redis.pttl(indexKey)
+        assert.equal((await preKey.consumeKyberPreKeyById(20))?.keyId, 20)
+        const afterConsume = await redis.pttl(indexKey)
+        assert.ok(
+            afterConsume > beforeConsume,
+            `consume did not refresh the index: ${beforeConsume} ${afterConsume}`
+        )
+
+        await preKey.clear()
+    })
+
+    it('kyber latest last-resort lookup skips index entries whose key expired', async (t) => {
+        if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const sessionId = nextSessionId('stale-kyber')
+        const preKey = store.stores.preKey(sessionId)
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(5, true), kyberRecord(9, true)])
+        await redis.del(`signal:kyberprekey:${sessionId}:9`)
+
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 5)
+
+        await preKey.clear()
+    })
+
     it('auth keys never receive a TTL even when storeTtlMs is set', async (t) => {
         if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
 
@@ -1543,7 +1600,170 @@ describe('store-redis storeTtlMs', { timeout: 60_000 }, () => {
             /ttlMs must be a positive integer/
         )
     })
+
+    it('signal: kyber prekeys, id reservation and migrated flag', async (t) => {
+        if (!store) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const preKey = store.stores.preKey(`kyber-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        const kyberKey = (keyId: number, lastResort: boolean) => ({
+            keyId,
+            keyPair: {
+                pubKey: new Uint8Array(1568).fill(keyId & 0xff),
+                privKey: new Uint8Array(3266).fill(7)
+            },
+            signature: new Uint8Array(64).fill(3),
+            lastResort
+        })
+
+        const sameKey = (
+            actual: Awaited<ReturnType<typeof preKey.getKyberPreKeyById>>,
+            expected: ReturnType<typeof kyberKey>
+        ) => {
+            assert.ok(actual)
+            assert.equal(actual.keyId, expected.keyId)
+            assert.equal(actual.lastResort, expected.lastResort)
+            for (const field of ['pubKey', 'privKey'] as const) {
+                assert.ok(Buffer.from(actual.keyPair[field]).equals(expected.keyPair[field]))
+            }
+            assert.ok(Buffer.from(actual.signature).equals(expected.signature))
+        }
+
+        assert.equal(await preKey.reserveKyberPreKeyIds(201), 1)
+        assert.equal(await preKey.reserveKyberPreKeyIds(10), 202)
+        assert.equal(await preKey.reserveKyberPreKeyIds(16_777_215 - 212), 212)
+        assert.equal(await preKey.reserveKyberPreKeyIds(2), 0)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 2)
+
+        assert.equal(await preKey.getLatestKyberLastResortKey(), null)
+        await preKey.putKyberPreKeys([kyberKey(5, true), kyberKey(9, true), kyberKey(7, false)])
+        sameKey(await preKey.getKyberPreKeyById(7), kyberKey(7, false))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.getKyberPreKeyById(8), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 9)
+
+        sameKey(await preKey.consumeKyberPreKeyById(7), kyberKey(7, false))
+        assert.equal(await preKey.getKyberPreKeyById(7), null)
+        sameKey(await preKey.consumeKyberPreKeyById(9), kyberKey(9, true))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.consumeKyberPreKeyById(404), null)
+
+        await preKey.removeKyberPreKeys([9, 404])
+        await preKey.removeKyberPreKeys([])
+        assert.equal(await preKey.getKyberPreKeyById(9), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 5)
+
+        assert.equal(await preKey.getPqMigrated(), false)
+        await preKey.setPqMigrated(true)
+        assert.equal(await preKey.getPqMigrated(), true)
+
+        await preKey.clear()
+        assert.equal(await preKey.getKyberPreKeyById(5), null)
+        assert.equal(await preKey.getPqMigrated(), false)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 1)
+    })
+
+    it('signal: a one-time kyber prekey goes to exactly one concurrent consumer', async (t) => {
+        if (!store) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const preKey = store.stores.preKey(`kyber-race-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([
+            kyberRecord(1, false),
+            kyberRecord(2, false),
+            kyberRecord(3, true)
+        ])
+
+        for (const keyId of [1, 2]) {
+            const results = await Promise.all(
+                Array.from({ length: 24 }, () => preKey.consumeKyberPreKeyById(keyId))
+            )
+            assert.equal(results.filter((result) => result !== null).length, 1)
+            assert.equal(await preKey.getKyberPreKeyById(keyId), null)
+        }
+
+        const reusable = await Promise.all(
+            Array.from({ length: 8 }, () => preKey.consumeKyberPreKeyById(3))
+        )
+        assert.equal(reusable.filter((result) => result?.keyId === 3).length, 8)
+        assert.equal((await preKey.getKyberPreKeyById(3))?.keyId, 3)
+
+        await preKey.clear()
+    })
+
+    const refusedPipelines: ReadonlyArray<{
+        label: string
+        results: () => PipelineResults
+        error: RegExp
+    }> = [
+        {
+            label: 'a failed command',
+            results: () => [[new Error('OOM command not allowed when used memory'), null]],
+            error: /OOM/
+        },
+        { label: 'no results', results: () => null, error: /no results/ }
+    ]
+    const kyberWrites: ReadonlyArray<{
+        method: string
+        write: (preKey: WaPqPreKeyStore) => Promise<void>
+    }> = [
+        {
+            method: 'putKyberPreKeys',
+            write: (preKey) => preKey.putKyberPreKeys([kyberRecord(1, false), kyberRecord(2, true)])
+        },
+        { method: 'removeKyberPreKeys', write: (preKey) => preKey.removeKyberPreKeys([1, 2]) }
+    ]
+    for (const { label, results, error } of refusedPipelines) {
+        for (const { method, write } of kyberWrites) {
+            it(`signal: ${method} rejects when its pipeline reports ${label}`, async (t) => {
+                if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+                const preKey = store.stores.preKey(`kyber-refused-${Date.now()}`)
+                assert.ok(hasPqPreKeyStore(preKey))
+                stubPipelineResults(t, redis, results())
+
+                await assert.rejects(write(preKey), error)
+            })
+        }
+    }
+
+    it('signal: kyber prekey writes reject, and store nothing, when Redis refuses the commands', async (t) => {
+        if (!store || !redis) return t.skip('ZAPO_TEST_REDIS_* not set')
+
+        const preKey = store.stores.preKey(`kyber-refused-real-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(1, false)])
+        failCommands(t, redis, (name) => {
+            if (name === 'hset') {
+                return new ReplyError("OOM command not allowed when used memory > 'maxmemory'.")
+            }
+            if (name === 'del') {
+                return new ReplyError("READONLY You can't write against a read only replica.")
+            }
+            return undefined
+        })
+
+        await assert.rejects(preKey.putKyberPreKeys([kyberRecord(2, false)]), /OOM/)
+        await assert.rejects(preKey.removeKyberPreKeys([1]), /READONLY/)
+
+        assert.equal(await preKey.getKyberPreKeyById(2), null)
+        assert.equal((await preKey.getKyberPreKeyById(1))?.keyId, 1)
+
+        await preKey.clear()
+    })
 })
+
+type PipelineResults = [Error | null, unknown][] | null
+
+/** Makes every pipeline `client` creates resolve `results` from `exec()`, sending nothing. */
+function stubPipelineResults(t: TestContext, client: Redis, results: PipelineResults): void {
+    const create = client.pipeline.bind(client)
+    t.mock.method(client, 'pipeline', () => {
+        const pipeline = create()
+        pipeline.exec = async () => results
+        return pipeline
+    })
+}
 
 function makeCredentials(): WaAuthCredentials {
     return {
@@ -1656,6 +1876,8 @@ const KEY_FAMILIES = [
     'signal:pk',
     'signal:pk:ids',
     'signal:pk:avail',
+    'signal:kyberprekey',
+    'signal:kyberlr',
     'signal:sess',
     'signal:ident',
     'sk',
@@ -1731,7 +1953,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             uploaded: true
         })
         await signal.setSignedPreKeyRotationTs(now)
-        await stores.preKey(sessionId).getOrGenPreKeys(3, (keyId) => ({
+        const preKey = stores.preKey(sessionId)
+        await preKey.getOrGenPreKeys(3, (keyId) => ({
             keyId,
             keyPair: {
                 pubKey: new Uint8Array(33).fill(keyId % 255),
@@ -1739,6 +1962,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
             },
             uploaded: false
         }))
+        assert.ok(hasPqPreKeyStore(preKey))
+        await preKey.putKyberPreKeys([kyberRecord(1, false), kyberRecord(2, true)])
 
         await stores
             .session(sessionId)
@@ -1868,7 +2093,9 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
         assert.deepEqual(left, [`${prefix}signal:meta:${sessionId}`])
         assert.deepEqual(await client.hgetall(left[0]), {
             server_has_prekeys: '0',
-            next_prekey_id: '1'
+            next_prekey_id: '1',
+            next_kyber_prekey_id: '1',
+            pq_migrated: '0'
         })
     }
 
@@ -2132,7 +2359,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
         const bundle = createRedisStore({ redis: client, keyPrefix: prefix })
         const signalKeysOf = async (sessionId: string): Promise<string[]> =>
             (await scanAll(client, `${prefix}signal:*`)).filter(
-                (key) => ownedBy(prefix, key, sessionId) && !/signal:(pk|sess|ident)/.test(key)
+                (key) =>
+                    ownedBy(prefix, key, sessionId) && !/signal:(pk|kyber|sess|ident)/.test(key)
             )
         try {
             await populateSession(bundle, 'sess-a')
@@ -2176,7 +2404,8 @@ describe('store-redis clear', { timeout: 120_000 }, () => {
                 retry: () => bundle.caches.retry('sess-a').clear(),
                 deviceList: () => bundle.caches.deviceList('sess-a').clear(),
                 contacts: () => bundle.stores.contacts('sess-a').clear(),
-                messages: () => bundle.stores.messages('sess-a').clear()
+                messages: () => bundle.stores.messages('sess-a').clear(),
+                preKey: () => bundle.stores.preKey('sess-a').clear()
             }
             // One full SCAN over this keyspace with the same COUNT.
             const reference = (
