@@ -73,6 +73,8 @@ export class WaPassiveTasksCoordinator {
     private pqUploadPromise: Promise<void> | null
     private preKeyUploadTail: Promise<void>
     private pqReplenishPromise: Promise<void> | null
+    /** Bumped by every accepted SET; a pool fill belongs to the value it started under. */
+    private pqSetGeneration: number
 
     public constructor(options: {
         readonly logger: Logger
@@ -108,6 +110,7 @@ export class WaPassiveTasksCoordinator {
         this.passiveTasksPromise = null
         this.pqUploadPromise = null
         this.pqReplenishPromise = null
+        this.pqSetGeneration = 0
         this.preKeyUploadTail = Promise.resolve()
     }
 
@@ -368,9 +371,9 @@ export class WaPassiveTasksCoordinator {
     /**
      * First post-quantum upload: a last-resort key plus one batch of one-time
      * keys, then the rest of the pool in the background once offline delivery
-     * is done. Keys are stored before the upload so a peer can use them the
-     * moment the server hands them out. Never throws: a post-quantum failure
-     * must not block the classic prekey path.
+     * is done. Every accepted SET starts its own fill. Keys are stored before
+     * the upload so a peer can use them the moment the server hands them out.
+     * Never throws: a post-quantum failure must not block the classic prekey path.
      */
     private async runPqUpload(pqStore: WaPqPreKeyStore): Promise<void> {
         try {
@@ -414,27 +417,31 @@ export class WaPassiveTasksCoordinator {
                 return
             }
             await pqStore.setPqMigrated(true)
+            this.pqSetGeneration += 1
             this.logger.info('uploaded pq prekeys to server', { count: keys.length })
             const remaining = maxOnServer - firstCount
             if (remaining > 0) {
-                this.pqReplenishPromise ??= this.addPqPreKeysInBatches(
+                void this.addPqPreKeysInBatches(
                     pqStore,
+                    this.pqSetGeneration,
                     (startId + firstCount) % SIGNAL_KYBER_PREKEY_ID_BORDER,
                     batchSize,
                     remaining,
                     identityPrivKey
-                ).finally(() => {
-                    this.pqReplenishPromise = null
-                })
+                )
             }
         } catch (error) {
             this.logger.warn('pq prekey upload errored', { message: toError(error).message })
         }
     }
 
-    /** Fills the rest of the server pool, one batch per IQ, after the offline queue drains. */
+    /**
+     * Fills the rest of the pool after the offline queue drains; stops once a classic upload or a
+     * newer SET supersedes it. Never await it inside the exclusive queue: its batches queue there.
+     */
     private async addPqPreKeysInBatches(
         pqStore: WaPqPreKeyStore,
+        generation: number,
         firstId: number,
         batchSize: number,
         total: number,
@@ -444,6 +451,9 @@ export class WaPassiveTasksCoordinator {
             await this.runtime.waitForOfflineDeliveryEnd()
             let added = 0
             for (let offset = 0; offset < total; offset += batchSize) {
+                if (generation !== this.pqSetGeneration) {
+                    break
+                }
                 const count = Math.min(batchSize, total - offset)
                 const keys = await this.generateKyberPreKeys(
                     (firstId + offset) % SIGNAL_KYBER_PREKEY_ID_BORDER,
@@ -451,7 +461,9 @@ export class WaPassiveTasksCoordinator {
                     identityPrivKey
                 )
                 const uploaded = await this.runPreKeyUploadExclusive(async () =>
-                    (await pqStore.getPqMigrated()) ? this.addStoredPqPreKeys(pqStore, keys) : false
+                    generation === this.pqSetGeneration && (await pqStore.getPqMigrated())
+                        ? this.addStoredPqPreKeys(pqStore, keys)
+                        : false
                 )
                 if (!uploaded) {
                     break
@@ -459,7 +471,14 @@ export class WaPassiveTasksCoordinator {
                 added += keys.length
             }
             if (added < total) {
-                this.logger.warn('pq prekey pool incomplete', { added, total })
+                if (generation !== this.pqSetGeneration) {
+                    this.logger.debug('pq prekey pool fill superseded by a newer upload', {
+                        added,
+                        total
+                    })
+                } else {
+                    this.logger.warn('pq prekey pool incomplete', { added, total })
+                }
             }
         } catch (error) {
             this.logger.warn('pq prekey batch upload errored', { message: toError(error).message })

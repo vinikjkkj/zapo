@@ -7,7 +7,7 @@ import type { WaMessageClient } from '@message/WaMessageClient'
 import { WA_MESSAGE_TYPES } from '@protocol/constants'
 import { parseJidFull } from '@protocol/jid'
 import { encodeRetryReplayPayload } from '@retry/codec'
-import { WaRetryReplayService } from '@retry/replay'
+import { WaRetryReplayService, type WaRetryResendResult } from '@retry/replay'
 import type {
     WaParsedRetryRequest,
     WaRetryDecryptFailureContext,
@@ -385,6 +385,8 @@ interface ResendScenario {
     readonly to?: string
     readonly requester?: string
     readonly credentials?: typeof OWN_ACCOUNT
+    /** Makes encrypting on the post-quantum session throw, optionally dropping it first. */
+    readonly pqEncryptFailure?: { readonly error: Error; readonly dropsTwin: boolean }
 }
 
 async function resendDirect(
@@ -394,15 +396,30 @@ async function resendDirect(
 ) {
     const to = scenario.to ?? '5511999999999@lid'
     const requester = scenario.requester ?? '5511999999999:2@lid'
+    const present = new Set(existing)
     const encryptedFor: string[] = []
     const ensured: string[] = []
+    const sentCiphertexts: number[] = []
     const service = new WaRetryReplayService({
         logger: createNoopLogger(),
-        messageClient: { sendEncrypted: async () => undefined } as unknown as WaMessageClient,
+        messageClient: {
+            sendEncrypted: async (input: { readonly ciphertext: Uint8Array }) => {
+                sentCiphertexts.push(input.ciphertext[0])
+            }
+        } as unknown as WaMessageClient,
         signalProtocol: {
             encryptMessage: async (address: SignalAddress) => {
                 encryptedFor.push(`${address.server}`)
-                return { type: 'msg' as const, ciphertext: new Uint8Array([1]) }
+                if (address.server === 'lid_pq' && scenario.pqEncryptFailure) {
+                    if (scenario.pqEncryptFailure.dropsTwin) {
+                        present.delete('lid_pq')
+                    }
+                    throw scenario.pqEncryptFailure.error
+                }
+                return {
+                    type: 'msg' as const,
+                    ciphertext: new Uint8Array([address.server === 'lid_pq' ? 2 : 1])
+                }
             }
         } as unknown as SignalProtocol,
         sessionResolver: {
@@ -413,7 +430,7 @@ async function resendDirect(
         },
         getCurrentCredentials: () => (scenario.credentials ?? null) as never,
         sessionStore: {
-            hasSession: async (address: SignalAddress) => existing.includes(address.server ?? '')
+            hasSession: async (address: SignalAddress) => present.has(address.server ?? '')
         },
         ...(policy ? { pqPolicy: policy } : {})
     })
@@ -432,8 +449,14 @@ async function resendDirect(
         updatedAtMs: now,
         expiresAtMs: now + 60_000
     }
-    const result = await service.resendOutboundMessage(outbound, requester, 1)
-    return { result, encryptedFor, ensured }
+    let result: WaRetryResendResult | null = null
+    let failure: unknown = null
+    try {
+        result = await service.resendOutboundMessage(outbound, requester, 1)
+    } catch (error) {
+        failure = error
+    }
+    return { result, failure, encryptedFor, ensured, sentCiphertexts }
 }
 
 test('a direct resend uses the post-quantum session when the requester has one', async () => {
@@ -442,6 +465,31 @@ test('a direct resend uses the post-quantum session when the requester has one',
     assert.equal(outcome.result, 'resent')
     assert.deepEqual(outcome.encryptedFor, ['lid_pq'])
     assert.deepEqual(outcome.ensured, [])
+    assert.deepEqual(outcome.sentCiphertexts, [2])
+})
+
+test('a direct resend falls back to the classic session when the post-quantum one is dropped before encrypting', async () => {
+    const outcome = await resendDirect(ON, ['lid', 'lid_pq'], {
+        pqEncryptFailure: { error: new Error('signal session not found'), dropsTwin: true }
+    })
+
+    assert.equal(outcome.failure, null)
+    assert.equal(outcome.result, 'resent')
+    assert.deepEqual(outcome.encryptedFor, ['lid_pq', 'lid'])
+    assert.deepEqual(outcome.ensured, ['lid'])
+    assert.deepEqual(outcome.sentCiphertexts, [1])
+})
+
+test('a direct resend does not swallow a post-quantum encrypt failure that keeps the session', async () => {
+    const outcome = await resendDirect(ON, ['lid', 'lid_pq'], {
+        pqEncryptFailure: { error: new Error('identity mismatch'), dropsTwin: false }
+    })
+
+    assert.equal((outcome.failure as Error).message, 'identity mismatch')
+    assert.equal(outcome.result, null)
+    assert.deepEqual(outcome.encryptedFor, ['lid_pq'])
+    assert.deepEqual(outcome.ensured, [])
+    assert.deepEqual(outcome.sentCiphertexts, [])
 })
 
 test('a direct resend stays classic without a post-quantum session or off policy', async () => {

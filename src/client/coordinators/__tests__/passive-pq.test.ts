@@ -398,6 +398,116 @@ test(
     }
 )
 
+test(
+    'a new SET supersedes the pool fill of the one before and fills its own pool',
+    { skip },
+    async () => {
+        let releaseAdd: () => void = () => undefined
+        const addGate = new Promise<void>((resolve) => {
+            releaseAdd = resolve
+        })
+        const harness = await buildHarness({
+            batchSize: 5,
+            maxKeys: 20,
+            respond: async (sent) => {
+                if (sent.context === 'prekeys.add.pq') await addGate
+                return RESULT
+            }
+        })
+        await shrinkClassicUpload(harness.preKeyStore)
+        harness.coordinator.startPassiveTasksAfterConnect()
+        await waitFor(() => harness.pqSent().length === 1, 'the first SET was not sent')
+        harness.releaseOffline()
+        await waitFor(() => harness.pqSent().length === 2, 'the first batch was not sent')
+
+        // the classic upload and the second SET both queue behind the batch in flight
+        const low = harness.coordinator.handlePreKeyLowNotification()
+        await delay(50)
+        const digest = harness.coordinator.handleDigestNotification()
+        await delay(50)
+        releaseAdd()
+        await Promise.all([low, digest])
+        await waitFor(() => harness.pqSent().length === 6, 'the second pool was not filled')
+        await delay(100)
+
+        assert.deepEqual(
+            harness.sent.map((entry) => entry.context),
+            [
+                'prekeys.upload.pq',
+                'prekeys.add.pq',
+                'prekeys.upload',
+                'prekeys.upload.pq',
+                'prekeys.add.pq',
+                'prekeys.add.pq',
+                'prekeys.add.pq'
+            ]
+        )
+        const [secondSet, ...adds] = harness.sent.slice(3).map((entry) => entry.node)
+        const poolIds = [secondSet, ...adds].flatMap((node) => keyIds(childOf(node, 'pq_list')))
+        assert.deepEqual(
+            poolIds,
+            Array.from({ length: 20 }, (_unused, index) => poolIds[0] + index)
+        )
+        assert.equal(await harness.preKeyStore.getPqMigrated(), true)
+    }
+)
+
+test('a low-pool notification does not wait for the pool fill', { skip }, async () => {
+    const harness = await buildHarness({ batchSize: 5, maxKeys: 20 })
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(
+        async () => await harness.preKeyStore.getPqMigrated(),
+        'first upload did not finish'
+    )
+
+    const low = harness.coordinator.handlePqPreKeyLowNotification()
+    await waitFor(() => harness.pqSent().length === 2, 'the batch waited for the pool fill')
+    await low
+
+    harness.releaseOffline()
+    await waitFor(() => harness.pqSent().length === 5, 'the pool was not filled')
+    await delay(50)
+    assert.equal(harness.pqSent().length, 5)
+})
+
+test(
+    'a low-pool notification queued behind a SET does not drop its pool fill',
+    { skip },
+    async () => {
+        let releaseSet: () => void = () => undefined
+        const setGate = new Promise<void>((resolve) => {
+            releaseSet = resolve
+        })
+        const harness = await buildHarness({
+            batchSize: 5,
+            maxKeys: 20,
+            respond: async (sent) => {
+                if (sent.context === 'prekeys.upload.pq') await setGate
+                return RESULT
+            }
+        })
+        harness.coordinator.startPassiveTasksAfterConnect()
+        await waitFor(() => harness.pqSent().length === 1, 'the SET was not sent')
+
+        const low = harness.coordinator.handlePqPreKeyLowNotification()
+        await delay(20)
+        releaseSet()
+        await low
+        harness.releaseOffline()
+        await waitFor(() => harness.pqSent().length === 5, 'the pool was not filled')
+        await delay(50)
+
+        assert.equal(harness.pqSent().length, 5)
+        const poolIds = new Set(
+            harness.pqSent().flatMap((entry) => keyIds(childOf(entry.node, 'pq_list')))
+        )
+        const [first] = [...poolIds]
+        for (let index = 0; index < 20; index += 1) {
+            assert.ok(poolIds.has(first + index), `key ${first + index} was uploaded`)
+        }
+    }
+)
+
 test('a digest recovery upload is followed by a post-quantum upload', { skip }, async () => {
     const harness = await buildHarness({
         batchSize: 10,

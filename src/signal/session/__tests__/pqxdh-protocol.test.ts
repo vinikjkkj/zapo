@@ -38,7 +38,7 @@ function newStores() {
     }
 }
 
-async function buildParties() {
+async function buildParties(options: { readonly kyberLastResort?: boolean } = {}) {
     const aliceStores = newStores()
     const bobStores = newStores()
     const [aliceRegistration, bobRegistration] = await Promise.all([
@@ -50,7 +50,11 @@ async function buildParties() {
 
     const bobSigned = await generateSignedPreKey(1, bobRegistration.identityKeyPair.privKey)
     const bobOneTime = await generatePreKeyPair(9)
-    const bobKyber = await generateKyberPreKey(5, bobRegistration.identityKeyPair.privKey)
+    const bobKyber = await generateKyberPreKey(
+        5,
+        bobRegistration.identityKeyPair.privKey,
+        options.kyberLastResort === true
+    )
     await bobStores.signal.setSignedPreKey(bobSigned)
     await bobStores.preKey.putPreKey(bobOneTime)
     await bobStores.preKey.putKyberPreKeys([bobKyber])
@@ -338,13 +342,12 @@ test('a state holding Kyber keys still receives classic messages on any runtime'
 })
 
 test(
-    'a failed session write keeps the one-time keys so the redelivery decrypts',
+    'a failed session write keeps the classic one-time key but the Kyber key is already spent',
     { skip },
     async () => {
         const { alice, bob, bundle, bobStores, bobKyber } = await buildParties()
         await alice.establishOutgoingSession(BOB_PQ, bundle)
-        const plaintext = TEXT_ENCODER.encode('redeliver me')
-        const encrypted = await alice.encryptMessage(BOB_PQ, plaintext)
+        const encrypted = await alice.encryptMessage(BOB_PQ, TEXT_ENCODER.encode('lost'))
 
         const setSession = bobStores.session.setSession.bind(bobStores.session)
         let failWrites = true
@@ -353,36 +356,103 @@ test(
             return setSession(address, record)
         }
         await assert.rejects(() => bob.decryptMessage(ALICE_PQ, encrypted), /disk full/)
-        assert.ok(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId))
+        assert.equal(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId), null)
         assert.ok(await bobStores.preKey.getPreKeyById(9))
 
         failWrites = false
-        const decrypted = await bob.decryptMessage(ALICE_PQ, encrypted)
-        assert.ok(uint8Equal(decrypted, plaintext))
-        assert.equal(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId), null)
-        assert.equal(await bobStores.preKey.getPreKeyById(9), null)
+        await assert.rejects(() => bob.decryptMessage(ALICE_PQ, encrypted), /invalid message mac/)
     }
 )
+
+test('a failed Kyber consumption fails the message and persists no session', { skip }, async () => {
+    const { alice, bob, bundle, bobStores, bobKyber } = await buildParties()
+    await alice.establishOutgoingSession(BOB_PQ, bundle)
+    const encrypted = await alice.encryptMessage(BOB_PQ, TEXT_ENCODER.encode('not delivered'))
+
+    bobStores.preKey.consumeKyberPreKeyById = async () => {
+        throw new Error('store offline')
+    }
+    await assert.rejects(() => bob.decryptMessage(ALICE_PQ, encrypted), /store offline/)
+
+    assert.equal(await bobStores.session.getSession(ALICE_PQ), null)
+    assert.equal(await bobStores.identity.getRemoteIdentity(ALICE), null)
+    assert.ok(await bobStores.preKey.getPreKeyById(9))
+    assert.ok(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId))
+})
 
 test(
-    'a failed pre-key cleanup after the session write does not fail the message',
+    'the one-time Kyber key is spent before the session write and the classic key after',
     { skip },
     async () => {
-        const { alice, bob, bundle, bobStores, bobKyber } = await buildParties()
+        const { alice, bob, bundle, bobStores } = await buildParties()
         await alice.establishOutgoingSession(BOB_PQ, bundle)
-        const plaintext = TEXT_ENCODER.encode('cleanup can fail')
-        const encrypted = await alice.encryptMessage(BOB_PQ, plaintext)
+        const encrypted = await alice.encryptMessage(BOB_PQ, TEXT_ENCODER.encode('ordered'))
 
-        bobStores.preKey.consumeKyberPreKeyById = async () => {
-            throw new Error('store offline')
+        const calls: string[] = []
+        const trace = <T extends object>(target: T, method: keyof T & string, label: string) => {
+            const original = (target[method] as (...args: unknown[]) => Promise<unknown>).bind(
+                target
+            )
+            Object.assign(target, {
+                [method]: async (...args: unknown[]) => {
+                    calls.push(label)
+                    return original(...args)
+                }
+            })
         }
-        const decrypted = await bob.decryptMessage(ALICE_PQ, encrypted)
+        trace(bobStores.preKey, 'consumeKyberPreKeyById', 'kyber')
+        trace(bobStores.identity, 'setRemoteIdentity', 'identity')
+        trace(bobStores.session, 'setSession', 'session')
+        trace(bobStores.preKey, 'consumePreKeyById', 'preKey')
 
-        assert.ok(uint8Equal(decrypted, plaintext))
-        assert.ok(await bobStores.session.getSession(ALICE_PQ))
-        assert.ok(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId))
+        await bob.decryptMessage(ALICE_PQ, encrypted)
+
+        assert.deepEqual(calls, ['kyber', 'identity', 'session', 'preKey'])
     }
 )
+
+test('a last-resort Kyber key stays after the message that used it', { skip }, async () => {
+    const { alice, bob, bundle, bobStores, bobKyber } = await buildParties({
+        kyberLastResort: true
+    })
+    await alice.establishOutgoingSession(BOB_PQ, bundle)
+    const plaintext = TEXT_ENCODER.encode('last resort')
+    const encrypted = await alice.encryptMessage(BOB_PQ, plaintext)
+
+    const decrypted = await bob.decryptMessage(ALICE_PQ, encrypted)
+
+    assert.ok(uint8Equal(decrypted, plaintext))
+    assert.ok(await bobStores.session.getSession(ALICE_PQ))
+    assert.ok(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId))
+})
+
+test('a failed classic one-time key cleanup is only logged', { skip }, async () => {
+    const { alice, bundle, bobStores, bobKyber } = await buildParties()
+    const warnings: { readonly message: string; readonly context: Record<string, unknown> }[] = []
+    const bob = new SignalProtocol(bobStores, {
+        ...createNoopLogger(),
+        warn: (message, context = {}) => {
+            warnings.push({ message, context })
+        }
+    })
+    await alice.establishOutgoingSession(BOB_PQ, bundle)
+    const plaintext = TEXT_ENCODER.encode('cleanup can fail')
+    const encrypted = await alice.encryptMessage(BOB_PQ, plaintext)
+
+    bobStores.preKey.consumePreKeyById = async () => {
+        throw new Error('store offline')
+    }
+    const decrypted = await bob.decryptMessage(ALICE_PQ, encrypted)
+
+    assert.ok(uint8Equal(decrypted, plaintext))
+    assert.ok(await bobStores.session.getSession(ALICE_PQ))
+    assert.equal(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId), null)
+    assert.deepEqual(
+        warnings.map((warning) => warning.message),
+        ['signal one-time prekey cleanup failed']
+    )
+    assert.equal(warnings[0].context.preKeyId, 9)
+})
 
 test('a failed session write keeps the classic one-time key for the redelivery', async () => {
     const aliceStores = newStores()

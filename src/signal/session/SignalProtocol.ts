@@ -436,6 +436,8 @@ export class SignalProtocol {
                 )
             }
 
+            await this.consumeUsedKyberPreKey(outcome.newSessionInfo)
+
             const nextRemoteIdentity =
                 outcome.newSessionInfo?.newIdentity ?? outcome.updatedSession.remote.pubKey
             const identityChanged =
@@ -448,44 +450,43 @@ export class SignalProtocol {
                 )
             }
             await this.stores.session.setSession(address, outcome.updatedSession)
-            await this.consumeUsedPreKeys(outcome.newSessionInfo)
+            await this.consumeUsedPreKey(outcome.newSessionInfo)
             return outcome.plaintext
         })
     }
 
     /**
-     * Drops the one-time keys a new session was built from, only once that
-     * session is persisted so a failed write leaves them for the redelivery.
-     * A failed cleanup is logged: the message and its session are already safe.
+     * Spends the Kyber pre-key a new session was built from, before that session
+     * is persisted. A failure propagates so the message is not delivered; a
+     * last-resort key is kept by the store.
      */
-    private async consumeUsedPreKeys(info: DecryptOutcome['newSessionInfo']): Promise<void> {
-        if (!info) {
+    private async consumeUsedKyberPreKey(info: DecryptOutcome['newSessionInfo']): Promise<void> {
+        const kyberPreKeyId = info?.usedKyberPreKeyId
+        if (kyberPreKeyId === null || kyberPreKeyId === undefined) {
             return
         }
-        if (info.usedPreKey !== null && info.usedPreKey !== undefined) {
-            try {
-                await this.stores.preKey.consumePreKeyById(info.usedPreKey)
-            } catch (error) {
-                this.logger.warn('signal one-time prekey cleanup failed', {
-                    preKeyId: info.usedPreKey,
-                    message: toError(error).message
-                })
-            }
-        }
         const preKeyStore = this.stores.preKey
-        if (
-            info.usedKyberPreKeyId !== null &&
-            info.usedKyberPreKeyId !== undefined &&
-            hasPqPreKeyStore(preKeyStore)
-        ) {
-            try {
-                await preKeyStore.consumeKyberPreKeyById(info.usedKyberPreKeyId)
-            } catch (error) {
-                this.logger.warn('signal kyber prekey cleanup failed', {
-                    kyberPreKeyId: info.usedKyberPreKeyId,
-                    message: toError(error).message
-                })
-            }
+        if (hasPqPreKeyStore(preKeyStore)) {
+            await preKeyStore.consumeKyberPreKeyById(kyberPreKeyId)
+        }
+    }
+
+    /**
+     * Drops the classic one-time pre-key a new session was built from, only once
+     * that session is persisted so a failed write leaves it for the redelivery.
+     * A failed cleanup is logged: the message and its session are already safe.
+     */
+    private async consumeUsedPreKey(info: DecryptOutcome['newSessionInfo']): Promise<void> {
+        if (!info || info.usedPreKey === null || info.usedPreKey === undefined) {
+            return
+        }
+        try {
+            await this.stores.preKey.consumePreKeyById(info.usedPreKey)
+        } catch (error) {
+            this.logger.warn('signal one-time prekey cleanup failed', {
+                preKeyId: info.usedPreKey,
+                message: toError(error).message
+            })
         }
     }
 

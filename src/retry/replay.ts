@@ -146,12 +146,10 @@ export class WaRetryReplayService {
         const pqSessionAddress = requesterIsSelf
             ? null
             : await this.findPqSessionAddress(requesterAddress)
-        if (!pqSessionAddress) {
-            await this.options.sessionResolver.ensureSession(requesterAddress, requesterJid)
-        }
-
-        const encrypted = await this.options.signalProtocol.encryptMessage(
-            pqSessionAddress ?? requesterAddress,
+        const encrypted = await this.encryptDirect(
+            requesterJid,
+            requesterAddress,
+            pqSessionAddress,
             plaintext
         )
         const deviceIdentity =
@@ -174,6 +172,34 @@ export class WaRetryReplayService {
             privacyTokenNode
         })
         return 'resent'
+    }
+
+    /**
+     * Encrypts on the selected post-quantum session while it exists, else on the
+     * classic one. A concurrent retry for another message can drop the twin between
+     * selection and encryption; any failure that leaves the twin in place is rethrown.
+     */
+    private async encryptDirect(
+        requesterJid: string,
+        requesterAddress: SignalAddress,
+        pqSessionAddress: SignalAddress | null,
+        plaintext: Uint8Array
+    ): ReturnType<SignalProtocol['encryptMessage']> {
+        if (pqSessionAddress) {
+            try {
+                return await this.options.signalProtocol.encryptMessage(pqSessionAddress, plaintext)
+            } catch (error) {
+                if (await this.options.sessionStore?.hasSession(pqSessionAddress)) {
+                    throw error
+                }
+                this.options.logger.debug('retry resend post-quantum session gone, using classic', {
+                    to: requesterJid,
+                    message: toError(error).message
+                })
+            }
+        }
+        await this.options.sessionResolver.ensureSession(requesterAddress, requesterJid)
+        return this.options.signalProtocol.encryptMessage(requesterAddress, plaintext)
     }
 
     private async findPqSessionAddress(address: SignalAddress): Promise<SignalAddress | null> {
