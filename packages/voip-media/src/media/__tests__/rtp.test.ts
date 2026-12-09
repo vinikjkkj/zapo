@@ -124,8 +124,14 @@ const EXTENSION_ELEMENT_CASES: readonly {
         offset: -1
     },
     {
-        name: 'the RFC 8285 profile is not the WA one',
+        name: 'the RFC 8285 one-byte profile is read too',
         header: extensionHeader([0x30, 0x01, 0, 0], 0xbede),
+        id: 3,
+        offset: 1
+    },
+    {
+        name: 'the two-byte profile is not read',
+        header: extensionHeader([0x30, 0x01, 0, 0], 0x1000),
         id: 3,
         offset: -1
     },

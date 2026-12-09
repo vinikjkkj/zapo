@@ -10,6 +10,9 @@ const RTP_VERSION = 2
  */
 export const WA_RTP_EXTENSION_PROFILE = 0xdebe
 
+/** The RFC's own one-byte profile, which the official client also reads next to the WA one. */
+const RFC_8285_ONE_BYTE_PROFILE = 0xbede
+
 /** Element id that ends a one-byte extension: nothing after it is read. */
 const RTP_EXTENSION_STOP_ID = 15
 
@@ -150,11 +153,13 @@ export class RtpHeader {
 
 /**
  * Offset in `header.extensionData` of the first data byte of the one-byte element `id`, or -1
- * when it is absent, cut short, behind the stop id or a malformed padding id, or the header is
- * not of the WA profile.
+ * when it is absent, cut short, behind the stop id or a malformed padding id, or the header
+ * carries neither one-byte profile.
  */
 export function findRtpExtensionElement(header: RtpHeader, id: number): number {
-    if (!header.extension || header.extensionProfile !== WA_RTP_EXTENSION_PROFILE) return -1
+    if (!header.extension) return -1
+    const profile = header.extensionProfile
+    if (profile !== WA_RTP_EXTENSION_PROFILE && profile !== RFC_8285_ONE_BYTE_PROFILE) return -1
     const data = header.extensionData
     for (let offset = 0; offset < data.length; ) {
         const head = data[offset]

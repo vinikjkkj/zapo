@@ -69,6 +69,11 @@ const VIDEO_ROTATION_CASES: readonly {
     {
         name: 'the RFC 8285 profile',
         header: header(1, 1, frameInfo(0x0b), true, 0xbede),
+        rotation: 3
+    },
+    {
+        name: 'another profile',
+        header: header(1, 1, frameInfo(0x0b), true, 0x1000),
         rotation: null
     },
     { name: 'no extension', header: header(1, 1), rotation: null }
