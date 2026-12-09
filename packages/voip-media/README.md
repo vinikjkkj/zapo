@@ -183,7 +183,8 @@ await audio.setOutput(headsetId)
 The plane carries H.264 access units; the browser's WebCodecs makes and shows them.
 `WaWebCallVideoSender` encodes a video track and hands each access unit to the plane, and
 `WaWebCallVideoReceiver` decodes the peer's frames as the plane reassembles them, and hands each
-one over with the rotation the sender stamped on it (`InboundVideoFrame.rotation`).
+one over with the last rotation its stream carried, or `null` until one arrives
+(`InboundVideoFrame.rotation`).
 
 ```ts
 import { WaWebCallVideoReceiver, WaWebCallVideoSender } from '@zapo-js/voip-media/web'

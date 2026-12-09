@@ -82,6 +82,12 @@ const EXTENSION_ELEMENT_CASES: readonly {
         offset: -1
     },
     {
+        name: 'a padding id with a length ends the scan',
+        header: extensionHeader([0x01, 0xaa, 0xbb, 0x30, 0x07, 0, 0, 0]),
+        id: 3,
+        offset: -1
+    },
+    {
         name: 'an element past the stop id is not found',
         header: extensionHeader([0x30, 0x01, 0xf0, 0x50, 0x01, 0, 0, 0]),
         id: 5,
