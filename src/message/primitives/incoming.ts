@@ -628,9 +628,17 @@ export function resolveUnavailableMessageKind(node: BinaryNode): WaUnavailableMe
     }
 }
 
-/** `status@broadcast`, or a group status (a `<status>` stanza from the group). */
-export function isStatusStanza(tag: string, from: string): boolean {
-    return isStatusBroadcastJid(from) || (tag === WA_NODE_TAGS.STATUS && isGroupJid(from))
+/**
+ * `status@broadcast`, or a group status: a `<status>` from the group, or a
+ * group `<message>` flagged with `<meta is_group_status="true">`.
+ */
+export function isStatusStanza(node: BinaryNode, from: string): boolean {
+    if (isStatusBroadcastJid(from)) return true
+    if (!isGroupJid(from)) return false
+    return (
+        node.tag === WA_NODE_TAGS.STATUS ||
+        findNodeChild(node, 'meta')?.attrs.is_group_status === 'true'
+    )
 }
 
 function buildFallbackAck(
@@ -666,7 +674,7 @@ export async function handleIncomingMessageAck(
     if (from && isNewsletterJid(from)) {
         return handleIncomingNewsletterMessage(node, options)
     }
-    const isStatus = from !== undefined && isStatusStanza(node.tag, from)
+    const isStatus = from !== undefined && isStatusStanza(node, from)
 
     let shouldSendStandardReceipt = true
     const nodeContent = node.content

@@ -867,6 +867,29 @@ test('incoming node coordinator routes a group <status> through the group path w
     assert.equal(unhandled.length, 0)
 })
 
+test('a group <message> flagged is_group_status is answered with class status', async () => {
+    const { coordinator, sent } = createStatusHarness()
+
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: {
+            id: 'GSTATUS2',
+            from: STATUS_GROUP,
+            type: 'text',
+            participant: STATUS_POSTER_DEVICE
+        },
+        content: [
+            { tag: 'meta', attrs: { is_group_status: 'true' } },
+            { tag: 'enc', attrs: { v: '2', type: 'skmsg' }, content: new Uint8Array([1]) }
+        ]
+    })
+
+    assert.deepEqual(
+        sent.map((node) => node.attrs),
+        [{ id: 'GSTATUS2', to: STATUS_GROUP, participant: STATUS_POSTER_DEVICE, class: 'status' }]
+    )
+})
+
 test('delivery receipt of a <message> from status@broadcast carries class status, a group message does not', async () => {
     const { coordinator, sent } = createStatusHarness()
     const enc = { tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1]) }
