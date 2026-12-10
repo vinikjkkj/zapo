@@ -1,13 +1,25 @@
-import { X25519 } from '@crypto'
+import { generateKem512KeyPair, kem512Decapsulate, kem512Encapsulate, X25519 } from '@crypto'
 import type { SignalKeyPair } from '@crypto/curves/types'
+import { ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES } from '@crypto/kem/constants'
 import { ConsoleLogger } from '@infra/log/ConsoleLogger'
 import type { Logger } from '@infra/log/types'
 import { proto } from '@proto'
 import { WA_DEFAULTS } from '@protocol/constants'
 import {
     NOISE_IK_NAME,
+    NOISE_IKKEM_FS_NAME,
     NOISE_XX_FALLBACK_NAME,
     NOISE_XX_NAME,
+    NOISE_XXKEM_FS_FALLBACK_NAME,
+    NOISE_XXKEM_FS_NAME,
+    PQ_IK_EPH_KEY_HEADER,
+    PQ_KEM_ALGO_MLKEM512,
+    PQ_SERVER_HELLO_TLV_HEADER_BYTES,
+    PQ_TLV_TAG_IK_CLIENT_CT,
+    PQ_TLV_TAG_IK_CLIENT_EPH,
+    PQ_TLV_TAG_IK_SERVER_CT,
+    PQ_TLV_TAG_KEM_ALGO,
+    PQ_TLV_TAG_SERVER_PUB,
     WA_PROTO_HEADER
 } from '@transport/noise/constants'
 import { buildLoginPayload, buildRegistrationPayload } from '@transport/noise/WaClientPayload'
@@ -16,8 +28,114 @@ import { verifyNoiseCertificateChain, type WaNoiseRootCa } from '@transport/nois
 import { WaNoiseHandshake } from '@transport/noise/WaNoiseHandshake'
 import type { WaNoiseSocket } from '@transport/noise/WaNoiseSocket'
 import type { WaNoiseConfig } from '@transport/types'
-import { concatBytes } from '@util/bytes'
+import { assertByteLength, concatBytes, uint8Equal } from '@util/bytes'
 import { toError } from '@util/primitives'
+
+export interface ParsedPqServerHelloPayload {
+    readonly serverMlkem512PublicKey: Uint8Array
+    readonly certificateChain: Uint8Array
+}
+
+export function parsePqServerHelloPayload(
+    decryptedPayload: Uint8Array
+): ParsedPqServerHelloPayload {
+    if (decryptedPayload.length < PQ_SERVER_HELLO_TLV_HEADER_BYTES) {
+        throw new Error(
+            `pq noise server hello payload too short (${decryptedPayload.length} < ${PQ_SERVER_HELLO_TLV_HEADER_BYTES})`
+        )
+    }
+    const algoTag = decryptedPayload[0]
+    const algoLen = (decryptedPayload[1] << 8) | decryptedPayload[2]
+    if (algoTag !== PQ_TLV_TAG_KEM_ALGO || algoLen !== PQ_KEM_ALGO_MLKEM512.length) {
+        throw new Error(
+            `pq noise unexpected kem algorithm tlv header (tag=0x${algoTag.toString(16)}, len=${algoLen})`
+        )
+    }
+    if (!uint8Equal(decryptedPayload.subarray(3, 11), PQ_KEM_ALGO_MLKEM512)) {
+        throw new Error('pq noise unsupported kem algorithm (expected MLKEM512)')
+    }
+    const pubTag = decryptedPayload[11]
+    const pubLen = (decryptedPayload[12] << 8) | decryptedPayload[13]
+    if (pubTag !== PQ_TLV_TAG_SERVER_PUB || pubLen !== ML_KEM_512_PUBLIC_KEY_BYTES) {
+        throw new Error(
+            `pq noise unexpected server kem key tlv header (tag=0x${pubTag.toString(16)}, len=${pubLen})`
+        )
+    }
+    return {
+        serverMlkem512PublicKey: decryptedPayload.slice(14, PQ_SERVER_HELLO_TLV_HEADER_BYTES),
+        certificateChain: decryptedPayload.slice(PQ_SERVER_HELLO_TLV_HEADER_BYTES)
+    }
+}
+
+export function encodePqServerHelloPayload(
+    serverMlkem512PublicKey: Uint8Array,
+    certificateChain: Uint8Array
+): Uint8Array {
+    assertByteLength(
+        serverMlkem512PublicKey,
+        ML_KEM_512_PUBLIC_KEY_BYTES,
+        'pq noise server ml-kem-512 public key must be 800 bytes'
+    )
+    const header = new Uint8Array(PQ_SERVER_HELLO_TLV_HEADER_BYTES)
+    header[0] = PQ_TLV_TAG_KEM_ALGO
+    header[1] = 0x00
+    header[2] = PQ_KEM_ALGO_MLKEM512.length
+    header.set(PQ_KEM_ALGO_MLKEM512, 3)
+    header[11] = PQ_TLV_TAG_SERVER_PUB
+    header[12] = (ML_KEM_512_PUBLIC_KEY_BYTES >> 8) & 0xff
+    header[13] = ML_KEM_512_PUBLIC_KEY_BYTES & 0xff
+    header.set(serverMlkem512PublicKey, 14)
+    return concatBytes([header, certificateChain])
+}
+
+export function encodePqIkClientCiphertextTlv(ciphertext: Uint8Array): Uint8Array {
+    assertByteLength(
+        ciphertext,
+        ML_KEM_512_CIPHERTEXT_BYTES,
+        'pq noise ml-kem-512 ciphertext must be 768 bytes'
+    )
+    const out = new Uint8Array(3 + ML_KEM_512_CIPHERTEXT_BYTES)
+    out[0] = PQ_TLV_TAG_IK_CLIENT_CT
+    out[1] = (ML_KEM_512_CIPHERTEXT_BYTES >> 8) & 0xff
+    out[2] = ML_KEM_512_CIPHERTEXT_BYTES & 0xff
+    out.set(ciphertext, 3)
+    return out
+}
+
+export function encodePqIkClientEphemeralTlv(ephemeralPublicKey: Uint8Array): {
+    readonly tlv: Uint8Array
+    readonly hashPayload: Uint8Array
+} {
+    assertByteLength(
+        ephemeralPublicKey,
+        ML_KEM_512_PUBLIC_KEY_BYTES,
+        'pq noise ml-kem-512 ephemeral public key must be 800 bytes'
+    )
+    const hashPayload = concatBytes([PQ_IK_EPH_KEY_HEADER, ephemeralPublicKey])
+    const tlv = new Uint8Array(3 + hashPayload.length)
+    tlv[0] = PQ_TLV_TAG_IK_CLIENT_EPH
+    tlv[1] = (hashPayload.length >> 8) & 0xff
+    tlv[2] = hashPayload.length & 0xff
+    tlv.set(hashPayload, 3)
+    return { tlv, hashPayload }
+}
+
+export function decodePqIkServerCiphertextTlv(tlv: Uint8Array): Uint8Array {
+    const expectedLength = 3 + ML_KEM_512_CIPHERTEXT_BYTES
+    if (tlv.length !== expectedLength) {
+        throw new Error(
+            `pq noise server ciphertext tlv length mismatch (${tlv.length} !== ${expectedLength})`
+        )
+    }
+    const tag = tlv[0]
+    const len = (tlv[1] << 8) | tlv[2]
+    if (tag !== PQ_TLV_TAG_IK_SERVER_CT || len !== ML_KEM_512_CIPHERTEXT_BYTES) {
+        throw new Error(
+            `pq noise invalid server ciphertext tlv header (tag=0x${tag.toString(16)}, len=${len})`
+        )
+    }
+    return tlv.slice(3)
+}
 
 function resolvePayload(
     payload: Uint8Array | (() => Uint8Array | Promise<Uint8Array>)
@@ -74,6 +192,7 @@ export class WaNoiseSession {
     private closedError: Error | null = null
     private noiseSocket: WaNoiseSocket | null = null
     private serverStaticKey: Uint8Array | null = null
+    private serverMlkem512PublicKey: Uint8Array | null = null
     private trustedRootCa: WaNoiseRootCa | undefined = undefined
     private readonly handshakeFrameTimeoutMs = WA_DEFAULTS.CONNECT_TIMEOUT_MS
 
@@ -89,7 +208,8 @@ export class WaNoiseSession {
         this.reset()
         this.logger.debug('noise session start', {
             isRegistered: config.isRegistered,
-            hasServerStaticKey: !!config.serverStaticKey
+            hasServerStaticKey: !!config.serverStaticKey,
+            pqMode: !!config.pqMode
         })
         const protocolHeader = config.protocolHeader ?? WA_PROTO_HEADER
         const introFrame =
@@ -104,6 +224,41 @@ export class WaNoiseSession {
         ])
         const verifyCertificates = config.verifyCertificateChain !== false
         this.trustedRootCa = config.trustedRootCa
+
+        if (config.pqMode) {
+            if (
+                config.serverStaticKey &&
+                config.serverStaticKey.length === 32 &&
+                config.serverMlkem512PublicKey &&
+                config.serverMlkem512PublicKey.length === ML_KEM_512_PUBLIC_KEY_BYTES
+            ) {
+                this.logger.debug('noise session attempting pq resume handshake (IKkem-FS)')
+                this.noiseSocket = await this.resumeHandshakePq(
+                    config.serverStaticKey,
+                    config.serverMlkem512PublicKey,
+                    config.clientStaticKeyPair,
+                    ephemeralKeyPair,
+                    payload,
+                    protocolHeader,
+                    verifyCertificates
+                )
+                await this.decodeBufferedPostHandshakeFrames()
+                this.logger.info('noise session established', { mode: 'pq_resume_or_fallback' })
+                return
+            }
+
+            this.logger.debug('noise session starting pq full handshake (XXkem-FS)')
+            this.noiseSocket = await this.fullHandshakePq(
+                config.clientStaticKeyPair,
+                ephemeralKeyPair,
+                payload,
+                protocolHeader,
+                verifyCertificates
+            )
+            await this.decodeBufferedPostHandshakeFrames()
+            this.logger.info('noise session established', { mode: 'pq_full' })
+            return
+        }
 
         if (config.serverStaticKey && config.serverStaticKey.length === 32) {
             this.logger.debug('noise session attempting resume handshake (IK)')
@@ -219,12 +374,17 @@ export class WaNoiseSession {
         this.closedError = null
         this.noiseSocket = null
         this.serverStaticKey = null
+        this.serverMlkem512PublicKey = null
         this.trustedRootCa = undefined
         this.writeChain = Promise.resolve()
     }
 
     public getServerStaticKey(): Uint8Array | null {
         return this.serverStaticKey
+    }
+
+    public getServerMlkem512PublicKey(): Uint8Array | null {
+        return this.serverMlkem512PublicKey
     }
 
     private async fullHandshake(
@@ -415,6 +575,230 @@ export class WaNoiseSession {
         }).finish()
         await this.sendHandshakeFrame(clientFinish)
         this.logger.trace('noise full handshake client finish sent')
+        return handshake.finish()
+    }
+
+    private async fullHandshakePq(
+        clientStaticKeyPair: SignalKeyPair,
+        ephemeralKeyPair: SignalKeyPair,
+        payload: Uint8Array,
+        protocolHeader: Uint8Array,
+        verifyCertificates: boolean
+    ): Promise<WaNoiseSocket> {
+        this.logger.trace('noise pq full handshake: send XXkem-FS client hello')
+        const handshake = new WaNoiseHandshake()
+        handshake.start(NOISE_XXKEM_FS_NAME, protocolHeader)
+        handshake.authenticate(ephemeralKeyPair.pubKey)
+
+        const clientHello = proto.HandshakeMessage.encode({
+            clientHello: {
+                ephemeral: ephemeralKeyPair.pubKey,
+                pqMode: proto.HandshakeMessage.HandshakePqMode.XXKEM_FS
+            }
+        }).finish()
+
+        const serverHello = await this.sendAndReceiveHandshakeFrame(clientHello)
+        return this.continueFullHandshakePq(
+            handshake,
+            serverHello,
+            clientStaticKeyPair,
+            ephemeralKeyPair,
+            payload,
+            verifyCertificates
+        )
+    }
+
+    private async resumeHandshakePq(
+        serverStaticKey: Uint8Array,
+        serverMlkem512PublicKey: Uint8Array,
+        clientStaticKeyPair: SignalKeyPair,
+        ephemeralKeyPair: SignalKeyPair,
+        payload: Uint8Array,
+        protocolHeader: Uint8Array,
+        verifyCertificates: boolean
+    ): Promise<WaNoiseSocket> {
+        const resumeResult = await this.tryResumeHandshakeWithIkPq(
+            serverStaticKey,
+            serverMlkem512PublicKey,
+            clientStaticKeyPair,
+            ephemeralKeyPair,
+            payload,
+            protocolHeader
+        )
+        if (resumeResult.socket) {
+            return resumeResult.socket
+        }
+        this.logger.debug('noise pq resume handshake fallback to XXkem-FSfallback')
+        return this.resumeHandshakeWithFallbackPq(
+            clientStaticKeyPair,
+            ephemeralKeyPair,
+            payload,
+            protocolHeader,
+            resumeResult.serverHelloFrame,
+            verifyCertificates
+        )
+    }
+
+    private async tryResumeHandshakeWithIkPq(
+        serverStaticKey: Uint8Array,
+        serverMlkem512PublicKey: Uint8Array,
+        clientStaticKeyPair: SignalKeyPair,
+        ephemeralKeyPair: SignalKeyPair,
+        payload: Uint8Array,
+        protocolHeader: Uint8Array
+    ): Promise<
+        | { readonly socket: WaNoiseSocket; readonly serverHelloFrame: null }
+        | { readonly socket: null; readonly serverHelloFrame: Uint8Array }
+    > {
+        this.logger.trace('noise pq resume handshake: send IKkem-FS client hello')
+        const handshake = new WaNoiseHandshake()
+        handshake.start(NOISE_IKKEM_FS_NAME, protocolHeader)
+        handshake.authenticate(serverStaticKey)
+        handshake.authenticate(ephemeralKeyPair.pubKey)
+
+        const { ciphertext: ct1, sharedSecret: ss1 } = kem512Encapsulate(serverMlkem512PublicKey)
+        handshake.authenticate(ct1)
+        handshake.mixIntoKey(ss1)
+
+        const clientKemEphemeral = await generateKem512KeyPair()
+        const { tlv: extendedEphemeral, hashPayload } = encodePqIkClientEphemeralTlv(
+            clientKemEphemeral.pubKey
+        )
+        handshake.authenticate(hashPayload)
+
+        const [es, ss] = await Promise.all([
+            X25519.scalarMult(ephemeralKeyPair.privKey, serverStaticKey),
+            X25519.scalarMult(clientStaticKeyPair.privKey, serverStaticKey)
+        ])
+
+        handshake.mixIntoKey(es)
+        const encryptedCombined = handshake.encrypt(
+            concatBytes([clientStaticKeyPair.pubKey, payload])
+        )
+        handshake.mixIntoKey(ss)
+
+        const clientHello = proto.HandshakeMessage.encode({
+            clientHello: {
+                ephemeral: ephemeralKeyPair.pubKey,
+                payload: encryptedCombined,
+                extendedCiphertext: encodePqIkClientCiphertextTlv(ct1),
+                extendedEphemeral,
+                pqMode: proto.HandshakeMessage.HandshakePqMode.IKKEM_FS
+            }
+        }).finish()
+
+        const serverHelloFrame = await this.sendAndReceiveHandshakeFrame(clientHello)
+        const parsed = proto.HandshakeMessage.decode(serverHelloFrame)
+        const serverHello = parsed.serverHello
+        if (!serverHello) {
+            throw new Error('noise pq resume handshake missing serverHello')
+        }
+        if (serverHello.static && serverHello.static.length > 0) {
+            return { socket: null, serverHelloFrame }
+        }
+
+        if (!serverHello.ephemeral) {
+            throw new Error('noise pq resume handshake missing server ephemeral')
+        }
+        if (!serverHello.extendedCiphertext) {
+            throw new Error('noise pq resume handshake missing server extendedCiphertext')
+        }
+        if (!serverHello.payload) {
+            throw new Error('noise pq resume handshake missing server payload')
+        }
+
+        const serverEphemeral = serverHello.ephemeral
+        handshake.authenticate(serverEphemeral)
+
+        const ct2 = decodePqIkServerCiphertextTlv(serverHello.extendedCiphertext)
+        const ss2 = kem512Decapsulate(clientKemEphemeral.privKey, ct2)
+        handshake.authenticate(ct2)
+        handshake.mixIntoKey(ss2)
+
+        const [ee, se] = await Promise.all([
+            X25519.scalarMult(ephemeralKeyPair.privKey, serverEphemeral),
+            X25519.scalarMult(clientStaticKeyPair.privKey, serverEphemeral)
+        ])
+        handshake.mixIntoKey(ee)
+        handshake.mixIntoKey(se)
+
+        handshake.decrypt(serverHello.payload)
+        this.serverStaticKey = serverStaticKey
+        this.serverMlkem512PublicKey = serverMlkem512PublicKey
+        this.logger.debug('noise pq resume handshake successful without fallback')
+        return { socket: handshake.finish(), serverHelloFrame: null }
+    }
+
+    private async resumeHandshakeWithFallbackPq(
+        clientStaticKeyPair: SignalKeyPair,
+        ephemeralKeyPair: SignalKeyPair,
+        payload: Uint8Array,
+        protocolHeader: Uint8Array,
+        serverHelloFrame: Uint8Array,
+        verifyCertificates: boolean
+    ): Promise<WaNoiseSocket> {
+        const fallback = new WaNoiseHandshake()
+        fallback.start(NOISE_XXKEM_FS_FALLBACK_NAME, protocolHeader)
+        fallback.authenticate(ephemeralKeyPair.pubKey)
+        return this.continueFullHandshakePq(
+            fallback,
+            serverHelloFrame,
+            clientStaticKeyPair,
+            ephemeralKeyPair,
+            payload,
+            verifyCertificates
+        )
+    }
+
+    private async continueFullHandshakePq(
+        handshake: WaNoiseHandshake,
+        serverHelloFrame: Uint8Array,
+        clientStaticKeyPair: SignalKeyPair,
+        ephemeralKeyPair: SignalKeyPair,
+        payload: Uint8Array,
+        verifyCertificates: boolean
+    ): Promise<WaNoiseSocket> {
+        this.logger.trace('noise continue pq full handshake')
+        const parsed = proto.HandshakeMessage.decode(serverHelloFrame)
+        const serverHello = parsed.serverHello
+        if (!serverHello?.ephemeral || !serverHello.static || !serverHello.payload) {
+            throw new Error('noise pq full handshake missing server hello fields')
+        }
+
+        const serverEphemeral = serverHello.ephemeral
+        handshake.authenticate(serverEphemeral)
+        handshake.mixIntoKey(await X25519.scalarMult(ephemeralKeyPair.privKey, serverEphemeral))
+
+        const serverStatic = handshake.decrypt(serverHello.static)
+        handshake.mixIntoKey(await X25519.scalarMult(ephemeralKeyPair.privKey, serverStatic))
+
+        const decryptedPayload = handshake.decrypt(serverHello.payload)
+        const { serverMlkem512PublicKey, certificateChain } =
+            parsePqServerHelloPayload(decryptedPayload)
+        if (verifyCertificates) {
+            await verifyNoiseCertificateChain(certificateChain, serverStatic, this.trustedRootCa)
+            this.logger.trace('noise pq certificate chain verified')
+        }
+        this.serverStaticKey = serverStatic
+        this.serverMlkem512PublicKey = serverMlkem512PublicKey
+
+        const { ciphertext, sharedSecret } = kem512Encapsulate(serverMlkem512PublicKey)
+        handshake.authenticate(ciphertext)
+        handshake.mixIntoKey(sharedSecret)
+
+        const encryptedClientStatic = handshake.encrypt(clientStaticKeyPair.pubKey)
+        handshake.mixIntoKey(await X25519.scalarMult(clientStaticKeyPair.privKey, serverEphemeral))
+        const encryptedPayload = handshake.encrypt(payload)
+
+        const clientFinish = proto.HandshakeMessage.encode({
+            clientFinish: {
+                static: encryptedClientStatic,
+                payload: encryptedPayload,
+                extendedCiphertext: ciphertext
+            }
+        }).finish()
+        await this.sendHandshakeFrame(clientFinish)
+        this.logger.trace('noise pq full handshake client finish sent')
         return handshake.finish()
     }
 

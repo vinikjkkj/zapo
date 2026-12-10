@@ -81,6 +81,10 @@ export interface WaNoiseConfig {
     readonly loginPayloadConfig?: WaLoginPayloadConfig
     readonly registrationPayloadConfig?: WaRegistrationPayloadConfig
     readonly serverStaticKey?: Uint8Array
+    /** Opt-in Post-Quantum Noise (`XXkem-FS` / `IKkem-FS` / `XXkem-FSfallback`). */
+    readonly pqMode?: boolean
+    /** Cached 800-byte server ML-KEM-512 public key for `IKkem-FS` 0-RTT resume. */
+    readonly serverMlkem512PublicKey?: Uint8Array
     readonly routingInfo?: Uint8Array
     readonly protocolHeader?: Uint8Array
     readonly verifyCertificateChain?: boolean

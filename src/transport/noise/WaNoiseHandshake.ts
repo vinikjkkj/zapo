@@ -22,10 +22,20 @@ export class WaNoiseHandshake {
     }
 
     public start(protocolName: Uint8Array, prologue: Uint8Array): void {
-        const hashInput = protocolName.length === 32 ? protocolName : sha256(protocolName)
+        let hashInput: Uint8Array
+        if (protocolName.length === 32) {
+            hashInput = protocolName
+        } else if (protocolName.length < 32) {
+            const padded = new Uint8Array(32)
+            padded.set(protocolName)
+            hashInput = padded
+        } else {
+            hashInput = sha256(protocolName)
+        }
         this.handshakeHash = hashInput
         this.chainingKey = hashInput
         this.cipherKey = this.handshakeHash
+        this.nonce = 0
         this.authenticate(prologue)
     }
 

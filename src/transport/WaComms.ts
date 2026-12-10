@@ -1,3 +1,4 @@
+import { ML_KEM_512_PUBLIC_KEY_BYTES } from '@crypto/kem/constants'
 import { ConsoleLogger } from '@infra/log/ConsoleLogger'
 import type { Logger } from '@infra/log/types'
 import { BoundedTaskQueue, BoundedTaskQueueFullError } from '@infra/perf/BoundedTaskQueue'
@@ -57,6 +58,7 @@ export class WaComms {
     private connectionGeneration: number
     private noiseSession: WaNoiseSession | null
     private lastServerStaticKey: Uint8Array | null
+    private lastServerMlkem512PublicKey: Uint8Array | null
     private lastInboundAtMs: number
     private frameProcessingQueue: Promise<void>
     private readonly frameHandlerQueue: BoundedTaskQueue
@@ -127,6 +129,7 @@ export class WaComms {
         this.connectionGeneration = 0
         this.noiseSession = null
         this.lastServerStaticKey = null
+        this.lastServerMlkem512PublicKey = null
         this.lastInboundAtMs = 0
         this.frameProcessingQueue = Promise.resolve()
         this.frameHandlerQueue = new BoundedTaskQueue(
@@ -314,6 +317,17 @@ export class WaComms {
             }
         }
         return this.lastServerStaticKey
+    }
+
+    public getServerMlkem512PublicKey(): Uint8Array | null {
+        if (this.noiseSession) {
+            const current = this.noiseSession.getServerMlkem512PublicKey()
+            if (current) {
+                this.lastServerMlkem512PublicKey = current
+                return current
+            }
+        }
+        return this.lastServerMlkem512PublicKey
     }
 
     private async openSocket(isReconnect: boolean): Promise<void> {
@@ -511,6 +525,7 @@ export class WaComms {
         this.routeDecodedFrames(buffered)
         this.resumeHandshakeFailures = 0
         this.lastServerStaticKey = session.getServerStaticKey()
+        this.lastServerMlkem512PublicKey = session.getServerMlkem512PublicKey()
         this.connected = true
         this.reconnectAttempts = 0
         this.logger.debug('comms connected and noise session established')
@@ -676,13 +691,17 @@ export class WaComms {
         readonly usedResumeHandshake: boolean
     } {
         const hasServerStaticKey = this.config.noise.serverStaticKey?.byteLength === 32
+        const hasResumeKeys = this.config.noise.pqMode
+            ? hasServerStaticKey &&
+              this.config.noise.serverMlkem512PublicKey?.byteLength === ML_KEM_512_PUBLIC_KEY_BYTES
+            : hasServerStaticKey
         if (
-            hasServerStaticKey &&
+            hasResumeKeys &&
             this.resumeHandshakeFailures < WA_DEFAULTS.NOISE_RESUME_FAILURES_BEFORE_FULL_HANDSHAKE
         ) {
             return { noiseConfig: this.config.noise, usedResumeHandshake: true }
         }
-        if (hasServerStaticKey) {
+        if (hasResumeKeys) {
             this.logger.info('noise resume temporarily disabled after previous failure(s)', {
                 failures: this.resumeHandshakeFailures
             })
@@ -690,7 +709,8 @@ export class WaComms {
         return {
             noiseConfig: {
                 ...this.config.noise,
-                serverStaticKey: undefined
+                serverStaticKey: undefined,
+                serverMlkem512PublicKey: undefined
             },
             usedResumeHandshake: false
         }
