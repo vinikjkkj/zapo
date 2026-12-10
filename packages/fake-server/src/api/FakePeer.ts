@@ -93,7 +93,11 @@ export class FakePeer {
     private readonly sentPlaintextById = new Map<string, proto.IMessage>()
     private readonly sentEncryptedById = new Map<
         string,
-        { readonly type: 'pkmsg' | 'msg'; readonly ciphertext: Uint8Array }
+        {
+            readonly type: 'pkmsg' | 'msg'
+            readonly ciphertext: Uint8Array
+            readonly asStatus: boolean
+        }
     >()
     private readonly senderKeysByGroup = new Map<string, FakeSenderKey>()
     private readonly groupsBootstrapped = new Set<string>()
@@ -153,7 +157,11 @@ export class FakePeer {
             // recipient asks for retry: same counter + ratchet key,
             // just an uncorrupted body.
             this.sentPlaintextById.set(id, message)
-            this.sentEncryptedById.set(id, { type, ciphertext })
+            this.sentEncryptedById.set(id, {
+                type,
+                ciphertext,
+                asStatus: options.asStatus === true
+            })
         }
         const stanza = (options.asStatus ? buildStatus : buildMessage)({
             id,
@@ -194,7 +202,7 @@ export class FakePeer {
             // a frame the recipient failed to decrypt.
             const enc: FakeEncChild = { type: stored.type, ciphertext: stored.ciphertext }
             const id = options.resendId ?? originalMsgId
-            const stanza = buildMessage({
+            const stanza = (stored.asStatus ? buildStatus : buildMessage)({
                 id,
                 from: this.jid,
                 type: 'text',
@@ -552,7 +560,7 @@ export class FakePeer {
 
         encChildren.push({ type: 'skmsg', ciphertext })
 
-        const groupStanza = buildMessage({
+        const groupStanza = (options.asStatus ? buildStatus : buildMessage)({
             id: options.id ?? this.nextId(),
             from: groupJid,
             participant: this.jid,

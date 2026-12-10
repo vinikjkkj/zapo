@@ -641,14 +641,18 @@ export function isStatusStanza(node: BinaryNode, from: string): boolean {
     )
 }
 
+/** Class of an ack or nack: any `<status>` tag, and every stanza in a status context. */
+export function isStatusAck(node: BinaryNode, from: string): boolean {
+    return node.tag === WA_NODE_TAGS.STATUS || isStatusStanza(node, from)
+}
+
 function buildFallbackAck(
     node: BinaryNode,
     id: string,
     from: string,
-    isStatus: boolean,
     options: WaIncomingMessageAckHandlerOptions
 ): BinaryNode {
-    return isStatus
+    return isStatusAck(node, from)
         ? buildAckNode({ kind: 'status', node, id, to: from })
         : buildAckNode({ kind: 'message', node, id, to: from, from: options.getMeJid?.() })
 }
@@ -807,7 +811,7 @@ export async function handleIncomingMessageAck(
     }
 
     if (node.attrs.type === WA_MESSAGE_TYPES.MEDIA_NOTIFY) {
-        const ackNode = buildFallbackAck(node, id, from, isStatus, options)
+        const ackNode = buildFallbackAck(node, id, from, options)
         options.logger.trace('sending inbound message ack', {
             id,
             to: from,
@@ -846,7 +850,7 @@ export async function handleIncomingMessageAck(
             timestampSeconds: parseOptionalInt(node.attrs.t),
             pushName
         })
-        const ackNode = buildFallbackAck(node, id, from, isStatus, options)
+        const ackNode = buildFallbackAck(node, id, from, options)
         options.logger.trace('acking unavailable incoming message', {
             id,
             to: from,

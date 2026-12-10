@@ -174,7 +174,7 @@ export class WaIncomingNodeCoordinator {
         if (handled) {
             return
         }
-        // Acked before it is reported: a throwing listener must not leave it unanswered.
+        // An unrouted status is answered before it is reported, so a throwing listener cannot skip it.
         if (node.tag === WA_NODE_TAGS.STATUS) {
             const ack = buildInboundAck(node)
             if (ack) {

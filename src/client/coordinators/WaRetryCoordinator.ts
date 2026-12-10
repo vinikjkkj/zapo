@@ -7,7 +7,7 @@ import { BoundedTaskQueue, BoundedTaskQueueFullError } from '@infra/perf/Bounded
 import type { IcdcMeta } from '@message/crypto/icdc'
 import {
     buildRecoveredIncomingEvent,
-    isStatusStanza,
+    isStatusAck,
     resolveUnavailableMessageKind
 } from '@message/primitives/incoming'
 import type { PeerDataOperationRequester } from '@message/primitives/peer-data-operation'
@@ -424,7 +424,7 @@ export class WaRetryCoordinator {
         try {
             const node = context.messageNode
             await this.deps.sendNode(
-                isStatusStanza(node, context.from)
+                isStatusAck(node, context.from)
                     ? buildAckNode({
                           kind: 'custom',
                           ackClass: WA_MESSAGE_TYPES.ACK_CLASS_STATUS,

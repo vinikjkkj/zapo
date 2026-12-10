@@ -737,9 +737,14 @@ test('decrypt-failure retry gives up past the retry ceiling (acks stanza, no rec
     assert.equal(placeholderRequests.length, 0)
 })
 
-test('decrypt-failure ack of a status carries the status class, type and participant', async () => {
+function toTagAndAttrs(nodes: readonly BinaryNode[]) {
+    return nodes.map((node) => ({ tag: node.tag, attrs: node.attrs }))
+}
+
+async function collectOverLimitDecryptFailureAcks(
+    overrides: Partial<WaRetryDecryptFailureContext>
+): Promise<BinaryNode[]> {
     const sentNodes: BinaryNode[] = []
-    const placeholderRequests: number[] = []
     const coordinator = new WaRetryCoordinator({
         logger: createNoopLogger(),
         retryStore: {
@@ -770,39 +775,92 @@ test('decrypt-failure ack of a status carries the status class, type and partici
         },
         getCurrentCredentials: () => null,
         peerDataOperation: {
-            request: async () => {
-                placeholderRequests.push(1)
-                return []
-            },
+            request: async () => [],
             send: async () => ({ messageId: 'unused' })
         },
         emitIncomingMessage: () => undefined
     })
 
     const handled = await coordinator.onDecryptFailure(
-        buildPlaceholderContext({
-            messageNode: { tag: 'status', attrs: { type: 'media' } },
-            stanzaId: 'status-over-limit',
-            from: 'status@broadcast',
-            participant: '120000000000001:3@lid',
-            t: String(Math.trunc(Date.now() / 1000))
-        }),
+        buildPlaceholderContext({ t: String(Math.trunc(Date.now() / 1000)), ...overrides }),
         new Error('signal session not found')
     )
 
     assert.equal(handled, true)
     await flushMicrotasks()
     await new Promise((resolve) => setTimeout(resolve, 250))
-    assert.equal(sentNodes.length, 1)
-    assert.equal(sentNodes[0].tag, 'ack')
-    assert.deepEqual(sentNodes[0].attrs, {
-        class: 'status',
-        id: 'status-over-limit',
-        to: 'status@broadcast',
-        type: 'media',
-        participant: '120000000000001:3@lid',
-        error: '500'
+    return sentNodes
+}
+
+test('decrypt-failure ack of a status carries the status class, type and participant', async () => {
+    const sentNodes = await collectOverLimitDecryptFailureAcks({
+        messageNode: { tag: 'status', attrs: { type: 'media' } },
+        stanzaId: 'status-over-limit',
+        from: 'status@broadcast',
+        participant: '120000000000001:3@lid'
     })
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'status',
+                id: 'status-over-limit',
+                to: 'status@broadcast',
+                type: 'media',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        }
+    ])
+})
+
+test('decrypt-failure ack of a <status> from a user JID carries the status class', async () => {
+    const sentNodes = await collectOverLimitDecryptFailureAcks({
+        messageNode: { tag: 'status', attrs: { type: 'text' } },
+        stanzaId: 'user-status-over-limit',
+        from: '120000000000001@lid'
+    })
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'status',
+                id: 'user-status-over-limit',
+                to: '120000000000001@lid',
+                type: 'text',
+                error: '500'
+            }
+        }
+    ])
+})
+
+test('decrypt-failure ack of a group <message> flagged is_group_status carries the status class', async () => {
+    const sentNodes = await collectOverLimitDecryptFailureAcks({
+        messageNode: {
+            tag: 'message',
+            attrs: { type: 'text' },
+            content: [{ tag: 'meta', attrs: { is_group_status: 'true' } }]
+        },
+        stanzaId: 'group-status-over-limit',
+        from: '120363000000000000@g.us',
+        participant: '120000000000001:3@lid'
+    })
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'status',
+                id: 'group-status-over-limit',
+                to: '120363000000000000@g.us',
+                type: 'text',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        }
+    ])
 })
 
 test('retry coordinator serializes outbound receipt tracking per message id', async () => {

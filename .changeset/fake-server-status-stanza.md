@@ -2,4 +2,4 @@
 '@zapo-js/fake-server': minor
 ---
 
-Add `buildStatus` to build a top-level `<status>` push stanza, and a `FakePeer.sendMessage` `asStatus` option that delivers a peer's status as `<status>` instead of `<message>`.
+Add `buildStatus` to build a top-level `<status>` push stanza, and a `SendMessageOptions.asStatus` option that delivers a peer's message (pairwise or group) as `<status>` instead of `<message>`. `FakePeer.replaySentMessage` replays a status as `<status>`.

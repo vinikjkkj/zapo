@@ -22,22 +22,18 @@ import type {
     WaRegistrationCodeEvent
 } from '@client/types'
 import type { Logger } from '@infra/log/types'
+import { isStatusAck } from '@message/primitives/incoming'
 import {
     WA_CALL_NODE_ATTRS,
     WA_CALL_RECEIPT_PAYLOAD_TAGS,
     WA_DISCONNECT_REASONS,
     WA_MESSAGE_TAGS,
     WA_MESSAGE_TYPES,
+    WA_NACK_REASONS,
     WA_NODE_TAGS,
     WA_NOTIFICATION_TYPES
 } from '@protocol/constants'
-import {
-    isLidJid,
-    isNewsletterJid,
-    isStatusBroadcastJid,
-    normalizeDeviceJid,
-    toUserJid
-} from '@protocol/jid'
+import { isLidJid, isNewsletterJid, normalizeDeviceJid, toUserJid } from '@protocol/jid'
 import type { WaConnectionCode, WaDisconnectReason } from '@protocol/stream'
 import { normalizeUsername } from '@protocol/username'
 import { buildAckNode, buildReceiptNode } from '@transport/node/builders/global'
@@ -142,7 +138,7 @@ const RECEIPT_RETRY_TYPES = new Set<string>([
 /**
  * Builds the inbound ack for `message`/`receipt`/`notification`/`status` tags.
  * Returns `null` for other tags or when required attrs are missing (a `<status>`
- * needs `id`, `from` and `type`).
+ * needs `id` and `from`; without `type` it is nacked as a parse error).
  */
 export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     if (node.tag === WA_MESSAGE_TAGS.MESSAGE) {
@@ -151,7 +147,7 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
         if (!id || !from) {
             return null
         }
-        if (isStatusBroadcastJid(from)) {
+        if (isStatusAck(node, from)) {
             return buildAckNode({ kind: 'status', node, id, to: from })
         }
         return buildAckNode({ kind: 'message', node, id, to: from })
@@ -183,16 +179,21 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     }
     if (node.tag === WA_NODE_TAGS.STATUS) {
         const { id, from, type } = node.attrs
-        if (!id || !from || !type) {
+        if (!id || !from) {
             return null
         }
-        return buildAckNode({
-            kind: 'status',
-            node,
-            id,
-            to: from,
-            includeParticipant: !isNewsletterJid(from)
-        })
+        const includeParticipant = !isNewsletterJid(from)
+        if (!type) {
+            return buildAckNode({
+                kind: 'nack',
+                stanzaTag: WA_NODE_TAGS.STATUS,
+                id,
+                to: from,
+                participant: includeParticipant ? node.attrs.participant : undefined,
+                error: WA_NACK_REASONS.PARSING_ERROR
+            })
+        }
+        return buildAckNode({ kind: 'status', node, id, to: from, includeParticipant })
     }
     return null
 }
