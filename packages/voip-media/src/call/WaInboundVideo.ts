@@ -1,8 +1,8 @@
 import { setBoundedMapEntry } from '../collections.js'
 import { isLogLevelEnabled, type Logger } from '../logger.js'
 import { H264Depacketizer } from '../media/h264.js'
-import type { RtpHeader } from '../media/rtp.js'
-import type { InboundVideoFrame } from '../types.js'
+import { findRtpExtensionElement, type RtpHeader } from '../media/rtp.js'
+import type { InboundVideoFrame, VideoRotation } from '../types.js'
 
 /** Reassembly buffers kept per inbound video SSRC, at least; the oldest is dropped on overflow. */
 export const MAX_H264_DEPACKETIZERS = 8
@@ -10,9 +10,23 @@ export const MAX_H264_DEPACKETIZERS = 8
 /** Shortest gap between two key frame requests while no key frame has arrived. */
 const KEY_FRAME_REQUEST_INTERVAL_MS = 300
 
-/** Reassembly and key frame requests of one inbound video SSRC; a request names one stream. */
+/** Id of the frame-info extension element; the sender's rotation rides in its first byte. */
+const FRAME_INFO_ELEMENT_ID = 3
+
+/** The bits of that byte that carry the rotation. */
+const FRAME_INFO_ROTATION_MASK = 0x03
+
+/** The rotation a packet's frame-info element carries, or null when it has none. */
+export function videoRotation(header: RtpHeader): VideoRotation | null {
+    const at = findRtpExtensionElement(header, FRAME_INFO_ELEMENT_ID)
+    if (at < 0) return null
+    return (header.extensionData[at] & FRAME_INFO_ROTATION_MASK) as VideoRotation
+}
+
+/** Reassembly, rotation and key frame requests of one inbound video SSRC. */
 interface InboundVideoStream {
     readonly depacketizer: H264Depacketizer
+    rotation: VideoRotation | null
     keyFrameReceived: boolean
     lastKeyFrameRequestAt: number
 }
@@ -47,6 +61,7 @@ export class WaInboundVideo {
         if (!stream) {
             stream = {
                 depacketizer: new H264Depacketizer(),
+                rotation: null,
                 keyFrameReceived: false,
                 lastKeyFrameRequestAt: 0
             }
@@ -58,6 +73,9 @@ export class WaInboundVideo {
                 (_ssrc, evicted) => evicted.depacketizer.reset()
             )
         }
+        const rotationBefore = stream.rotation
+        const packetRotation = videoRotation(header)
+        if (packetRotation !== null) stream.rotation = packetRotation
         const frames = stream.depacketizer.push(
             payload,
             header.timestamp,
@@ -89,7 +107,9 @@ export class WaInboundVideo {
                 timestamp: frame.timestamp,
                 keyFrame: frame.keyFrame,
                 data: frame.data,
-                senderId
+                senderId,
+                // A frame flushed by this packet's timestamp change predates the packet.
+                rotation: frame.timestamp === header.timestamp ? stream.rotation : rotationBefore
             })
         }
     }
