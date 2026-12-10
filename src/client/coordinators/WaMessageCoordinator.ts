@@ -995,7 +995,7 @@ export class WaMessageCoordinator {
         const parentIsOurs = isAddonParentOurs({
             targetMessageKey: addon.targetMessageKey,
             addonFromMe: event.key.fromMe,
-            chatIsGroup: event.key.isGroup,
+            isGroupOrBroadcast: event.key.isGroup || event.key.isBroadcast,
             ownJids
         })
         const senderPairs = buildAddonSenderPairs({

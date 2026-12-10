@@ -801,6 +801,27 @@ test('history sync attributes a self-sent 1:1 message to this account, not the t
     assert.equal(capture.messages[0].participantJid, undefined)
 })
 
+test('history sync treats an empty originalSelfAuthorUserJidString on a self-sent 1:1 message as absent', async () => {
+    const capture = await runConversation(
+        {
+            id: '5511444444444@s.whatsapp.net',
+            messages: [
+                {
+                    message: {
+                        key: { remoteJid: '5511444444444@s.whatsapp.net', id: 'D3', fromMe: true },
+                        originalSelfAuthorUserJidString: '',
+                        message: { conversation: 'mine' },
+                        messageTimestamp: 1_722_000_000
+                    }
+                }
+            ]
+        },
+        '5599999999999:7@s.whatsapp.net'
+    )
+
+    assert.equal(capture.messages[0].senderJid, '5599999999999@s.whatsapp.net')
+})
+
 test('history sync keeps the thread jid for a self-sent 1:1 message when the account jid is unknown', async () => {
     const capture = await runConversation({
         id: '5511444444444@s.whatsapp.net',

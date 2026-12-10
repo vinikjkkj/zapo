@@ -619,7 +619,7 @@ function persistHistoryMessage(
     state.messagesCount += 1
     const authorJid = resolveWebMessageInfoAuthor(message.authorInfo, deps.meJid, threadJid)
     const isGroupOrBroadcast = isGroupJid(threadJid) || isBroadcastJid(threadJid)
-    const ownJid = message.authorInfo.originalSelfAuthorUserJidString ?? deps.meJid
+    const ownJid = message.authorInfo.originalSelfAuthorUserJidString || deps.meJid
     const oneToOneSender = authorJid ?? (message.fromMe && ownJid ? toUserJid(ownJid) : threadJid)
     pushWrite(
         state,

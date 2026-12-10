@@ -515,7 +515,8 @@ test('tryDecryptAddon does not try our own jids as the parent author for a peer 
                 { from: PEER_LID },
                 editAddon({ remoteJid: OWN_LID, fromMe: true, id: 'peer-parent' }, encPayload, iv)
             )
-        )
+        ),
+        /unable to authenticate data/
     )
 
     assert.deepEqual(emitted, [])

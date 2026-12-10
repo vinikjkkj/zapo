@@ -312,7 +312,7 @@ test('mailbox persist attributes an own status broadcast to the own account, not
             keyOverrides: {
                 id: 'own-status',
                 remoteJid: 'status@broadcast',
-                participant: '111111111111111@lid',
+                participant: '111111111111111:5@lid',
                 isGroup: false,
                 isBroadcast: true,
                 fromMe: true

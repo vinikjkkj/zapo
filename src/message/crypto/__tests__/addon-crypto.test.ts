@@ -431,7 +431,7 @@ test('isAddonParentOurs compares the target fromMe with the addon fromMe in a 1:
         isAddonParentOurs({
             targetMessageKey: { remoteJid: '56410217926709@lid', fromMe: targetFromMe, id: 'P1' },
             addonFromMe,
-            chatIsGroup: false,
+            isGroupOrBroadcast: false,
             ownJids
         })
 
@@ -443,33 +443,46 @@ test('isAddonParentOurs compares the target fromMe with the addon fromMe in a 1:
         isAddonParentOurs({
             targetMessageKey: { remoteJid: '56410217926709@lid', id: 'P1' },
             addonFromMe: false,
-            chatIsGroup: false,
+            isGroupOrBroadcast: false,
             ownJids
         }),
         true
     )
 })
 
-test('isAddonParentOurs reads the target participant in a group, whatever the fromMe flags say', () => {
+test('isAddonParentOurs reads a group or broadcast parent from the fromMe flags, then the participant', () => {
     const ownJids = ['142971525722223@lid', '5511999999999@s.whatsapp.net']
-    const parentOurs = (participant: string | undefined, addonFromMe: boolean) =>
+    const parentOurs = (
+        remoteJid: string,
+        targetFromMe: boolean,
+        addonFromMe: boolean,
+        participant?: string
+    ) =>
         isAddonParentOurs({
-            targetMessageKey: {
-                remoteJid: '120363000000000000@g.us',
-                fromMe: addonFromMe,
-                id: 'P1',
-                participant
-            },
+            targetMessageKey: { remoteJid, fromMe: targetFromMe, id: 'P1', participant },
             addonFromMe,
-            chatIsGroup: true,
+            isGroupOrBroadcast: true,
             ownJids
         })
+    const GROUP = '120363000000000000@g.us'
 
-    assert.equal(parentOurs('142971525722223:7@lid', false), true)
-    assert.equal(parentOurs('5511999999999@s.whatsapp.net', true), true)
-    assert.equal(parentOurs('56410217926709@lid', true), false)
-    assert.equal(parentOurs(undefined, true), false)
-    assert.equal(parentOurs('', false), false)
+    assert.equal(
+        parentOurs(GROUP, true, true),
+        true,
+        'our addon on our message carries no participant'
+    )
+    assert.equal(
+        parentOurs(GROUP, true, false, '142971525722223@lid'),
+        false,
+        "the peer's own message"
+    )
+    assert.equal(parentOurs(GROUP, false, false, '142971525722223:7@lid'), true)
+    assert.equal(parentOurs(GROUP, false, true, '5511999999999@s.whatsapp.net'), true)
+    assert.equal(parentOurs(GROUP, false, false, '56410217926709@lid'), false)
+    assert.equal(parentOurs(GROUP, false, true, '56410217926709@lid'), false)
+    assert.equal(parentOurs(GROUP, false, false, ''), false)
+    assert.equal(parentOurs('status@broadcast', false, false, '142971525722223@lid'), true)
+    assert.equal(parentOurs('status@broadcast', false, false, '56410217926709@lid'), false)
 })
 
 test('buildAddonSenderPairs keeps a sender outside lid/pn on the as-received rung', () => {

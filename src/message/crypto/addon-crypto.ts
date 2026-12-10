@@ -75,18 +75,20 @@ export function collectUniqueUserJids(
 
 /**
  * Whether the parent of an addon was authored by this account. The target
- * key's `fromMe` is relative to the addon's sender, so in 1:1 the parent is
- * ours exactly when it agrees with the addon's own `fromMe`; in a group the
- * key's `participant` names the parent's author. `ownJids` are bare user JIDs.
+ * key's `fromMe` is relative to the addon's sender: a `fromMe` target is the
+ * sender's own message. Otherwise, in 1:1 the parent is ours when the addon is
+ * the peer's, and in a group or broadcast the key's `participant` names the
+ * author. `ownJids` are bare user JIDs.
  */
 export function isAddonParentOurs(input: {
     readonly targetMessageKey: Proto.IMessageKey
     readonly addonFromMe: boolean
-    readonly chatIsGroup: boolean
+    readonly isGroupOrBroadcast: boolean
     readonly ownJids: readonly string[]
 }): boolean {
-    const { targetMessageKey, addonFromMe, chatIsGroup, ownJids } = input
-    if (!chatIsGroup) return !!targetMessageKey.fromMe === addonFromMe
+    const { targetMessageKey, addonFromMe, isGroupOrBroadcast, ownJids } = input
+    if (targetMessageKey.fromMe) return addonFromMe
+    if (!isGroupOrBroadcast) return !addonFromMe
     const author = collectUniqueUserJids(targetMessageKey.participant)[0]
     return author !== undefined && ownJids.includes(author)
 }
