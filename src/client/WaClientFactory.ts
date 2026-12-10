@@ -863,7 +863,11 @@ export function buildWaClientDependencies(input: {
         peerDataOperation,
         isGroupHistorySendEnabled: () =>
             abPropsCoordinator.getConfigValue<boolean>('group_history_send'),
-        getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name)
+        getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
+        getOwnJids: () => {
+            const credentials = getCurrentCredentials()
+            return [credentials?.meLid, credentials?.meJid]
+        }
     })
 
     const retryCoordinator = new WaRetryCoordinator({
