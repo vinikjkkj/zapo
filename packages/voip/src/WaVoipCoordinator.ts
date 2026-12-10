@@ -231,7 +231,7 @@ export class WaVoipCoordinator {
     /**
      * Ask the peer for a video key frame, for a consumer that joins a flowing call or lost
      * frames. `ssrc` is an `InboundVideoFrame.ssrc`: pass it in a group call, or every sender
-     * is asked for an IDR; without it every inbound stream seen so far is asked. Paced at
+     * is asked for an IDR; without it every inbound stream still tracked is asked. Paced at
      * 500 ms per stream. `false` means nothing went out: no such stream yet, remote media,
      * paced, or a failed send. Throws on an unknown `callId`.
      */

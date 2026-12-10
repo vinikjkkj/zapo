@@ -339,6 +339,17 @@ test('a key frame asked automatically defers the external request of its stream'
     assert.deepEqual(drain(requests), [FIRST])
 })
 
+test('an automatic request that did not leave does not defer the external one', () => {
+    const requests = keyFrameRequests()
+    requests.sends = false
+    requests.video.push(header(FIRST, 1), DELTA, 1000, undefined)
+    assert.deepEqual(drain(requests), [FIRST])
+
+    requests.sends = true
+    assert.equal(requests.video.requestKeyFrames(1001, FIRST), true)
+    assert.deepEqual(drain(requests), [FIRST])
+})
+
 test('a key frame asked from outside holds the automatic requests of other streams for the gap', () => {
     const requests = keyFrameRequests()
     openStreamsWithoutKeyFrame(requests, FIRST, SECOND)

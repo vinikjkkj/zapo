@@ -34,6 +34,8 @@ interface InboundVideoStream {
     rotation: VideoRotation | null
     keyFrameReceived: boolean
     lastKeyFrameRequestAt: number
+    /** Last request that left; external requests pace on it, so a failed automatic one holds none. */
+    lastKeyFrameSentAt: number
 }
 
 export interface WaInboundVideoOptions {
@@ -69,7 +71,8 @@ export class WaInboundVideo {
                 depacketizer: new H264Depacketizer(),
                 rotation: null,
                 keyFrameReceived: false,
-                lastKeyFrameRequestAt: 0
+                lastKeyFrameRequestAt: 0,
+                lastKeyFrameSentAt: 0
             }
             setBoundedMapEntry(
                 this.streams,
@@ -98,7 +101,7 @@ export class WaInboundVideo {
             ) {
                 stream.lastKeyFrameRequestAt = now
                 this.lastKeyFrameRequestAt = now
-                this.requestKeyFrame(header.ssrc)
+                if (this.requestKeyFrame(header.ssrc)) stream.lastKeyFrameSentAt = now
             }
             if (this.traceEnabled) {
                 this.logger.trace('video frame assembled', {
@@ -121,7 +124,7 @@ export class WaInboundVideo {
     }
 
     /**
-     * Asks for a key frame on the stream `ssrc`, or on every stream seen so far, for a consumer
+     * Asks for a key frame on the stream `ssrc`, or on every stream still tracked, for a consumer
      * that joins a flowing stream or lost frames after the first key frame. Paced per stream
      * together with the automatic requests; true when at least one request left.
      */
@@ -139,7 +142,7 @@ export class WaInboundVideo {
 
     /** Stamps the pacing only when the request left, so one that failed can be retried at once. */
     private requestStreamKeyFrame(ssrc: number, stream: InboundVideoStream, now: number): boolean {
-        if (now - stream.lastKeyFrameRequestAt < EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS) {
+        if (now - stream.lastKeyFrameSentAt < EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS) {
             return false
         }
         try {
@@ -152,6 +155,7 @@ export class WaInboundVideo {
             return false
         }
         stream.lastKeyFrameRequestAt = now
+        stream.lastKeyFrameSentAt = now
         this.lastKeyFrameRequestAt = now
         return true
     }
