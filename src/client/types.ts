@@ -527,14 +527,15 @@ export interface WaIncomingNodeHandlerRegistration {
 /**
  * Predicate evaluated against every inbound stanza. Return `true` to drop the
  * stanza before any handler runs – the coordinator still sends the appropriate
- * ack for `message`/`receipt`/`notification` so the server stops re-delivering.
+ * ack for `message`/`receipt`/`notification`/`status` so the server stops
+ * re-delivering. A dropped `<status>` is acked when it carries `id`, `from` and `type`.
  *
  * Stream-control nodes and the connection-critical `success`/`failure` tags
  * bypass filters to keep the auth flow intact.
  */
 export type WaIncomingStanzaFilter = (node: BinaryNode) => boolean | Promise<boolean>
 
-/** Stanza tags addressable through {@link WaIgnoreKey}. */
+/** Stanza tags addressable through {@link WaIgnoreKey}; a `<status>` stanza counts as `message`. */
 export type WaIgnoreStanzaKind =
     | 'message'
     | 'receipt'
@@ -1708,7 +1709,11 @@ export interface WaClientEventMap {
     readonly debug_privacy_token: (event: WaPrivacyTokenUpdateEvent) => void
     /** **debug** – any error surfaced through the client error pipeline (already logged). */
     readonly debug_client_error: (event: { readonly error: Error }) => void
-    /** **debug** – incoming stanzas with no registered handler (lets you spot protocol features the lib doesn't model yet). */
+    /**
+     * **debug** – incoming stanzas with no registered handler (lets you spot protocol features
+     * the lib doesn't model yet). An unhandled `<status>` is acked before this fires, provided it
+     * carries `id`, `from` and `type`.
+     */
     readonly debug_unhandled_stanza: (event: WaIncomingUnhandledStanzaEvent) => void
     /** **debug** – each decrypted `<enc>` payload, before the library decodes it (fires even when decoding then fails). */
     readonly debug_decrypted_payload: (event: WaIncomingDecryptedPayloadEvent) => void

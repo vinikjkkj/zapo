@@ -18,6 +18,8 @@ import type {
     WaAppStateMutationEvent,
     WaGroupEvent,
     WaGroupEventAction,
+    WaIncomingMessageEvent,
+    WaIncomingUnhandledStanzaEvent,
     WaOfflineThreadMetadataEvent,
     WaOutgoingMessageEvent
 } from '@client/types'
@@ -26,6 +28,7 @@ import { createNoopLogger } from '@infra/log/types'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { getContextInfo } from '@message/context-info'
 import { unpadPkcs7 } from '@message/encode/padding'
+import { handleIncomingMessageAck } from '@message/primitives/incoming'
 import type { WaSendMessageContent } from '@message/types'
 import { proto, type Proto } from '@proto'
 import {
@@ -716,18 +719,65 @@ test('incoming node coordinator stanza filters skip success and failure tags', a
     assert.equal(failureEmitted, 1)
 })
 
-test('incoming node coordinator acks a <status> stanza it does not decode', async () => {
-    const { runtime: baseRuntime, unhandled } = createIncomingRuntime()
+const STATUS_POSTER_DEVICE = '5511999990000:7@s.whatsapp.net'
+const STATUS_POSTER_USER = '5511999990000@s.whatsapp.net'
+const STATUS_GROUP = '120363000000000000@g.us'
+const STATUS_NEWSLETTER = '120363111111111111@newsletter'
+
+function paddedConversation(text: string): Uint8Array {
+    const encoded = proto.Message.encode({ conversation: text }).finish()
+    const out = new Uint8Array(encoded.length + 1)
+    out.set(encoded, 0)
+    out[encoded.length] = 1
+    return out
+}
+
+function createStatusHarness(
+    options: {
+        readonly decrypt?: () => Promise<Uint8Array>
+        readonly emitUnhandledThrows?: boolean
+    } = {}
+) {
+    const { runtime: baseRuntime } = createIncomingRuntime()
     const sent: BinaryNode[] = []
-    const runtime = {
-        ...baseRuntime,
-        sendNode: async (node: BinaryNode) => {
-            sent.push(node)
+    const emitted: WaIncomingMessageEvent[] = []
+    const unhandled: WaIncomingUnhandledStanzaEvent[] = []
+    const order: string[] = []
+    const sendNode = async (node: BinaryNode) => {
+        order.push('send')
+        sent.push(node)
+    }
+    const emitUnhandled = (event: WaIncomingUnhandledStanzaEvent) => {
+        order.push('unhandled')
+        unhandled.push(event)
+        if (options.emitUnhandledThrows) {
+            throw new Error('listener failed')
         }
+    }
+    const messageOptions: Parameters<typeof handleIncomingMessageAck>[1] = {
+        logger: createNoopLogger(),
+        sendNode,
+        getMeJid: () => '5511000000000@s.whatsapp.net',
+        signalProtocol: {
+            decryptMessage: options.decrypt ?? (async () => paddedConversation('a status update'))
+        } as never,
+        senderKeyManager: {
+            decryptGroupMessage: async () => paddedConversation('a status update'),
+            processSenderKeyDistributionPayload: async () => undefined
+        } as never,
+        emitIncomingMessage: (event) => {
+            emitted.push(event)
+        },
+        emitUnhandledStanza: emitUnhandled
     }
     const coordinator = new WaIncomingNodeCoordinator({
         logger: createNoopLogger(),
-        runtime,
+        runtime: {
+            ...baseRuntime,
+            sendNode,
+            handleIncomingMessageNode: (node) => handleIncomingMessageAck(node, messageOptions),
+            emitUnhandledIncomingNode: emitUnhandled
+        },
         offlineResume: {
             trackOfflineStanza() {},
             handleOfflinePreview() {},
@@ -737,80 +787,334 @@ test('incoming node coordinator acks a <status> stanza it does not decode', asyn
             isResuming: false
         } as never
     })
+    return { coordinator, sent, emitted, unhandled, order }
+}
 
-    // A contact's status update: the poster rides on `participant`.
+test('incoming node coordinator decrypts a <status> stanza and answers with class status', async () => {
+    const { coordinator, sent, emitted, unhandled } = createStatusHarness()
+
     await coordinator.handleIncomingNode({
         tag: 'status',
         attrs: {
             id: 'STATUS1',
             from: 'status@broadcast',
             type: 'media',
-            participant: '5511999990000@s.whatsapp.net',
+            participant: STATUS_POSTER_DEVICE,
             t: '1700000000'
         },
-        content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' } }]
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1]) }]
     })
-    assert.equal(sent.length, 1)
-    assert.equal(sent[0].tag, 'ack')
-    assert.deepEqual(sent[0].attrs, {
-        class: 'status',
-        to: 'status@broadcast',
-        id: 'STATUS1',
-        type: 'media',
-        participant: '5511999990000@s.whatsapp.net'
-    })
-    assert.equal(unhandled.length, 1)
-    assert.equal((unhandled[0] as { reason: string }).reason, 'unhandled.status')
 
-    // A newsletter status carries no participant, so the ack has none either.
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0].message?.conversation, 'a status update')
+    assert.equal(emitted[0].rawNode.tag, 'status')
+    assert.equal(emitted[0].timestampSeconds, 1700000000)
+    assert.deepEqual(emitted[0].key, {
+        remoteJid: 'status@broadcast',
+        id: 'STATUS1',
+        fromMe: false,
+        isGroup: false,
+        isBroadcast: true,
+        isNewsletter: false,
+        senderDevice: 7,
+        participant: STATUS_POSTER_USER
+    })
+    assert.deepEqual(sent, [
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'STATUS1',
+                to: 'status@broadcast',
+                participant: STATUS_POSTER_DEVICE,
+                class: 'status'
+            }
+        }
+    ])
+    assert.equal(unhandled.length, 0)
+})
+
+test('incoming node coordinator routes a group <status> through the group path with class status', async () => {
+    const { coordinator, sent, emitted, unhandled } = createStatusHarness()
+
     await coordinator.handleIncomingNode({
         tag: 'status',
-        attrs: { id: 'STATUS2', from: '120363000000000000@newsletter', type: 'text' }
+        attrs: {
+            id: 'GSTATUS1',
+            from: STATUS_GROUP,
+            type: 'text',
+            participant: STATUS_POSTER_DEVICE,
+            t: '1700000000'
+        },
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'skmsg' }, content: new Uint8Array([1]) }]
     })
-    assert.equal(sent.length, 2)
-    assert.deepEqual(sent[1].attrs, {
-        class: 'status',
-        to: '120363000000000000@newsletter',
-        id: 'STATUS2',
-        type: 'text'
-    })
-    assert.equal(unhandled.length, 2)
 
-    // Without an id there is nothing to ack; the stanza is still reported.
+    assert.equal(emitted.length, 1)
+    assert.equal(emitted[0].message?.conversation, 'a status update')
+    assert.equal(emitted[0].key.remoteJid, STATUS_GROUP)
+    assert.equal(emitted[0].key.isGroup, true)
+    assert.equal(emitted[0].key.participant, STATUS_POSTER_USER)
+    assert.deepEqual(sent, [
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'GSTATUS1',
+                to: STATUS_GROUP,
+                participant: STATUS_POSTER_DEVICE,
+                class: 'status'
+            }
+        }
+    ])
+    assert.equal(unhandled.length, 0)
+})
+
+test('delivery receipt of a <message> from status@broadcast carries class status, a group message does not', async () => {
+    const { coordinator, sent } = createStatusHarness()
+    const enc = { tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1]) }
+
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: {
+            id: 'MSTATUS1',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: STATUS_POSTER_DEVICE
+        },
+        content: [enc]
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: { id: 'GMSG1', from: STATUS_GROUP, type: 'text', participant: STATUS_POSTER_DEVICE },
+        content: [enc]
+    })
+
+    assert.deepEqual(
+        sent.map((node) => node.attrs),
+        [
+            {
+                id: 'MSTATUS1',
+                to: 'status@broadcast',
+                participant: STATUS_POSTER_DEVICE,
+                class: 'status'
+            },
+            { id: 'GMSG1', to: STATUS_GROUP, participant: STATUS_POSTER_DEVICE }
+        ]
+    )
+})
+
+test('retry receipt of an undecryptable <status> carries no class', async () => {
+    const { coordinator, sent, unhandled } = createStatusHarness({
+        decrypt: async () => {
+            throw new Error('decrypt failed')
+        }
+    })
+
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: {
+            id: 'STATUS1',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: STATUS_POSTER_DEVICE,
+            t: '1700000000'
+        },
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1]) }]
+    })
+
+    assert.deepEqual(sent, [
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'STATUS1',
+                to: 'status@broadcast',
+                type: 'retry',
+                participant: STATUS_POSTER_DEVICE
+            },
+            content: [{ tag: 'retry', attrs: { count: '1', id: 'STATUS1', t: '1700000000' } }]
+        }
+    ])
+    assert.deepEqual(
+        unhandled.map((event) => event.reason),
+        ['message.decrypt_failed.pkmsg']
+    )
+})
+
+test('fallback acks of a <status> use class status, those of a <message> keep class message', async () => {
+    const { coordinator, sent, emitted } = createStatusHarness()
+
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: {
+            id: 'STATUS1',
+            from: 'status@broadcast',
+            type: 'medianotify',
+            participant: STATUS_POSTER_DEVICE
+        }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: {
+            id: 'STATUS2',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: STATUS_POSTER_DEVICE
+        },
+        content: [{ tag: 'unavailable', attrs: { type: 'view_once' } }]
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: { id: 'MSG1', from: '5511888880000@s.whatsapp.net', type: 'medianotify' }
+    })
+
+    assert.deepEqual(sent, [
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'STATUS1',
+                to: 'status@broadcast',
+                class: 'status',
+                type: 'medianotify',
+                participant: STATUS_POSTER_DEVICE
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'STATUS2',
+                to: 'status@broadcast',
+                class: 'status',
+                type: 'media',
+                participant: STATUS_POSTER_DEVICE
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'MSG1',
+                to: '5511888880000@s.whatsapp.net',
+                class: 'message',
+                type: 'medianotify',
+                from: '5511000000000@s.whatsapp.net'
+            }
+        }
+    ])
+    assert.equal(emitted.length, 0)
+})
+
+test('incoming node coordinator acks a newsletter <status> without participant before reporting it', async () => {
+    const { coordinator, sent, emitted, unhandled, order } = createStatusHarness({
+        emitUnhandledThrows: true
+    })
+
+    await assert.rejects(
+        coordinator.handleIncomingNode({
+            tag: 'status',
+            attrs: {
+                id: 'STATUS2',
+                from: STATUS_NEWSLETTER,
+                type: 'text',
+                participant: STATUS_POSTER_DEVICE
+            }
+        }),
+        /listener failed/
+    )
+
+    assert.deepEqual(sent, [
+        {
+            tag: 'ack',
+            attrs: { id: 'STATUS2', to: STATUS_NEWSLETTER, class: 'status', type: 'text' }
+        }
+    ])
+    assert.deepEqual(order, ['send', 'unhandled'])
+    assert.equal(unhandled[0].reason, 'unhandled.status')
+    assert.equal(emitted.length, 0)
+})
+
+test('incoming node coordinator does not ack a <status> without id, from or type', async () => {
+    const { coordinator, sent, emitted, unhandled } = createStatusHarness()
+
     await coordinator.handleIncomingNode({
         tag: 'status',
         attrs: { from: 'status@broadcast', type: 'media' }
     })
-    assert.equal(sent.length, 2)
-    assert.equal(unhandled.length, 3)
-
-    // A registered handler that takes the stanza owns its ack: nothing is sent here.
-    const unregister = coordinator.registerIncomingHandler({
+    await coordinator.handleIncomingNode({
         tag: 'status',
+        attrs: { id: 'STATUS1', type: 'media' }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS2', from: 'status@broadcast' }
+    })
+
+    assert.equal(sent.length, 0)
+    assert.equal(emitted.length, 0)
+    assert.deepEqual(
+        unhandled.map((event) => event.reason),
+        ['unhandled.status', 'unhandled.status', 'unhandled.status']
+    )
+})
+
+test('incoming node coordinator acks a <status> dropped by a stanza filter', async () => {
+    const { coordinator, sent, emitted, unhandled } = createStatusHarness()
+    coordinator.registerIncomingStanzaFilter(() => true)
+
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: {
+            id: 'STATUS4',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: STATUS_POSTER_DEVICE
+        }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: {
+            id: 'MSTATUS4',
+            from: 'status@broadcast',
+            type: 'media',
+            participant: STATUS_POSTER_DEVICE
+        }
+    })
+
+    assert.deepEqual(
+        sent.map((node) => node.attrs),
+        [
+            {
+                id: 'STATUS4',
+                to: 'status@broadcast',
+                class: 'status',
+                type: 'media',
+                participant: STATUS_POSTER_DEVICE
+            },
+            {
+                id: 'MSTATUS4',
+                to: 'status@broadcast',
+                class: 'status',
+                type: 'media',
+                participant: STATUS_POSTER_DEVICE
+            }
+        ]
+    )
+    assert.equal(emitted.length, 0)
+    assert.equal(unhandled.length, 0)
+})
+
+test('a prepended <status> handler that takes the stanza owns its ack', async () => {
+    const { coordinator, sent, emitted, unhandled } = createStatusHarness()
+    coordinator.registerIncomingHandler({
+        tag: 'status',
+        prepend: true,
         handler: async () => true
     })
+
     await coordinator.handleIncomingNode({
         tag: 'status',
         attrs: { id: 'STATUS3', from: 'status@broadcast', type: 'media' }
     })
-    assert.equal(sent.length, 2)
-    assert.equal(unhandled.length, 3)
-    unregister()
 
-    // A stanza filter that drops a status gets the same ack.
-    coordinator.registerIncomingStanzaFilter((node) => node.tag === 'status')
-    await coordinator.handleIncomingNode({
-        tag: 'status',
-        attrs: { id: 'STATUS4', from: 'status@broadcast', type: 'media' }
-    })
-    assert.equal(sent.length, 3)
-    assert.deepEqual(sent[2].attrs, {
-        class: 'status',
-        to: 'status@broadcast',
-        id: 'STATUS4',
-        type: 'media'
-    })
-    assert.equal(unhandled.length, 3)
+    assert.equal(sent.length, 0)
+    assert.equal(emitted.length, 0)
+    assert.equal(unhandled.length, 0)
 })
 
 test('incoming node coordinator tracks offline stanzas before dispatching handlers', async () => {

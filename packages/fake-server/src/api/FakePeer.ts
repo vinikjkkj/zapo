@@ -11,6 +11,7 @@ import {
     buildHistorySyncMessage
 } from '../protocol/push/history-sync'
 import { buildMessage, type FakeEncChild } from '../protocol/push/message'
+import { buildStatus } from '../protocol/push/status'
 import { FakePeerDoubleRatchet } from '../protocol/signal/fake-peer-double-ratchet'
 import { FakePeerGroupRecvSession } from '../protocol/signal/fake-peer-group-recv-session'
 import type { FakePeerIdentity } from '../protocol/signal/fake-peer-identity'
@@ -43,6 +44,8 @@ export interface SendMessageOptions {
     readonly type?: string
     readonly from?: string
     readonly participant?: string
+    /** Delivers the message as a top-level `<status/>` stanza instead of `<message/>`. */
+    readonly asStatus?: boolean
     /** Mutates ciphertext before wrapping in `<enc>` (for corruption tests). */
     readonly tamperCiphertext?: (ciphertext: Uint8Array) => Uint8Array
 }
@@ -152,7 +155,7 @@ export class FakePeer {
             this.sentPlaintextById.set(id, message)
             this.sentEncryptedById.set(id, { type, ciphertext })
         }
-        const stanza = buildMessage({
+        const stanza = (options.asStatus ? buildStatus : buildMessage)({
             id,
             from: options.from ?? this.jid,
             t: options.t,

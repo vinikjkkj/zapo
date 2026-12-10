@@ -10,6 +10,7 @@ import { buildIncomingErrorStanza } from '../protocol/push/error-stanza'
 import { buildGroupNotification, buildNotification } from '../protocol/push/notification'
 import { buildIncomingPresence } from '../protocol/push/presence'
 import { buildReceipt } from '../protocol/push/receipt'
+import { buildStatus } from '../protocol/push/status'
 
 import { createZapoClient } from './helpers/zapo-client'
 
@@ -108,44 +109,37 @@ test('server pushes free-standing <error/> and lib emits stanza_error', async ()
     }
 })
 
-test('server pushes <status/> and lib acks it with class status', async () => {
+test('server pushes a newsletter <status/> and lib acks it without participant', async () => {
     const server = await FakeWaServer.start()
-    const poster = '5511999999999@s.whatsapp.net'
+    const newsletter = '120363000000000000@newsletter'
 
     server.scenario((s) => {
         s.afterAuth(async (pipeline) => {
-            await pipeline.sendStanza({
-                tag: 'status',
-                attrs: {
+            await pipeline.sendStanza(
+                buildStatus({
                     id: 'status-1',
-                    from: 'status@broadcast',
-                    type: 'media',
-                    participant: poster,
-                    t: '1700000000'
-                },
-                content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' } }]
-            })
+                    from: newsletter,
+                    type: 'text',
+                    t: 1_700_000_000,
+                    participant: '5511999999999@s.whatsapp.net',
+                    enc: []
+                })
+            )
         })
     })
 
     const { client } = createZapoClient(server, { sessionId: 'push-status' })
-    const ackPromise = server.expectStanza(
-        { tag: 'ack', to: 'status@broadcast' },
-        { timeoutMs: 5_000 }
-    )
+    const ackPromise = server.expectStanza({ tag: 'ack', to: newsletter }, { timeoutMs: 5_000 })
     const unhandledPromise = waitForEvent(client, 'debug_unhandled_stanza')
 
     try {
-        await client.connect()
-        const ack = await ackPromise
+        const [ack, [event]] = await Promise.all([ackPromise, unhandledPromise, client.connect()])
         assert.deepEqual(ack.attrs, {
             class: 'status',
-            to: 'status@broadcast',
+            to: newsletter,
             id: 'status-1',
-            type: 'media',
-            participant: poster
+            type: 'text'
         })
-        const [event] = await unhandledPromise
         assert.equal(event.stanzaId, 'status-1')
         assert.equal(event.reason, 'unhandled.status')
     } finally {

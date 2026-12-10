@@ -170,6 +170,8 @@ export type {
 } from './protocol/push/presence'
 export { buildReceipt } from './protocol/push/receipt'
 export type { BuildReceiptInput, FakeReceiptType } from './protocol/push/receipt'
+export { buildStatus } from './protocol/push/status'
+export type { BuildStatusInput } from './protocol/push/status'
 export { generateFakePeerIdentity } from './protocol/signal/fake-peer-identity'
 export type { FakePeerIdentity } from './protocol/signal/fake-peer-identity'
 export { FakePeerDoubleRatchet } from './protocol/signal/fake-peer-double-ratchet'

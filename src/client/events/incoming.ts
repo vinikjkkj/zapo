@@ -31,7 +31,13 @@ import {
     WA_NODE_TAGS,
     WA_NOTIFICATION_TYPES
 } from '@protocol/constants'
-import { isLidJid, normalizeDeviceJid, toUserJid } from '@protocol/jid'
+import {
+    isLidJid,
+    isNewsletterJid,
+    isStatusBroadcastJid,
+    normalizeDeviceJid,
+    toUserJid
+} from '@protocol/jid'
 import type { WaConnectionCode, WaDisconnectReason } from '@protocol/stream'
 import { normalizeUsername } from '@protocol/username'
 import { buildAckNode, buildReceiptNode } from '@transport/node/builders/global'
@@ -135,7 +141,8 @@ const RECEIPT_RETRY_TYPES = new Set<string>([
 
 /**
  * Builds the inbound ack for `message`/`receipt`/`notification`/`status` tags.
- * Returns `null` for other tags or when required attrs are missing.
+ * Returns `null` for other tags or when required attrs are missing (a `<status>`
+ * needs `id`, `from` and `type`).
  */
 export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     if (node.tag === WA_MESSAGE_TAGS.MESSAGE) {
@@ -143,6 +150,9 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
         const from = node.attrs.from
         if (!id || !from) {
             return null
+        }
+        if (isStatusBroadcastJid(from)) {
+            return buildAckNode({ kind: 'status', node, id, to: from })
         }
         return buildAckNode({ kind: 'message', node, id, to: from })
     }
@@ -172,18 +182,16 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
         })
     }
     if (node.tag === WA_NODE_TAGS.STATUS) {
-        const id = node.attrs.id
-        const from = node.attrs.from
-        if (!id || !from) {
+        const { id, from, type } = node.attrs
+        if (!id || !from || !type) {
             return null
         }
         return buildAckNode({
-            kind: 'custom',
-            ackClass: WA_NODE_TAGS.STATUS,
-            to: from,
+            kind: 'status',
+            node,
             id,
-            type: node.attrs.type,
-            participant: node.attrs.participant
+            to: from,
+            includeParticipant: !isNewsletterJid(from)
         })
     }
     return null
