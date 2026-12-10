@@ -15,7 +15,7 @@ import type { Logger } from '@infra/log/types'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { resolveWebMessageInfoAuthor } from '@message/primitives/incoming'
 import { proto, type Proto } from '@proto'
-import { isBroadcastJid, isGroupJid, isUserJid } from '@protocol/jid'
+import { isBroadcastJid, isGroupJid, isUserJid, toUserJid } from '@protocol/jid'
 import { normalizeEphemeralSettingSeconds } from '@protocol/message'
 import { normalizeUsername } from '@protocol/username'
 import type { WaChatMetadataStore } from '@store/contracts/chat-metadata.store'
@@ -604,10 +604,11 @@ async function closeConversation(
  * self-sent fallback and the shape of the record.
  *
  * `participantJid` carries the group/broadcast author and stays absent in 1:1
- * threads, where `senderJid` falls back to the thread JID - the same shape the
- * live message path persists. A group author that stays unresolved leaves both
- * fields empty: writing the group JID there would read downstream as if the
- * group itself had sent the message.
+ * threads, where `senderJid` is the author: the thread JID for a peer message,
+ * this account for a self-sent one, the same shape the live message path
+ * persists. A group author that stays unresolved leaves both fields empty:
+ * writing the group JID there would read downstream as if the group itself had
+ * sent the message.
  */
 function persistHistoryMessage(
     deps: WaHistorySyncDeps,
@@ -618,12 +619,14 @@ function persistHistoryMessage(
     state.messagesCount += 1
     const authorJid = resolveWebMessageInfoAuthor(message.authorInfo, deps.meJid, threadJid)
     const isGroupOrBroadcast = isGroupJid(threadJid) || isBroadcastJid(threadJid)
+    const ownJid = message.authorInfo.originalSelfAuthorUserJidString ?? deps.meJid
+    const oneToOneSender = authorJid ?? (message.fromMe && ownJid ? toUserJid(ownJid) : threadJid)
     pushWrite(
         state,
         deps.writeBehind.persistMessageAsync({
             id: message.id,
             threadJid,
-            senderJid: isGroupOrBroadcast ? authorJid : (authorJid ?? threadJid),
+            senderJid: isGroupOrBroadcast ? authorJid : oneToOneSender,
             participantJid: isGroupOrBroadcast ? authorJid : undefined,
             fromMe: message.fromMe,
             timestampMs: message.timestampMs,

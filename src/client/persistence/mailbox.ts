@@ -80,18 +80,18 @@ function persistContacts(
 }
 
 /**
- * Author of an incoming message. In a 1:1 chat `key.remoteJid` is always the
- * other side of the chat, so for a message our own account sent from another
- * device the author is the stanza's `from`, not `remoteJid`.
+ * Bare user JID of the author of an incoming message. In a 1:1 chat
+ * `key.remoteJid` is always the other side, so a message our own account sent
+ * from another device is authored by the stanza's `from` instead.
  */
 function resolveIncomingSenderJid(event: WaIncomingMessageEvent): string {
     const { key, rawNode } = event
     const explicit = key.participant ?? rawNode.attrs.participant
-    if (explicit) return explicit
+    if (explicit) return toUserJid(explicit)
     if (key.fromMe && !key.isGroup && !key.isBroadcast && rawNode.attrs.from) {
         return toUserJid(rawNode.attrs.from)
     }
-    return key.remoteJid
+    return toUserJid(key.remoteJid)
 }
 
 export function persistIncomingMailboxEntities(options: WaPersistIncomingMailboxOptions): void {
@@ -104,13 +104,14 @@ export function persistIncomingMailboxEntities(options: WaPersistIncomingMailbox
 
     const nowMs = Date.now()
     try {
+        const senderJid = resolveIncomingSenderJid(event)
         const messageBytes = event.message
             ? proto.Message.encode(event.message).finish()
             : undefined
         writeBehind.persistMessage({
             id: stanzaId,
             threadJid: chatJid,
-            senderJid: resolveIncomingSenderJid(event),
+            senderJid,
             participantJid: event.rawNode.attrs.participant,
             fromMe: event.key.fromMe,
             timestampMs:
@@ -125,8 +126,6 @@ export function persistIncomingMailboxEntities(options: WaPersistIncomingMailbox
             event.message &&
             (persistAllSecrets || needsSecretPersistence(event.message))
         ) {
-            const rawSender = resolveIncomingSenderJid(event)
-            const senderJid = rawSender ? toUserJid(rawSender) : ''
             void messageSecretStore
                 .set(stanzaId, { secret: rawSecret, senderJid })
                 .catch((error) => {

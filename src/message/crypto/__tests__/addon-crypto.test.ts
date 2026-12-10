@@ -10,6 +10,7 @@ import {
     decryptAddonPayloadWithSenderFallback,
     encryptAddonPayload,
     identifyEncryptedAddon,
+    isAddonParentOurs,
     resolveAddonParentSenderFromKey
 } from '@message/crypto/addon-crypto'
 import {
@@ -345,6 +346,130 @@ test('a vote synced from our own device pairs this account with itself', () => {
     assert.deepEqual(buildAddonSenderPairs({ parentCandidates, modificationCandidates }), [
         { parentMsgOriginalSender: us, modificationSender: us }
     ])
+})
+
+test('buildAddonSenderPairs appends own-led pairs after the unchanged pairs, without repeats', () => {
+    const ownLid = '142971525722223@lid'
+    const ownPn = '5511999999999@s.whatsapp.net'
+    const peerLid = '56410217926709@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const parentCandidates = [peerLid, peerPn]
+    const modificationCandidates = [ownLid, ownPn]
+
+    const base = buildAddonSenderPairs({ parentCandidates, modificationCandidates })
+    assert.deepEqual(base, [
+        { parentMsgOriginalSender: peerLid, modificationSender: ownLid },
+        { parentMsgOriginalSender: peerPn, modificationSender: ownPn }
+    ])
+
+    const withOwn = buildAddonSenderPairs({
+        parentCandidates,
+        modificationCandidates,
+        ownParentCandidates: [ownLid, ownPn],
+        ownModificationCandidates: [ownLid, ownPn]
+    })
+    assert.deepEqual(withOwn.slice(0, base.length), base)
+    assert.deepEqual(withOwn.slice(base.length), [
+        { parentMsgOriginalSender: ownLid, modificationSender: ownLid },
+        { parentMsgOriginalSender: ownPn, modificationSender: ownPn }
+    ])
+})
+
+test('buildAddonSenderPairs adds nothing when the own candidates are already the first pairs', () => {
+    const ownLid = '142971525722223@lid'
+    const ownPn = '5511999999999@s.whatsapp.net'
+    const candidates = [ownLid, ownPn]
+    const base = buildAddonSenderPairs({
+        parentCandidates: candidates,
+        modificationCandidates: candidates
+    })
+
+    assert.deepEqual(
+        buildAddonSenderPairs({
+            parentCandidates: candidates,
+            modificationCandidates: candidates,
+            ownParentCandidates: candidates,
+            ownModificationCandidates: candidates
+        }),
+        base
+    )
+    assert.equal(base.length, 2)
+})
+
+test('buildAddonSenderPairs leads only the side it was given own candidates for', () => {
+    const ownLid = '142971525722223@lid'
+    const peerLid = '56410217926709@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const parentCandidates = [peerLid]
+    const modificationCandidates = [peerLid, peerPn]
+
+    assert.deepEqual(
+        buildAddonSenderPairs({
+            parentCandidates,
+            modificationCandidates,
+            ownParentCandidates: [ownLid]
+        }),
+        [
+            { parentMsgOriginalSender: peerLid, modificationSender: peerLid },
+            { parentMsgOriginalSender: ownLid, modificationSender: peerLid }
+        ]
+    )
+    assert.deepEqual(
+        buildAddonSenderPairs({
+            parentCandidates,
+            modificationCandidates,
+            ownParentCandidates: [],
+            ownModificationCandidates: []
+        }),
+        buildAddonSenderPairs({ parentCandidates, modificationCandidates })
+    )
+})
+
+test('isAddonParentOurs compares the target fromMe with the addon fromMe in a 1:1 chat', () => {
+    const ownJids = ['142971525722223@lid']
+    const parentOurs = (targetFromMe: boolean, addonFromMe: boolean) =>
+        isAddonParentOurs({
+            targetMessageKey: { remoteJid: '56410217926709@lid', fromMe: targetFromMe, id: 'P1' },
+            addonFromMe,
+            chatIsGroup: false,
+            ownJids
+        })
+
+    assert.equal(parentOurs(true, true), true)
+    assert.equal(parentOurs(false, false), true)
+    assert.equal(parentOurs(true, false), false)
+    assert.equal(parentOurs(false, true), false)
+    assert.equal(
+        isAddonParentOurs({
+            targetMessageKey: { remoteJid: '56410217926709@lid', id: 'P1' },
+            addonFromMe: false,
+            chatIsGroup: false,
+            ownJids
+        }),
+        true
+    )
+})
+
+test('isAddonParentOurs reads the target participant in a group, whatever the fromMe flags say', () => {
+    const ownJids = ['142971525722223@lid', '5511999999999@s.whatsapp.net']
+    const parentOurs = (participant: string | undefined, addonFromMe: boolean) =>
+        isAddonParentOurs({
+            targetMessageKey: {
+                remoteJid: '120363000000000000@g.us',
+                fromMe: addonFromMe,
+                id: 'P1',
+                participant
+            },
+            addonFromMe,
+            chatIsGroup: true,
+            ownJids
+        })
+
+    assert.equal(parentOurs('142971525722223:7@lid', false), true)
+    assert.equal(parentOurs('5511999999999@s.whatsapp.net', true), true)
+    assert.equal(parentOurs('56410217926709@lid', true), false)
+    assert.equal(parentOurs(undefined, true), false)
+    assert.equal(parentOurs('', false), false)
 })
 
 test('buildAddonSenderPairs keeps a sender outside lid/pn on the as-received rung', () => {

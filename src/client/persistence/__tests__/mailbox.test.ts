@@ -264,7 +264,7 @@ function oneToOneEvent(fromMe: boolean): WaIncomingMessageEvent {
         rawNode: {
             tag: 'message',
             attrs: {
-                from: fromMe ? '111111111111111@lid' : '222222222222222@lid',
+                from: fromMe ? '111111111111111:5@lid' : '222222222222222@lid',
                 ...(fromMe ? { recipient: '222222222222222@lid' } : {})
             }
         },
@@ -302,7 +302,7 @@ test('mailbox persist keeps the peer as author of a peer 1:1 message', () => {
     assert.equal(sets[0].senderJid, '222222222222222@lid')
 })
 
-test('mailbox persist does not read the stanza from for an own status broadcast', () => {
+test('mailbox persist attributes an own status broadcast to the own account, not the broadcast list', () => {
     const { captured, writeBehind } = captureWriteBehind()
     persistIncomingMailboxEntities({
         logger: createNoopLogger(),
@@ -312,15 +312,19 @@ test('mailbox persist does not read the stanza from for an own status broadcast'
             keyOverrides: {
                 id: 'own-status',
                 remoteJid: 'status@broadcast',
+                participant: '111111111111111@lid',
                 isGroup: false,
                 isBroadcast: true,
                 fromMe: true
             },
-            rawNode: { tag: 'message', attrs: { from: '111111111111111@lid' } }
+            rawNode: {
+                tag: 'message',
+                attrs: { from: 'status@broadcast', participant: '111111111111111:5@lid' }
+            }
         })
     })
 
-    assert.equal(captured.messages[0].senderJid, 'status@broadcast')
+    assert.equal(captured.messages[0].senderJid, '111111111111111@lid')
 })
 
 test('mailbox persist attributes an own 1:1 message to the own account with PN addressing', () => {

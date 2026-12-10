@@ -74,15 +74,34 @@ export function collectUniqueUserJids(
 }
 
 /**
+ * Whether the parent of an addon was authored by this account. The target
+ * key's `fromMe` is relative to the addon's sender, so in 1:1 the parent is
+ * ours exactly when it agrees with the addon's own `fromMe`; in a group the
+ * key's `participant` names the parent's author. `ownJids` are bare user JIDs.
+ */
+export function isAddonParentOurs(input: {
+    readonly targetMessageKey: Proto.IMessageKey
+    readonly addonFromMe: boolean
+    readonly chatIsGroup: boolean
+    readonly ownJids: readonly string[]
+}): boolean {
+    const { targetMessageKey, addonFromMe, chatIsGroup, ownJids } = input
+    if (!chatIsGroup) return !!targetMessageKey.fromMe === addonFromMe
+    const author = collectUniqueUserJids(targetMessageKey.participant)[0]
+    return author !== undefined && ownJids.includes(author)
+}
+
+/**
  * Resolves the parent-message author JID the peer used when encrypting an
  * addon (poll vote / event response / ...), or `null` when the key carries no
  * usable one. In a group the author is the key's `participant`; in 1:1 it is
  * `remoteJid`, which is how the sender addressed us (often our LID).
  *
- * A `fromMe` key is ours, so its author is this account and the stored parent
- * entry already holds that JID. `remoteJid` on such a key is the *chat*, i.e.
- * the other side, so reading it would seed the candidate list with the one
- * party that certainly did not write the parent.
+ * A `fromMe` key never names the author: its `remoteJid` is the *chat*, the
+ * other side, so reading it would seed the candidate list with the one party
+ * that certainly did not write the parent. The author then comes from the
+ * stored parent entry, which can be wrong (older records, history sync,
+ * recovered events); `tryDecryptAddon` adds own-JID pairs as a fallback.
  *
  * WhatsApp Web reads the author off its own stored parent message instead,
  * then normalizes the addressing mode. Taking it from the key the peer sent
@@ -114,13 +133,18 @@ function isPossibleAddonSenderJid(jid: string): boolean {
     return !isGroupOrBroadcastJid(jid) && !isNewsletterJid(jid)
 }
 
-/** Builds the bounded LID, PN, and as-received sender rungs used by addon decryption. */
+/**
+ * Builds the bounded LID, PN, and as-received sender rungs used by addon
+ * decryption. When this account authored a side, its bare JIDs go in
+ * `ownParentCandidates` / `ownModificationCandidates`: a second set of rungs led
+ * by them is appended after the first, which stays unchanged, without repeats.
+ */
 export function buildAddonSenderPairs(input: {
     readonly parentCandidates: readonly string[]
     readonly modificationCandidates: readonly string[]
+    readonly ownParentCandidates?: readonly string[]
+    readonly ownModificationCandidates?: readonly string[]
 }): readonly WaAddonSenderPair[] {
-    const parents = input.parentCandidates.filter(isPossibleAddonSenderJid)
-    const modifiers = input.modificationCandidates.filter(isPossibleAddonSenderJid)
     const pairs: WaAddonSenderPair[] = []
     const seen = new Set<string>()
     const addPair = (
@@ -134,15 +158,32 @@ export function buildAddonSenderPairs(input: {
         pairs.push({ parentMsgOriginalSender, modificationSender })
     }
 
-    addPair(
-        parents.find((jid) => isLidJid(jid)),
-        modifiers.find((jid) => isLidJid(jid))
-    )
-    addPair(
-        parents.find((jid) => isUserJid(jid)),
-        modifiers.find((jid) => isUserJid(jid))
-    )
-    addPair(parents[0], modifiers[0])
+    const addRungs = (
+        parentCandidates: readonly string[],
+        modificationCandidates: readonly string[]
+    ) => {
+        const parents = parentCandidates.filter(isPossibleAddonSenderJid)
+        const modifiers = modificationCandidates.filter(isPossibleAddonSenderJid)
+        addPair(
+            parents.find((jid) => isLidJid(jid)),
+            modifiers.find((jid) => isLidJid(jid))
+        )
+        addPair(
+            parents.find((jid) => isUserJid(jid)),
+            modifiers.find((jid) => isUserJid(jid))
+        )
+        addPair(parents[0], modifiers[0])
+    }
+
+    addRungs(input.parentCandidates, input.modificationCandidates)
+    const ownParents = input.ownParentCandidates ?? []
+    const ownModifiers = input.ownModificationCandidates ?? []
+    if (ownParents.length > 0 || ownModifiers.length > 0) {
+        addRungs(
+            [...ownParents, ...input.parentCandidates],
+            [...ownModifiers, ...input.modificationCandidates]
+        )
+    }
     return pairs
 }
 
