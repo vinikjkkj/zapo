@@ -404,8 +404,10 @@ export class WaCallManager extends EventEmitter {
         await session.setScreenShare(sharing)
     }
 
-    requestVideoKeyFrame(callId: string): boolean {
-        return this.calls.get(callId)?.requestVideoKeyFrame() ?? false
+    /** Asks the peer for a video key frame. `false` when nothing went on the wire. */
+    requestVideoKeyFrame(callId: string, ssrc?: number): boolean {
+        const session = this.getSessionOrThrow(callId)
+        return session.requestVideoKeyFrame(ssrc)
     }
 
     /** Sends an emoji reaction. `false` when nothing went on the wire. */

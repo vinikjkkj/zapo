@@ -72,11 +72,13 @@ export class RecordingMediaLink implements WaCallMediaLink {
         return 0
     }
 
-    keyFrameRequests = 0
+    /** The `ssrc` argument of every key frame request, `undefined` for one on every stream. */
+    readonly keyFrameRequests: (number | undefined)[] = []
+    keyFrameSent = true
 
-    requestVideoKeyFrame(): boolean {
-        this.keyFrameRequests++
-        return true
+    requestVideoKeyFrame(ssrc?: number): boolean {
+        this.keyFrameRequests.push(ssrc)
+        return this.keyFrameSent
     }
 
     loadAudio(): Promise<void> {

@@ -1,4 +1,6 @@
+import { hexSsrc } from '../bytes.js'
 import { setBoundedMapEntry } from '../collections.js'
+import { toError } from '../errors.js'
 import { isLogLevelEnabled, type Logger } from '../logger.js'
 import { H264Depacketizer } from '../media/h264.js'
 import { findRtpExtensionElement, type RtpHeader } from '../media/rtp.js'
@@ -10,7 +12,7 @@ export const MAX_H264_DEPACKETIZERS = 8
 /** Shortest gap between two key frame requests while no key frame has arrived. */
 const KEY_FRAME_REQUEST_INTERVAL_MS = 300
 
-/** Shortest gap between two key frame requests asked from outside the plane. */
+/** Shortest gap between two key frame requests on one stream asked from outside the plane. */
 const EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS = 500
 
 /** Id of the frame-info extension element; the sender's rotation rides in its first byte. */
@@ -37,7 +39,8 @@ interface InboundVideoStream {
 export interface WaInboundVideoOptions {
     readonly logger: Logger
     readonly onFrame?: (frame: InboundVideoFrame) => void
-    readonly requestKeyFrame: (ssrc: number) => void
+    /** Sends the request for `ssrc`; whether a packet left. */
+    readonly requestKeyFrame: (ssrc: number) => boolean
 }
 
 /** Reassembles each inbound video SSRC into frames, bounded, and paces key frame requests. */
@@ -45,12 +48,11 @@ export class WaInboundVideo {
     private readonly logger: Logger
     private readonly traceEnabled: boolean
     private readonly onFrame: ((frame: InboundVideoFrame) => void) | undefined
-    private readonly requestKeyFrame: (ssrc: number) => void
+    private readonly requestKeyFrame: (ssrc: number) => boolean
     private readonly streams = new Map<number, InboundVideoStream>()
     /** Inbound video streams reassembled at once: the default, or two per group sender. */
     private maxStreams = MAX_H264_DEPACKETIZERS
     private lastKeyFrameRequestAt = 0
-    private lastExternalKeyFrameRequestAt = 0
 
     constructor(options: WaInboundVideoOptions) {
         this.logger = options.logger
@@ -119,19 +121,38 @@ export class WaInboundVideo {
     }
 
     /**
-     * Asks for a key frame on every inbound video stream seen so far, for a consumer that
-     * joins a flowing stream or lost frames after the first key frame. False when no stream
-     * was seen or the last such request left less than 500 ms ago.
+     * Asks for a key frame on the stream `ssrc`, or on every stream seen so far, for a consumer
+     * that joins a flowing stream or lost frames after the first key frame. Paced per stream
+     * together with the automatic requests; true when at least one request left.
      */
-    requestKeyFrames(now: number): boolean {
-        if (
-            !this.streams.size ||
-            now - this.lastExternalKeyFrameRequestAt < EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS
-        ) {
+    requestKeyFrames(now: number, ssrc?: number): boolean {
+        if (ssrc !== undefined) {
+            const stream = this.streams.get(ssrc)
+            return stream !== undefined && this.requestStreamKeyFrame(ssrc, stream, now)
+        }
+        let sent = false
+        for (const [streamSsrc, stream] of this.streams) {
+            if (this.requestStreamKeyFrame(streamSsrc, stream, now)) sent = true
+        }
+        return sent
+    }
+
+    /** Stamps the pacing only when the request left, so one that failed can be retried at once. */
+    private requestStreamKeyFrame(ssrc: number, stream: InboundVideoStream, now: number): boolean {
+        if (now - stream.lastKeyFrameRequestAt < EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS) {
             return false
         }
-        this.lastExternalKeyFrameRequestAt = now
-        for (const ssrc of this.streams.keys()) this.requestKeyFrame(ssrc)
+        try {
+            if (!this.requestKeyFrame(ssrc)) return false
+        } catch (err: unknown) {
+            this.logger.debug('video key frame request failed', {
+                ssrc: hexSsrc(ssrc),
+                message: toError(err).message
+            })
+            return false
+        }
+        stream.lastKeyFrameRequestAt = now
+        this.lastKeyFrameRequestAt = now
         return true
     }
 

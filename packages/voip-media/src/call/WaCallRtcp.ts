@@ -278,19 +278,21 @@ export class WaCallRtcp {
         }
     }
 
-    /** Asks the sender of `mediaSsrc` for a key frame: a PLI, then a FIR. */
+    /** Asks the sender of `mediaSsrc` for a key frame: a PLI, then a FIR. Whether either left. */
     requestKeyFrame(
         srtcpContext: SrtcpContext | null,
         videoRtpSession: RtpSession | null,
         mediaSsrc: number
-    ): void {
-        if (!srtcpContext || !videoRtpSession) return
+    ): boolean {
+        if (!srtcpContext || !videoRtpSession) return false
         const senderSsrc = videoRtpSession.getSsrc()
         const pli = buildPictureLossIndication(senderSsrc, mediaSsrc, true)
-        this.send(srtcpContext, pli, senderSsrc)
+        const pliSent = this.send(srtcpContext, pli, senderSsrc)
         const fir = buildFullIntraRequest(senderSsrc, mediaSsrc, this.videoFirSequence++)
-        this.send(srtcpContext, fir, senderSsrc)
+        const firSent = this.send(srtcpContext, fir, senderSsrc)
+        if (!pliSent && !firSent) return false
         this.logger.debug('video key frame requested', { mediaSsrc: hexSsrc(mediaSsrc) })
+        return true
     }
 
     private send(srtcpContext: SrtcpContext, packet: Uint8Array, senderSsrc: number): boolean {

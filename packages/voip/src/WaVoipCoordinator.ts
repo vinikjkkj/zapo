@@ -229,13 +229,14 @@ export class WaVoipCoordinator {
     }
 
     /**
-     * Ask the peer for a video key frame on every inbound video stream of `callId`, so a
-     * consumer that joins a flowing call or lost frames recovers without waiting for the
-     * peer's periodic one. Returns `false` when no session or inbound video exists, the
-     * media runs remotely, or the previous request left less than 500 ms ago.
+     * Ask the peer for a video key frame, for a consumer that joins a flowing call or lost
+     * frames. `ssrc` is an `InboundVideoFrame.ssrc`: pass it in a group call, or every sender
+     * is asked for an IDR; without it every inbound stream seen so far is asked. Paced at
+     * 500 ms per stream. `false` means nothing went out: no such stream yet, remote media,
+     * paced, or a failed send. Throws on an unknown `callId`.
      */
-    requestVideoKeyFrame(callId: string): boolean {
-        return this.manager.requestVideoKeyFrame(callId)
+    requestVideoKeyFrame(callId: string, ssrc?: number): boolean {
+        return this.manager.requestVideoKeyFrame(callId, ssrc)
     }
 
     /**

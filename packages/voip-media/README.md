@@ -227,6 +227,12 @@ timer that a background tab throttles. Tracks stay the caller's to stop.
 The receiver keeps one decoder per stream, configured from each key frame's own parameter set, and
 starts a stream, or restarts it after a failure or a backlog, at its next key frame.
 
+A consumer that joins a flowing stream, or lost frames after its first key frame, asks the peer for
+one with `plane.requestVideoKeyFrame(ssrc?)`: a PLI and a FIR on the stream `ssrc`
+(`InboundVideoFrame.ssrc`), or on every stream seen so far. In a group call pass the ssrc, or every
+sender is asked for an IDR. A stream takes one request per 500 ms, shared with the plane's own
+requests for a stream that has no key frame yet, and the call returns whether a request left.
+
 ## What the host provides
 
 A host is a `WaMediaHost`: the three synchronous primitives SRTP and STUN run on, and a way to

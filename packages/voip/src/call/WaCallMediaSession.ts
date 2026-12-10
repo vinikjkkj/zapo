@@ -1355,8 +1355,8 @@ export class WaCallMediaSession {
         this.subscriptions.stop()
     }
 
-    requestVideoKeyFrame(): boolean {
-        return this.media.requestVideoKeyFrame()
+    requestVideoKeyFrame(ssrc?: number): boolean {
+        return this.media.requestVideoKeyFrame(ssrc)
     }
 
     /**

@@ -109,8 +109,8 @@ class PlaneMediaLink implements WaCallMediaLink {
         return this.plane.sendVideoFrame(data, timestampUs)
     }
 
-    requestVideoKeyFrame(): boolean {
-        return this.plane.requestVideoKeyFrame()
+    requestVideoKeyFrame(ssrc?: number): boolean {
+        return this.plane.requestVideoKeyFrame(ssrc)
     }
 
     loadAudio(): Promise<void> {
@@ -770,4 +770,14 @@ test('the hold reaches a remote media host through the plan', async (t) => {
     assert.deepEqual(messages.at(-1)?.plan, { video: { send: true, receive: true } })
 
     session.cleanup()
+})
+
+test('a key frame request over a real plane is false while the peer has sent no video', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const harness = await createActiveCall(CallMediaType.Video)
+
+    assert.equal(harness.session.requestVideoKeyFrame(), false)
+    assert.equal(harness.session.requestVideoKeyFrame(0x44444444), false)
+
+    harness.session.cleanup()
 })

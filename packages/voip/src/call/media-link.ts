@@ -79,8 +79,8 @@ export interface WaCallMediaLink {
     stop(): void
     sendReaction(reaction: string): boolean
     sendVideoFrame(data: Uint8Array, timestampUs: number): number
-    /** Asks the peer for a video key frame; false when it could not go out. */
-    requestVideoKeyFrame(): boolean
+    /** Asks the peer for a video key frame, of the stream `ssrc` or of all; whether one left. */
+    requestVideoKeyFrame(ssrc?: number): boolean
     loadAudio(audioPath: string): Promise<void>
     setExternalAudioMode(enabled: boolean): void
     feedLiveAudio(data: Float32Array): number
@@ -203,8 +203,8 @@ export class WaLocalCallMedia implements WaCallMediaLink {
         return this.plane.sendVideoFrame(data, timestampUs)
     }
 
-    requestVideoKeyFrame(): boolean {
-        return this.plane.requestVideoKeyFrame()
+    requestVideoKeyFrame(ssrc?: number): boolean {
+        return this.plane.requestVideoKeyFrame(ssrc)
     }
 
     loadAudio(audioPath: string): Promise<void> {

@@ -721,14 +721,13 @@ export class WaCallMediaPlane {
     }
 
     /**
-     * Asks the peer for a key frame on every inbound video stream seen so far, for a
-     * consumer that joins a flowing stream or lost frames after the first key frame.
-     * Returns false when no stream was seen, the request cannot go out, or the last one
-     * left less than 500 ms ago.
+     * Asks the peer for a key frame on the inbound video stream `ssrc`, or on every one seen so
+     * far; in a group call pass the stream's ssrc, or every sender is asked for an IDR. Paced
+     * at 500 ms per stream, shared with the automatic requests. Returns whether a request left.
      */
-    requestVideoKeyFrame(): boolean {
+    requestVideoKeyFrame(ssrc?: number): boolean {
         if (!this.srtcpContext || !this.videoRtpSession) return false
-        return this.inboundVideo.requestKeyFrames(Date.now())
+        return this.inboundVideo.requestKeyFrames(Date.now(), ssrc)
     }
 
     /**
