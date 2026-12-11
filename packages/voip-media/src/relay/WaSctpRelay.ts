@@ -617,6 +617,18 @@ export class WaSctpRelay {
         return true
     }
 
+    /**
+     * Bytes the media leg's data channel took but has not put on the wire yet; 0 on a raw UDP
+     * leg, or before any leg carried media. With no retransmits and no backpressure, this only
+     * grows when we send faster than the link drains.
+     */
+    sendBacklog(): number {
+        for (const conn of this.connections.values()) {
+            if (this.election.isElected(conn)) return conn.channel?.bufferedAmount ?? 0
+        }
+        return 0
+    }
+
     private stalledWebRtcLegs(newestOnly: boolean): Connection[] {
         const legs: Connection[] = []
         for (const conn of this.connections.values()) {

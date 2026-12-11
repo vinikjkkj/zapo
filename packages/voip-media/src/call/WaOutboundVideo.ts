@@ -48,6 +48,8 @@ export class WaOutboundVideo {
     private videoFrameNumber = 0
     private videoTransportSequence = 0
     private videoSendFrames = 0
+    /** Access units dropped whole because the relay link was congested. */
+    private videoShedFrames = 0
 
     /** The video RTP header extension, rewritten in place per packet. */
     private readonly videoExtensionScratch = new Uint8Array(VIDEO_EXTENSION_SCRATCH_LENGTH)
@@ -76,12 +78,29 @@ export class WaOutboundVideo {
         return this.videoSendFrames
     }
 
+    get framesShed(): number {
+        return this.videoShedFrames
+    }
+
     /** Holds or releases our frames; a hold closes the stream so it reopens on a key frame. */
     setHeld(held: boolean): void {
         if (held === this.sendHeld) return
         this.sendHeld = held
         if (held) this.streamOpen = false
         this.logger.debug('video send hold changed', { held })
+    }
+
+    /**
+     * Drops one access unit whole because the link is congested, and closes the stream so it
+     * reopens on the next key frame: a delta decoded across a dropped unit is garbage, while
+     * dropping single packets would break every frame up to that key frame.
+     */
+    shedFrame(backlog: number): void {
+        this.streamOpen = false
+        const shed = ++this.videoShedFrames
+        if (shed === 1 || shed % 30 === 0) {
+            this.logger.debug('video frame shed, relay link congested', { shed, backlog })
+        }
     }
 
     /**

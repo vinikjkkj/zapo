@@ -67,6 +67,7 @@ async function createPlane(videoSsrc = SELF_VIDEO_SSRC): Promise<Harness> {
             return true
         },
         hasConnection: () => true,
+        sendBacklog: () => 0,
         cleanup: () => {},
         setSubscriptionSsrc: () => {},
         resendSubscriptions: () => {}

@@ -14,7 +14,7 @@ import {
     type WaCallMediaMessage,
     WaCallMediaReceiver
 } from '../remote.js'
-import { WaCallMediaPlane } from '../WaCallMediaPlane.js'
+import { VIDEO_CONGESTION_BACKLOG_BYTES, WaCallMediaPlane } from '../WaCallMediaPlane.js'
 
 const CALL_ID = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
 const SELF_AUDIO = 0x11111111
@@ -57,6 +57,11 @@ class FakeRelay {
     async configureRelays(): Promise<void> {}
     hasConnection(): boolean {
         return true
+    }
+    /** Bytes the relay channel holds unsent. */
+    backlog = 0
+    sendBacklog(): number {
+        return this.backlog
     }
     getConnectedCount(): number {
         return 1
@@ -157,6 +162,30 @@ test('a hold on a stream already out closes it, so it opens again on a key frame
     assert.equal(plane.sendVideoFrame(DELTA_FRAME, 267_000), 0)
     assert.equal(plane.sendVideoFrame(KEY_FRAME, 333_000), 1)
     assert.equal(videoPackets(relay), 3)
+    plane.stop()
+})
+
+test('a congested relay link drops our frames whole, and the video waits for a key frame', async () => {
+    const { plane, relay } = await createFlowingPlane('video')
+    assert.equal(plane.sendVideoFrame(KEY_FRAME, 1_000), 1)
+
+    relay.backlog = VIDEO_CONGESTION_BACKLOG_BYTES
+    assert.equal(plane.sendVideoFrame(DELTA_FRAME, 67_000), 1, 'at the threshold frames still go')
+
+    relay.backlog = VIDEO_CONGESTION_BACKLOG_BYTES + 1
+    assert.equal(plane.sendVideoFrame(DELTA_FRAME, 133_000), 0)
+    assert.equal(plane.sendVideoFrame(KEY_FRAME, 200_000), 0, 'nor a key frame while it lasts')
+
+    relay.backlog = 0
+    assert.equal(
+        plane.sendVideoFrame(DELTA_FRAME, 267_000),
+        0,
+        'a delta after a dropped frame decodes to garbage'
+    )
+    assert.equal(plane.sendVideoFrame(KEY_FRAME, 333_000), 1)
+    assert.equal(plane.sendVideoFrame(DELTA_FRAME, 400_000), 1)
+    assert.equal(videoPackets(relay), 4)
+    assert.equal(plane.getStats().videoFramesShed, 2, 'only the two the backlog refused')
     plane.stop()
 })
 

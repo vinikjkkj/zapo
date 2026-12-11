@@ -213,8 +213,11 @@ export class WaRelayLegDialer {
                 }
             }
 
+            // Unordered and never retransmitted, as WhatsApp Web opens its relay channel: a lost
+            // packet is late media, and a retransmit only queues every packet behind it.
             const channel = pc.createDataChannel('wa-web-call', {
-                ordered: false
+                ordered: false,
+                maxRetransmits: 0
             })
 
             conn.channel = channel
