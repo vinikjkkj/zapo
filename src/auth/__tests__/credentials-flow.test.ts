@@ -525,7 +525,29 @@ test('buildCommsConfig never pairs a server PQ key with a missing server static 
     assert.equal(config.noise.serverStaticPqKey, undefined)
 })
 
-test('buildCommsConfig ignores noisePq for a companion session', async () => {
+test('buildCommsConfig turns on post-quantum noise for a companion and passes its server keys', async () => {
+    const serverStaticKey = new Uint8Array(32).fill(21)
+    const serverStaticPqKey = new Uint8Array(800).fill(22)
+
+    for (const noisePq of ['enable', 'enforce'] as const) {
+        const config = await buildCommsConfig(
+            createNoopLogger(),
+            { ...createCredentials(), serverStaticKey, serverStaticPqKey },
+            { url: 'wss://web.whatsapp.com/ws/chat' },
+            { requireFullSync: false, noisePq }
+        )
+        assert.equal(
+            config.rawWebSocketConstructor,
+            undefined,
+            'expected web (not mobile) transport'
+        )
+        assert.equal(config.noise.pqMode, noisePq)
+        assert.deepEqual(config.noise.serverStaticKey, serverStaticKey)
+        assert.deepEqual(config.noise.serverStaticPqKey, serverStaticPqKey)
+    }
+})
+
+test('buildCommsConfig keeps a companion on classic noise unless noisePq is set', async () => {
     const config = await buildCommsConfig(
         createNoopLogger(),
         {
@@ -534,8 +556,19 @@ test('buildCommsConfig ignores noisePq for a companion session', async () => {
             serverStaticPqKey: new Uint8Array(800).fill(22)
         },
         { url: 'wss://web.whatsapp.com/ws/chat' },
-        { requireFullSync: false, noisePq: 'enforce' }
+        { requireFullSync: false }
     )
     assert.equal(config.noise.pqMode, undefined)
+})
+
+test('buildCommsConfig never pairs a companion server PQ key with a missing server static key', async () => {
+    const config = await buildCommsConfig(
+        createNoopLogger(),
+        { ...createCredentials(), serverStaticPqKey: new Uint8Array(800).fill(22) },
+        { url: 'wss://web.whatsapp.com/ws/chat' },
+        { requireFullSync: false, noisePq: 'enable' }
+    )
+    assert.equal(config.noise.pqMode, 'enable')
+    assert.equal(config.noise.serverStaticKey, undefined)
     assert.equal(config.noise.serverStaticPqKey, undefined)
 })

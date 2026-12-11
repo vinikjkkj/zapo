@@ -258,7 +258,7 @@ test('WaAuthClient applies noisePq to a mobile primary session', async () => {
     assert.deepEqual(warnings, [])
 })
 
-test('WaAuthClient ignores noisePq for a companion and logs it once', async () => {
+test('WaAuthClient applies noisePq to a companion and warns once that the web client does not', async () => {
     const warnings: string[] = []
     const { client } = createClientWith(
         createRegisteredCredentials(false),
@@ -270,10 +270,10 @@ test('WaAuthClient ignores noisePq for a companion and logs it once', async () =
     const first = await client.buildCommsConfig({ url: 'wss://web.whatsapp.com/ws/chat' })
     const second = await client.buildCommsConfig({ url: 'wss://web.whatsapp.com/ws/chat' })
 
-    assert.equal(first.noise.pqMode, undefined)
-    assert.equal(second.noise.pqMode, undefined)
+    assert.equal(first.noise.pqMode, 'enable')
+    assert.equal(second.noise.pqMode, 'enable')
     assert.equal(warnings.length, 1)
-    assert.match(warnings[0], /noisePq ignored/)
+    assert.match(warnings[0], /web client does not use post-quantum noise/)
 })
 
 test('WaAuthClient stays silent about noisePq when the option is off', async () => {

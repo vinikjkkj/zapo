@@ -77,7 +77,7 @@ export class WaAuthClient {
      * counterpart is `credentials.loginCounter`.
      */
     private connectAttemptCount = 0
-    private noisePqIgnoredLogged = false
+    private noisePqCompanionLogged = false
 
     public constructor(options: WaAuthClientOptions, deps: WaAuthClientDeps) {
         const device = resolveWaDeviceIdentity(options)
@@ -217,12 +217,14 @@ export class WaAuthClient {
             }
         )
         if (
-            this.options.noisePq !== undefined &&
-            config.noise.pqMode === undefined &&
-            !this.noisePqIgnoredLogged
+            config.noise.pqMode !== undefined &&
+            config.rawWebSocketConstructor === undefined &&
+            !this.noisePqCompanionLogged
         ) {
-            this.noisePqIgnoredLogged = true
-            this.logger.warn('noisePq ignored: post-quantum noise is mobile-only')
+            this.noisePqCompanionLogged = true
+            this.logger.warn(
+                'noisePq on a companion: the web client does not use post-quantum noise'
+            )
         }
         return config
     }

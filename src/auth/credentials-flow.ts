@@ -247,6 +247,11 @@ export async function buildCommsConfig(
             clientStaticKeyPair: credentials.noiseKeyPair,
             isRegistered: registered,
             serverStaticKey: registered ? credentials.serverStaticKey : undefined,
+            serverStaticPqKey:
+                registered && credentials.serverStaticKey
+                    ? credentials.serverStaticPqKey
+                    : undefined,
+            pqMode: clientOptions.noisePq,
             routingInfo: credentials.routingInfo,
             trustedRootCa: clientOptions.noiseTrustedRootCa,
             verifyCertificateChain: clientOptions.disableNoiseCertificateChainVerification

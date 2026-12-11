@@ -946,7 +946,7 @@ function registeredCredentials(mobile: boolean): WaAuthCredentials {
     }
 }
 
-test('noisePq reaches the noise config of a mobile primary and is ignored for a companion', async () => {
+test('noisePq reaches the noise config of a mobile primary and of a companion', async () => {
     const socket = { url: 'wss://web.whatsapp.com/ws/chat' }
 
     const mobile = await loadTestAuthClient({ noisePq: 'enforce' }, registeredCredentials(true))
@@ -958,7 +958,12 @@ test('noisePq reaches the noise config of a mobile primary and is ignored for a 
     assert.equal((await mobileOff.buildCommsConfig(socket)).noise.pqMode, undefined)
 
     const companion = await loadTestAuthClient({ noisePq: 'enable' }, registeredCredentials(false))
-    assert.equal((await companion.buildCommsConfig(socket)).noise.pqMode, undefined)
+    const companionNoise = (await companion.buildCommsConfig(socket)).noise
+    assert.equal(companionNoise.pqMode, 'enable')
+    assert.deepEqual(companionNoise.serverStaticPqKey, new Uint8Array(800).fill(11))
+
+    const companionOff = await loadTestAuthClient({}, registeredCredentials(false))
+    assert.equal((await companionOff.buildCommsConfig(socket)).noise.pqMode, undefined)
 })
 
 test('default option resolution: autoDecrypt on, history on, markOnlineOnConnect off', () => {
