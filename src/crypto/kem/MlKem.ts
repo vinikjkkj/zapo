@@ -13,7 +13,8 @@ import {
     mlKemEncapsulate,
     mlKemGenerateKeyPair,
     mlKemGenerateKeyPairSync,
-    mlKemHasNativeApi
+    mlKemHasNativeApi,
+    toNodeBuffer
 } from '@crypto/kem/node-kem'
 import type { KemEncapsulation, KemKeyPair } from '@crypto/kem/types'
 import { assertByteLength, concatBytes, toBytesView } from '@util/bytes'
@@ -82,7 +83,7 @@ export async function generateKem512KeyPair(): Promise<KemKeyPair> {
 export function kemEncapsulate(rawPublicKey: Uint8Array): KemEncapsulation {
     assertByteLength(rawPublicKey, ML_KEM_1024_PUBLIC_KEY_BYTES, 'ml-kem public key')
     const publicKey = createPublicKey({
-        key: concatBytes([ML_KEM_1024_SPKI_PREFIX, rawPublicKey]) as Buffer,
+        key: toNodeBuffer(concatBytes([ML_KEM_1024_SPKI_PREFIX, rawPublicKey])),
         format: 'der',
         type: 'spki'
     })
@@ -100,7 +101,7 @@ export function kemEncapsulate(rawPublicKey: Uint8Array): KemEncapsulation {
 export function kem512Encapsulate(rawPublicKey: Uint8Array): KemEncapsulation {
     assertByteLength(rawPublicKey, ML_KEM_512_PUBLIC_KEY_BYTES, 'ml-kem-512 public key')
     const publicKey = createPublicKey({
-        key: concatBytes([ML_KEM_512_SPKI_PREFIX, rawPublicKey]) as Buffer,
+        key: toNodeBuffer(concatBytes([ML_KEM_512_SPKI_PREFIX, rawPublicKey])),
         format: 'der',
         type: 'spki'
     })
@@ -119,7 +120,7 @@ export function kem512Encapsulate(rawPublicKey: Uint8Array): KemEncapsulation {
 export function kemDecapsulate(privKey: Uint8Array, ciphertext: Uint8Array): Uint8Array {
     assertByteLength(ciphertext, ML_KEM_1024_CIPHERTEXT_BYTES, 'ml-kem ciphertext')
     const privateKey = createPrivateKey({
-        key: privKey as Buffer,
+        key: toNodeBuffer(privKey),
         format: 'der',
         type: 'pkcs8'
     })
@@ -133,7 +134,7 @@ export function kemDecapsulate(privKey: Uint8Array, ciphertext: Uint8Array): Uin
 export function kem512Decapsulate(privKey: Uint8Array, ciphertext: Uint8Array): Uint8Array {
     assertByteLength(ciphertext, ML_KEM_512_CIPHERTEXT_BYTES, 'ml-kem-512 ciphertext')
     const privateKey = createPrivateKey({
-        key: privKey as Buffer,
+        key: toNodeBuffer(privKey),
         format: 'der',
         type: 'pkcs8'
     })

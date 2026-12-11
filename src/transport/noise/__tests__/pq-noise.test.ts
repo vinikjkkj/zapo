@@ -34,6 +34,7 @@ import {
     WaNoiseSession
 } from '@transport/noise/WaNoiseSession'
 import { WaNoiseSocket } from '@transport/noise/WaNoiseSocket'
+import type { WaNoiseConfig } from '@transport/types'
 import { EMPTY_BYTES, uint8Equal } from '@util/bytes'
 
 const skip = !isMlKem512Supported()
@@ -128,10 +129,41 @@ test('PQ IK TLV codecs encode/decode wire frames and reject invalid lengths', ()
     wrongTag[0] = 0x01
     assert.throws(() => decodePqIkServerCiphertextTlv(wrongTag), /invalid server ciphertext tlv/)
     assert.throws(
-        () => decodePqIkServerCiphertextTlv(serverCtTlv.subarray(0, 10)),
-        /length mismatch/
+        () => decodePqIkServerCiphertextTlv(serverCtTlv.subarray(0, 770)),
+        /ciphertext tlv too short/
     )
+
+    const wrongLength = serverCtTlv.slice()
+    wrongLength[2] = 0x01
+    assert.throws(() => decodePqIkServerCiphertextTlv(wrongLength), /invalid server ciphertext tlv/)
 })
+
+test('PQ IK server ciphertext TLV may be longer than 771 bytes', () => {
+    const ct = new Uint8Array(ML_KEM_512_CIPHERTEXT_BYTES).fill(0x7a)
+    const longTlv = new Uint8Array(771 + 9)
+    longTlv[0] = PQ_TLV_TAG_IK_SERVER_CT
+    longTlv[1] = 0x03
+    longTlv[2] = 0x00
+    longTlv.set(ct, 3)
+    longTlv.fill(0xee, 771)
+
+    const decoded = decodePqIkServerCiphertextTlv(longTlv)
+    assert.equal(decoded.length, ML_KEM_512_CIPHERTEXT_BYTES)
+    assert.ok(uint8Equal(decoded, ct))
+})
+
+interface PqFullResult {
+    readonly clientStatic: Uint8Array
+    readonly clientPayload: Uint8Array
+    readonly serverSocket: WaNoiseSocket
+}
+
+interface PqIkResult {
+    readonly serverHelloFrame: Uint8Array
+    readonly serverSocket: WaNoiseSocket
+    readonly clientStatic: Uint8Array
+    readonly clientPayload: Uint8Array
+}
 
 async function runMockPqServerXx(
     serverStatic: SignalKeyPair,
@@ -141,11 +173,7 @@ async function runMockPqServerXx(
     clientEphemeral: Uint8Array
 ): Promise<{
     readonly serverHelloFrame: Uint8Array
-    readonly completeClientFinish: (clientFinishFrame: Uint8Array) => Promise<{
-        readonly clientStatic: Uint8Array
-        readonly clientPayload: Uint8Array
-        readonly serverSocket: WaNoiseSocket
-    }>
+    readonly completeClientFinish: (clientFinishFrame: Uint8Array) => Promise<PqFullResult>
 }> {
     const serverEphemeral = await X25519.generateKeyPair()
     const hs = new WaNoiseHandshake()
@@ -190,6 +218,173 @@ async function runMockPqServerXx(
     }
 }
 
+/** Server side of IKkem-FS: decapsulates with `serverPqKey` only, so a client that encapsulates elsewhere fails. */
+async function runMockPqServerIk(
+    clientHelloFrame: Uint8Array,
+    serverStatic: SignalKeyPair,
+    serverPqKey: KemKeyPair,
+    serverCiphertextTlvLength = 771
+): Promise<PqIkResult> {
+    const ch = proto.HandshakeMessage.decode(clientHelloFrame).clientHello
+    assert.ok(ch?.ephemeral && ch.payload && ch.extendedCiphertext && ch.extendedEphemeral)
+    assert.equal(ch.pqMode, proto.HandshakeMessage.HandshakePqMode.IKKEM_FS)
+    assert.ok(!ch.static || ch.static.length === 0)
+    assert.equal(ch.extendedCiphertext.length, 771)
+    assert.equal(ch.extendedEphemeral.length, 805)
+    const hs = new WaNoiseHandshake()
+    hs.start(NOISE_IKKEM_FS_NAME, WA_PROTO_HEADER)
+    hs.authenticate(serverStatic.pubKey)
+    hs.authenticate(ch.ephemeral)
+
+    assert.equal(ch.extendedCiphertext[0], PQ_TLV_TAG_IK_CLIENT_CT)
+    const ct1 = ch.extendedCiphertext.subarray(3)
+    const ss1 = kem512Decapsulate(serverPqKey.privKey, ct1)
+    hs.authenticate(ct1)
+    hs.mixIntoKey(ss1)
+
+    assert.equal(ch.extendedEphemeral[0], PQ_TLV_TAG_IK_CLIENT_EPH)
+    const ephPayload = ch.extendedEphemeral.subarray(3)
+    assert.ok(uint8Equal(ephPayload.subarray(0, 2), PQ_IK_EPH_KEY_HEADER))
+    const clientKemEphPub = ephPayload.subarray(2)
+    hs.authenticate(ephPayload)
+
+    hs.mixIntoKey(await X25519.scalarMult(serverStatic.privKey, ch.ephemeral))
+    const combined = hs.decrypt(ch.payload)
+    const clientStatic = combined.slice(0, 32)
+    const clientPayload = combined.slice(32)
+    hs.mixIntoKey(await X25519.scalarMult(serverStatic.privKey, clientStatic))
+    const serverEphemeral = await X25519.generateKeyPair()
+    hs.authenticate(serverEphemeral.pubKey)
+    const { ciphertext: ct2, sharedSecret: ss2 } = kem512Encapsulate(clientKemEphPub)
+    hs.authenticate(ct2)
+    hs.mixIntoKey(ss2)
+    hs.mixIntoKey(await X25519.scalarMult(serverEphemeral.privKey, ch.ephemeral))
+    hs.mixIntoKey(await X25519.scalarMult(serverEphemeral.privKey, clientStatic))
+    const encEmpty = hs.encrypt(EMPTY_BYTES)
+
+    const ct2Tlv = new Uint8Array(serverCiphertextTlvLength)
+    ct2Tlv[0] = PQ_TLV_TAG_IK_SERVER_CT
+    ct2Tlv[1] = 0x03
+    ct2Tlv[2] = 0x00
+    ct2Tlv.set(ct2, 3)
+
+    const serverHelloFrame = proto.HandshakeMessage.encode({
+        serverHello: {
+            ephemeral: serverEphemeral.pubKey,
+            extendedCiphertext: ct2Tlv,
+            payload: encEmpty
+        }
+    }).finish()
+    return {
+        serverHelloFrame,
+        serverSocket: finishResponderSocket(hs),
+        clientStatic,
+        clientPayload
+    }
+}
+
+/** Runs a PQ session through an XX-style exchange: the full XXkem-FS handshake or the fallback of an IK attempt. */
+async function runPqFullSession(
+    config: WaNoiseConfig,
+    server: {
+        readonly serverStatic: SignalKeyPair
+        readonly serverKem: KemKeyPair
+        readonly certChain: Uint8Array
+        readonly protocolName: Uint8Array
+        readonly expectedPqMode: number
+    }
+): Promise<{ readonly session: WaNoiseSession; readonly result: PqFullResult }> {
+    let sentCount = 0
+    let serverFinish: Awaited<ReturnType<typeof runMockPqServerXx>>['completeClientFinish'] | null =
+        null
+    const state: { result: PqFullResult | null } = { result: null }
+
+    const session = new WaNoiseSession(async (wire) => {
+        sentCount += 1
+        const frames = stripHeaderAndDecodeFrames(wire, sentCount === 1)
+        assert.equal(frames.length, 1)
+        if (sentCount === 1) {
+            const clientHello = proto.HandshakeMessage.decode(frames[0]).clientHello
+            assert.ok(clientHello?.ephemeral)
+            assert.equal(clientHello.pqMode, server.expectedPqMode)
+            const mock = await runMockPqServerXx(
+                server.serverStatic,
+                server.serverKem,
+                server.certChain,
+                server.protocolName,
+                clientHello.ephemeral
+            )
+            serverFinish = mock.completeClientFinish
+            await session.pushWireChunk(encodeLengthPrefixedFrame(mock.serverHelloFrame))
+            return
+        }
+        assert.ok(serverFinish)
+        state.result = await serverFinish(frames[0])
+    }, createNoopLogger())
+
+    await session.start(config)
+
+    assert.equal(sentCount, 2)
+    assert.ok(state.result)
+    return { session, result: state.result }
+}
+
+/**
+ * Runs an IKkem-FS resume where the client is configured with `configuredPqKey` while the
+ * mock server only holds `serverPqKey`.
+ */
+async function runPqResume(options: {
+    readonly clientStatic: SignalKeyPair
+    readonly serverStatic: SignalKeyPair
+    readonly serverPqKey: KemKeyPair
+    readonly configuredPqKey: Uint8Array
+    readonly payload: Uint8Array
+    readonly serverCiphertextTlvLength?: number
+}): Promise<{ readonly session: WaNoiseSession; readonly server: PqIkResult }> {
+    const state: { server: PqIkResult | null } = { server: null }
+    const session = new WaNoiseSession(async (wire) => {
+        const frames = stripHeaderAndDecodeFrames(wire, true)
+        assert.equal(frames.length, 1)
+        const server = await runMockPqServerIk(
+            frames[0],
+            options.serverStatic,
+            options.serverPqKey,
+            options.serverCiphertextTlvLength
+        )
+        state.server = server
+        await session.pushWireChunk(encodeLengthPrefixedFrame(server.serverHelloFrame))
+    }, createNoopLogger())
+
+    await session.start({
+        clientStaticKeyPair: options.clientStatic,
+        isRegistered: true,
+        loginPayload: options.payload,
+        pqMode: 'enforce',
+        serverStaticKey: options.serverStatic.pubKey,
+        serverStaticPqKey: options.configuredPqKey,
+        verifyCertificateChain: false
+    })
+
+    assert.ok(state.server)
+    return { session, server: state.server }
+}
+
+async function assertTransportRoundTrip(
+    session: WaNoiseSession,
+    serverSocket: WaNoiseSocket
+): Promise<void> {
+    const clientMsg = new Uint8Array([1, 2, 3, 4, 5])
+    const [clientCipher] = stripHeaderAndDecodeFrames(await session.encryptFrame(clientMsg), false)
+    assert.ok(uint8Equal(serverSocket.decrypt(clientCipher), clientMsg))
+
+    const serverMsg = new Uint8Array([9, 8, 7, 6])
+    const received = await session.pushWireChunk(
+        encodeLengthPrefixedFrame(serverSocket.encrypt(serverMsg))
+    )
+    assert.equal(received.length, 1)
+    assert.ok(uint8Equal(received[0], serverMsg))
+}
+
 test(
     'WaNoiseSession completes XXkem-FS handshake and exchanges encrypted frames',
     { skip },
@@ -200,75 +395,28 @@ test(
             generateKem512KeyPair()
         ])
         const expectedPayload = new Uint8Array([0x10, 0x20, 0x30, 0x40])
-        const certChain = new Uint8Array([0xaa, 0xbb, 0xcc])
 
-        let sentCount = 0
-        let serverFinish:
-            | Awaited<ReturnType<typeof runMockPqServerXx>>['completeClientFinish']
-            | null = null
-        let serverResult: {
-            readonly clientStatic: Uint8Array
-            readonly clientPayload: Uint8Array
-            readonly serverSocket: WaNoiseSocket
-        } | null = null
-
-        const session = new WaNoiseSession(async (wire) => {
-            sentCount += 1
-            const frames = stripHeaderAndDecodeFrames(wire, sentCount === 1)
-            assert.equal(frames.length, 1)
-            if (sentCount === 1) {
-                const msg = proto.HandshakeMessage.decode(frames[0])
-                assert.ok(msg.clientHello?.ephemeral)
-                assert.equal(
-                    msg.clientHello.pqMode,
-                    proto.HandshakeMessage.HandshakePqMode.XXKEM_FS
-                )
-                const mock = await runMockPqServerXx(
-                    serverStatic,
-                    serverKem,
-                    certChain,
-                    NOISE_XXKEM_FS_NAME,
-                    msg.clientHello.ephemeral
-                )
-                serverFinish = mock.completeClientFinish
-                await session.pushWireChunk(encodeLengthPrefixedFrame(mock.serverHelloFrame))
-                return
+        const { session, result } = await runPqFullSession(
+            {
+                clientStaticKeyPair: clientStatic,
+                isRegistered: false,
+                registrationPayload: expectedPayload,
+                pqMode: 'enforce',
+                verifyCertificateChain: false
+            },
+            {
+                serverStatic,
+                serverKem,
+                certChain: new Uint8Array([0xaa, 0xbb, 0xcc]),
+                protocolName: NOISE_XXKEM_FS_NAME,
+                expectedPqMode: proto.HandshakeMessage.HandshakePqMode.XXKEM_FS
             }
-            assert.ok(serverFinish)
-            serverResult = await serverFinish(frames[0])
-        }, createNoopLogger())
+        )
 
-        await session.start({
-            clientStaticKeyPair: clientStatic,
-            isRegistered: false,
-            registrationPayload: expectedPayload,
-            pqMode: true,
-            verifyCertificateChain: false
-        })
-
-        assert.equal(sentCount, 2)
-        assert.ok(serverResult)
-        const verifiedResult = serverResult as {
-            readonly clientStatic: Uint8Array
-            readonly clientPayload: Uint8Array
-            readonly serverSocket: WaNoiseSocket
-        }
-        assert.ok(uint8Equal(verifiedResult.clientStatic, clientStatic.pubKey))
-        assert.ok(uint8Equal(verifiedResult.clientPayload, expectedPayload))
+        assert.ok(uint8Equal(result.clientStatic, clientStatic.pubKey))
+        assert.ok(uint8Equal(result.clientPayload, expectedPayload))
         assert.ok(uint8Equal(session.getServerStaticKey()!, serverStatic.pubKey))
-        assert.ok(uint8Equal(session.getServerMlkem512PublicKey()!, serverKem.pubKey))
-
-        // Bidirectional transport frame verification
-        const clientMsg = new Uint8Array([1, 2, 3, 4, 5])
-        const clientWire = await session.encryptFrame(clientMsg)
-        const [clientCipher] = stripHeaderAndDecodeFrames(clientWire, false)
-        assert.ok(uint8Equal(verifiedResult.serverSocket.decrypt(clientCipher), clientMsg))
-
-        const serverMsg = new Uint8Array([9, 8, 7, 6])
-        const serverWire = encodeLengthPrefixedFrame(verifiedResult.serverSocket.encrypt(serverMsg))
-        const received = await session.pushWireChunk(serverWire)
-        assert.equal(received.length, 1)
-        assert.ok(uint8Equal(received[0], serverMsg))
+        await assertTransportRoundTrip(session, result.serverSocket)
     }
 )
 
@@ -276,103 +424,100 @@ test(
     'WaNoiseSession completes IKkem-FS 0-RTT resume and exchanges encrypted frames',
     { skip },
     async () => {
-        const [clientStatic, serverStatic, serverKem] = await Promise.all([
+        const [clientStatic, serverStatic, serverPqKey] = await Promise.all([
             X25519.generateKeyPair(),
             X25519.generateKeyPair(),
             generateKem512KeyPair()
         ])
         const expectedPayload = new Uint8Array([0x55, 0x66, 0x77])
 
-        let serverSocket: WaNoiseSocket | null = null
-        let seenClientStatic: Uint8Array | null = null
-        let seenClientPayload: Uint8Array | null = null
-
-        const session = new WaNoiseSession(async (wire) => {
-            const frames = stripHeaderAndDecodeFrames(wire, true)
-            assert.equal(frames.length, 1)
-            const ch = proto.HandshakeMessage.decode(frames[0]).clientHello
-            assert.ok(ch?.ephemeral && ch.payload && ch.extendedCiphertext && ch.extendedEphemeral)
-            assert.equal(ch.pqMode, proto.HandshakeMessage.HandshakePqMode.IKKEM_FS)
-            assert.ok(!ch.static || ch.static.length === 0)
-            assert.equal(ch.extendedCiphertext.length, 771)
-            assert.equal(ch.extendedEphemeral.length, 805)
-
-            // Server-side IKkem-FS Message 1
-            const hs = new WaNoiseHandshake()
-            hs.start(NOISE_IKKEM_FS_NAME, WA_PROTO_HEADER)
-            hs.authenticate(serverStatic.pubKey)
-            hs.authenticate(ch.ephemeral)
-
-            assert.equal(ch.extendedCiphertext[0], PQ_TLV_TAG_IK_CLIENT_CT)
-            const ct1 = ch.extendedCiphertext.subarray(3)
-            const ss1 = kem512Decapsulate(serverKem.privKey, ct1)
-            hs.authenticate(ct1)
-            hs.mixIntoKey(ss1)
-
-            assert.equal(ch.extendedEphemeral[0], PQ_TLV_TAG_IK_CLIENT_EPH)
-            const ephPayload = ch.extendedEphemeral.subarray(3)
-            assert.ok(uint8Equal(ephPayload.subarray(0, 2), PQ_IK_EPH_KEY_HEADER))
-            const clientKemEphPub = ephPayload.subarray(2)
-            hs.authenticate(ephPayload)
-
-            hs.mixIntoKey(await X25519.scalarMult(serverStatic.privKey, ch.ephemeral))
-            const combined = hs.decrypt(ch.payload)
-            seenClientStatic = combined.subarray(0, 32)
-            seenClientPayload = combined.subarray(32)
-            hs.mixIntoKey(await X25519.scalarMult(serverStatic.privKey, seenClientStatic))
-
-            // Server-side IKkem-FS Message 2
-            const serverEphemeral = await X25519.generateKeyPair()
-            hs.authenticate(serverEphemeral.pubKey)
-            const { ciphertext: ct2, sharedSecret: ss2 } = kem512Encapsulate(clientKemEphPub)
-            hs.authenticate(ct2)
-            hs.mixIntoKey(ss2)
-            hs.mixIntoKey(await X25519.scalarMult(serverEphemeral.privKey, ch.ephemeral))
-            hs.mixIntoKey(await X25519.scalarMult(serverEphemeral.privKey, seenClientStatic))
-            const encEmpty = hs.encrypt(EMPTY_BYTES)
-
-            const ct2Tlv = new Uint8Array(771)
-            ct2Tlv[0] = PQ_TLV_TAG_IK_SERVER_CT
-            ct2Tlv[1] = 0x03
-            ct2Tlv[2] = 0x00
-            ct2Tlv.set(ct2, 3)
-
-            const serverHelloFrame = proto.HandshakeMessage.encode({
-                serverHello: {
-                    ephemeral: serverEphemeral.pubKey,
-                    extendedCiphertext: ct2Tlv,
-                    payload: encEmpty
-                }
-            }).finish()
-            serverSocket = finishResponderSocket(hs)
-            await session.pushWireChunk(encodeLengthPrefixedFrame(serverHelloFrame))
-        }, createNoopLogger())
-
-        await session.start({
-            clientStaticKeyPair: clientStatic,
-            isRegistered: true,
-            loginPayload: expectedPayload,
-            pqMode: true,
-            serverStaticKey: serverStatic.pubKey,
-            serverMlkem512PublicKey: serverKem.pubKey,
-            verifyCertificateChain: false
+        const { session, server } = await runPqResume({
+            clientStatic,
+            serverStatic,
+            serverPqKey,
+            configuredPqKey: serverPqKey.pubKey,
+            payload: expectedPayload
         })
 
-        assert.ok(seenClientStatic && uint8Equal(seenClientStatic, clientStatic.pubKey))
-        assert.ok(seenClientPayload && uint8Equal(seenClientPayload, expectedPayload))
-        assert.ok(serverSocket)
-        const activeServer = serverSocket as WaNoiseSocket
+        assert.ok(uint8Equal(server.clientStatic, clientStatic.pubKey))
+        assert.ok(uint8Equal(server.clientPayload, expectedPayload))
+        assert.ok(uint8Equal(session.getServerStaticKey()!, serverStatic.pubKey))
+        await assertTransportRoundTrip(session, server.serverSocket)
+    }
+)
 
-        const ping = new Uint8Array([0xde, 0xad, 0xbe, 0xef])
-        const [pingCipher] = stripHeaderAndDecodeFrames(await session.encryptFrame(ping), false)
-        assert.ok(uint8Equal(activeServer.decrypt(pingCipher), ping))
+test(
+    'IKkem-FS resume encapsulates to serverStaticPqKey, not to the key of the XXkem-FS ServerHello',
+    { skip },
+    async () => {
+        const [clientStatic, serverStatic, helloKem, staticPqKey] = await Promise.all([
+            X25519.generateKeyPair(),
+            X25519.generateKeyPair(),
+            generateKem512KeyPair(),
+            generateKem512KeyPair()
+        ])
+        const payload = new Uint8Array([0x01, 0x02, 0x03])
 
-        const pong = new Uint8Array([0xca, 0xfe, 0xba, 0xbe])
-        const received = await session.pushWireChunk(
-            encodeLengthPrefixedFrame(activeServer.encrypt(pong))
+        const full = await runPqFullSession(
+            {
+                clientStaticKeyPair: clientStatic,
+                isRegistered: false,
+                registrationPayload: payload,
+                pqMode: 'enforce',
+                verifyCertificateChain: false
+            },
+            {
+                serverStatic,
+                serverKem: helloKem,
+                certChain: new Uint8Array([0x01]),
+                protocolName: NOISE_XXKEM_FS_NAME,
+                expectedPqMode: proto.HandshakeMessage.HandshakePqMode.XXKEM_FS
+            }
         )
-        assert.equal(received.length, 1)
-        assert.ok(uint8Equal(received[0], pong))
+        assert.ok(uint8Equal(full.session.getServerStaticKey()!, serverStatic.pubKey))
+        assert.equal('getServerMlkem512PublicKey' in full.session, false)
+
+        const resumed = await runPqResume({
+            clientStatic,
+            serverStatic,
+            serverPqKey: staticPqKey,
+            configuredPqKey: staticPqKey.pubKey,
+            payload
+        })
+        await assertTransportRoundTrip(resumed.session, resumed.server.serverSocket)
+
+        await assert.rejects(
+            runPqResume({
+                clientStatic,
+                serverStatic,
+                serverPqKey: staticPqKey,
+                configuredPqKey: helloKem.pubKey,
+                payload
+            })
+        )
+    }
+)
+
+test(
+    'IKkem-FS resume accepts a server ciphertext TLV longer than 771 bytes',
+    { skip },
+    async () => {
+        const [clientStatic, serverStatic, serverPqKey] = await Promise.all([
+            X25519.generateKeyPair(),
+            X25519.generateKeyPair(),
+            generateKem512KeyPair()
+        ])
+
+        const { session, server } = await runPqResume({
+            clientStatic,
+            serverStatic,
+            serverPqKey,
+            configuredPqKey: serverPqKey.pubKey,
+            payload: new Uint8Array([0x0a]),
+            serverCiphertextTlvLength: 771 + 16
+        })
+
+        await assertTransportRoundTrip(session, server.serverSocket)
     }
 )
 
@@ -389,66 +534,31 @@ test(
                 generateKem512KeyPair()
             ])
         const expectedPayload = new Uint8Array([0x11, 0x22, 0x33])
-        const certChain = new Uint8Array([0x01, 0x02])
-
-        let sentCount = 0
-        let serverFinish:
-            | Awaited<ReturnType<typeof runMockPqServerXx>>['completeClientFinish']
-            | null = null
-        let serverResult: {
-            readonly clientStatic: Uint8Array
-            readonly clientPayload: Uint8Array
-            readonly serverSocket: WaNoiseSocket
-        } | null = null
-
-        const session = new WaNoiseSession(async (wire) => {
-            sentCount += 1
-            const frames = stripHeaderAndDecodeFrames(wire, sentCount === 1)
-            assert.equal(frames.length, 1)
-            if (sentCount === 1) {
-                const ch = proto.HandshakeMessage.decode(frames[0]).clientHello
-                assert.ok(ch?.ephemeral)
-                assert.equal(ch.pqMode, proto.HandshakeMessage.HandshakePqMode.IKKEM_FS)
-                // Server rejects stale IKkem-FS keys and responds using XXkem-FSfallback
-                const mock = await runMockPqServerXx(
-                    freshServerStatic,
-                    freshServerKem,
-                    certChain,
-                    NOISE_XXKEM_FS_FALLBACK_NAME,
-                    ch.ephemeral
-                )
-                serverFinish = mock.completeClientFinish
-                await session.pushWireChunk(encodeLengthPrefixedFrame(mock.serverHelloFrame))
-                return
+        const { session, result } = await runPqFullSession(
+            {
+                clientStaticKeyPair: clientStatic,
+                isRegistered: true,
+                loginPayload: expectedPayload,
+                pqMode: 'enforce',
+                serverStaticKey: staleServerStatic.pubKey,
+                serverStaticPqKey: staleServerKem.pubKey,
+                verifyCertificateChain: false
+            },
+            {
+                serverStatic: freshServerStatic,
+                serverKem: freshServerKem,
+                certChain: new Uint8Array([0x01, 0x02]),
+                protocolName: NOISE_XXKEM_FS_FALLBACK_NAME,
+                expectedPqMode: proto.HandshakeMessage.HandshakePqMode.IKKEM_FS
             }
-            assert.ok(serverFinish)
-            serverResult = await serverFinish(frames[0])
-        }, createNoopLogger())
+        )
 
-        await session.start({
-            clientStaticKeyPair: clientStatic,
-            isRegistered: true,
-            loginPayload: expectedPayload,
-            pqMode: true,
-            serverStaticKey: staleServerStatic.pubKey,
-            serverMlkem512PublicKey: staleServerKem.pubKey,
-            verifyCertificateChain: false
-        })
-
-        assert.equal(sentCount, 2)
-        assert.ok(serverResult)
-        const verifiedResult = serverResult as {
-            readonly clientStatic: Uint8Array
-            readonly clientPayload: Uint8Array
-            readonly serverSocket: WaNoiseSocket
-        }
-        assert.ok(uint8Equal(verifiedResult.clientStatic, clientStatic.pubKey))
-        assert.ok(uint8Equal(verifiedResult.clientPayload, expectedPayload))
+        assert.ok(uint8Equal(result.clientStatic, clientStatic.pubKey))
+        assert.ok(uint8Equal(result.clientPayload, expectedPayload))
         assert.ok(uint8Equal(session.getServerStaticKey()!, freshServerStatic.pubKey))
-        assert.ok(uint8Equal(session.getServerMlkem512PublicKey()!, freshServerKem.pubKey))
 
         const frame = new Uint8Array([0x01, 0x03, 0x05, 0x07])
         const [cipher] = stripHeaderAndDecodeFrames(await session.encryptFrame(frame), false)
-        assert.ok(uint8Equal(verifiedResult.serverSocket.decrypt(cipher), frame))
+        assert.ok(uint8Equal(result.serverSocket.decrypt(cipher), frame))
     }
 )

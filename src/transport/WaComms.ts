@@ -1,10 +1,11 @@
 import { ML_KEM_512_PUBLIC_KEY_BYTES } from '@crypto/kem/constants'
+import { isMlKem512Supported } from '@crypto/kem/MlKem'
 import { ConsoleLogger } from '@infra/log/ConsoleLogger'
 import type { Logger } from '@infra/log/types'
 import { BoundedTaskQueue, BoundedTaskQueueFullError } from '@infra/perf/BoundedTaskQueue'
 import { WA_DEFAULTS } from '@protocol/constants'
 import { WaNoiseSession } from '@transport/noise/WaNoiseSession'
-import type { SocketCloseInfo, WaCommsConfig, WaCommsState } from '@transport/types'
+import type { SocketCloseInfo, WaCommsConfig, WaCommsState, WaNoisePqMode } from '@transport/types'
 import { WaWebSocket } from '@transport/WaWebSocket'
 import { bytesToBase64UrlSafe, EMPTY_BYTES } from '@util/bytes'
 import { toError } from '@util/primitives'
@@ -58,7 +59,11 @@ export class WaComms {
     private connectionGeneration: number
     private noiseSession: WaNoiseSession | null
     private lastServerStaticKey: Uint8Array | null
-    private lastServerMlkem512PublicKey: Uint8Array | null
+    /** `enable` mode only: set by a failed post-quantum handshake, cleared by the next successful connection. */
+    private pqFallbackActive: boolean
+    private pqUnsupportedLogged: boolean
+    /** Held as a field so tests can force either runtime outcome. */
+    private readonly isPqSupported: () => boolean
     private lastInboundAtMs: number
     private frameProcessingQueue: Promise<void>
     private readonly frameHandlerQueue: BoundedTaskQueue
@@ -129,7 +134,9 @@ export class WaComms {
         this.connectionGeneration = 0
         this.noiseSession = null
         this.lastServerStaticKey = null
-        this.lastServerMlkem512PublicKey = null
+        this.pqFallbackActive = false
+        this.pqUnsupportedLogged = false
+        this.isPqSupported = isMlKem512Supported
         this.lastInboundAtMs = 0
         this.frameProcessingQueue = Promise.resolve()
         this.frameHandlerQueue = new BoundedTaskQueue(
@@ -319,17 +326,6 @@ export class WaComms {
         return this.lastServerStaticKey
     }
 
-    public getServerMlkem512PublicKey(): Uint8Array | null {
-        if (this.noiseSession) {
-            const current = this.noiseSession.getServerMlkem512PublicKey()
-            if (current) {
-                this.lastServerMlkem512PublicKey = current
-                return current
-            }
-        }
-        return this.lastServerMlkem512PublicKey
-    }
-
     private async openSocket(isReconnect: boolean): Promise<void> {
         if (!this.started || this.preventRetry) {
             this.logger.trace('comms openSocket skipped', {
@@ -486,7 +482,7 @@ export class WaComms {
 
     private async onSocketOpened(): Promise<void> {
         this.logger.debug('comms socket opened, starting noise session')
-        const { noiseConfig, usedResumeHandshake } = this.buildNoiseConfigForAttempt()
+        const { noiseConfig, usedResumeHandshake, usedPq } = this.buildNoiseConfigForAttempt()
         const generation = ++this.connectionGeneration
         const session = new WaNoiseSession((wire) => {
             if (generation !== this.connectionGeneration) {
@@ -514,6 +510,12 @@ export class WaComms {
                     }
                 )
             }
+            if (usedPq && this.config.noise.pqMode === 'enable') {
+                this.pqFallbackActive = true
+                this.logger.warn('noise pq handshake failed, next attempt uses classic noise', {
+                    message: toError(error).message
+                })
+            }
             this.noiseSession = null
             throw error
         }
@@ -524,8 +526,8 @@ export class WaComms {
         }
         this.routeDecodedFrames(buffered)
         this.resumeHandshakeFailures = 0
+        this.pqFallbackActive = false
         this.lastServerStaticKey = session.getServerStaticKey()
-        this.lastServerMlkem512PublicKey = session.getServerMlkem512PublicKey()
         this.connected = true
         this.reconnectAttempts = 0
         this.logger.debug('comms connected and noise session established')
@@ -686,20 +688,47 @@ export class WaComms {
         return out
     }
 
+    private resolvePqMode(): WaNoisePqMode | undefined {
+        const pqMode = this.config.noise.pqMode
+        if (!pqMode) {
+            return undefined
+        }
+        if (!this.isPqSupported()) {
+            if (!this.pqUnsupportedLogged) {
+                this.pqUnsupportedLogged = true
+                this.logger.warn(
+                    'post-quantum noise unavailable on this runtime, using classic noise'
+                )
+            }
+            return undefined
+        }
+        if (this.pqFallbackActive) {
+            this.logger.debug('noise pq skipped for this attempt after a failed pq handshake')
+            return undefined
+        }
+        return pqMode
+    }
+
     private buildNoiseConfigForAttempt(): {
         readonly noiseConfig: WaCommsConfig['noise']
         readonly usedResumeHandshake: boolean
+        readonly usedPq: boolean
     } {
-        const hasServerStaticKey = this.config.noise.serverStaticKey?.byteLength === 32
-        const hasResumeKeys = this.config.noise.pqMode
-            ? hasServerStaticKey &&
-              this.config.noise.serverMlkem512PublicKey?.byteLength === ML_KEM_512_PUBLIC_KEY_BYTES
-            : hasServerStaticKey
+        const pqMode = this.resolvePqMode()
+        const hasResumeKeys =
+            this.config.noise.serverStaticKey?.byteLength === 32 &&
+            (!pqMode ||
+                this.config.noise.serverStaticPqKey?.byteLength === ML_KEM_512_PUBLIC_KEY_BYTES)
+        const usedPq = pqMode !== undefined
         if (
             hasResumeKeys &&
             this.resumeHandshakeFailures < WA_DEFAULTS.NOISE_RESUME_FAILURES_BEFORE_FULL_HANDSHAKE
         ) {
-            return { noiseConfig: this.config.noise, usedResumeHandshake: true }
+            return {
+                noiseConfig: { ...this.config.noise, pqMode },
+                usedResumeHandshake: true,
+                usedPq
+            }
         }
         if (hasResumeKeys) {
             this.logger.info('noise resume temporarily disabled after previous failure(s)', {
@@ -709,10 +738,12 @@ export class WaComms {
         return {
             noiseConfig: {
                 ...this.config.noise,
+                pqMode,
                 serverStaticKey: undefined,
-                serverMlkem512PublicKey: undefined
+                serverStaticPqKey: undefined
             },
-            usedResumeHandshake: false
+            usedResumeHandshake: false,
+            usedPq
         }
     }
 
@@ -734,6 +765,7 @@ export class WaComms {
         this.serverRestartHold = null
         if (options.resetResumeHandshakeFailures !== false) {
             this.resumeHandshakeFailures = 0
+            this.pqFallbackActive = false
         }
         const discardedSession = this.noiseSession
         this.noiseSession = null

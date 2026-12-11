@@ -8,6 +8,7 @@ export type {
     WaCommsConfig,
     WaCommsState,
     WaNoiseConfig,
+    WaNoisePqMode,
     WaProxyAgent,
     WaProxyDispatcher,
     WaProxyTransport,
@@ -38,15 +39,6 @@ export type {
 export { WaComms } from '@transport/WaComms'
 export { verifyNoiseCertificateChain, type WaNoiseRootCa } from '@transport/noise/WaNoiseCert'
 export { WaNoiseHandshake } from '@transport/noise/WaNoiseHandshake'
-export {
-    decodePqIkServerCiphertextTlv,
-    encodePqIkClientCiphertextTlv,
-    encodePqIkClientEphemeralTlv,
-    encodePqServerHelloPayload,
-    parsePqServerHelloPayload,
-    WaNoiseSession
-} from '@transport/noise/WaNoiseSession'
-export type { ParsedPqServerHelloPayload } from '@transport/noise/WaNoiseSession'
 export { WaNoiseSocket } from '@transport/noise/WaNoiseSocket'
 export { WaWebSocket } from '@transport/WaWebSocket'
 export { WaKeepAlive } from '@transport/keepalive/WaKeepAlive'

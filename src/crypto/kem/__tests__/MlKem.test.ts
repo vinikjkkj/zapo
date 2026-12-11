@@ -95,3 +95,37 @@ test(
 test('ml-kem-512 encapsulate validates the public key length', { skip: skip512 }, () => {
     assert.throws(() => kem512Encapsulate(new Uint8Array(10)), /ml-kem-512 public key/)
 })
+
+function embedInLargerBuffer(bytes: Uint8Array): Uint8Array {
+    const backing = new Uint8Array(bytes.length + 11).fill(0xa5)
+    backing.set(bytes, 7)
+    return backing.subarray(7, 7 + bytes.length)
+}
+
+test(
+    'ml-kem-1024 accepts keys and ciphertexts that are views into a larger buffer',
+    { skip },
+    async () => {
+        const pair = await generateKemKeyPair()
+        const { ciphertext, sharedSecret } = kemEncapsulate(embedInLargerBuffer(pair.pubKey))
+        const recovered = kemDecapsulate(
+            embedInLargerBuffer(pair.privKey),
+            embedInLargerBuffer(ciphertext)
+        )
+        assert.ok(uint8Equal(sharedSecret, recovered))
+    }
+)
+
+test(
+    'ml-kem-512 accepts keys and ciphertexts that are views into a larger buffer',
+    { skip: skip512 },
+    async () => {
+        const pair = await generateKem512KeyPair()
+        const { ciphertext, sharedSecret } = kem512Encapsulate(embedInLargerBuffer(pair.pubKey))
+        const recovered = kem512Decapsulate(
+            embedInLargerBuffer(pair.privKey),
+            embedInLargerBuffer(ciphertext)
+        )
+        assert.ok(uint8Equal(sharedSecret, recovered))
+    }
+)

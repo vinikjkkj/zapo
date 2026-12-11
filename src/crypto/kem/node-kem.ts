@@ -31,11 +31,19 @@ const generateKeyPairAsync = promisify(api.generateKeyPair) as unknown as (
     type: MlKemAlgorithm
 ) => Promise<{ publicKey: KeyObject; privateKey: KeyObject }>
 
+/**
+ * Zero-copy `Buffer` view over `bytes`, for the DER inputs of `createPublicKey` and
+ * `createPrivateKey`: the pinned `@types/node` only accepts a `Buffer` there.
+ */
+export function toNodeBuffer(bytes: Uint8Array): Buffer {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+}
+
 export function mlKemHasNativeApi(): boolean {
     return typeof api.encapsulate === 'function' && typeof api.decapsulate === 'function'
 }
 
-export function mlKemGenerateKeyPairSync(algorithm: MlKemAlgorithm = 'ml-kem-1024'): {
+export function mlKemGenerateKeyPairSync(algorithm: MlKemAlgorithm): {
     publicKey: KeyObject
     privateKey: KeyObject
 } {
@@ -43,7 +51,7 @@ export function mlKemGenerateKeyPairSync(algorithm: MlKemAlgorithm = 'ml-kem-102
 }
 
 export function mlKemGenerateKeyPair(
-    algorithm: MlKemAlgorithm = 'ml-kem-1024'
+    algorithm: MlKemAlgorithm
 ): Promise<{ publicKey: KeyObject; privateKey: KeyObject }> {
     return generateKeyPairAsync(algorithm)
 }
