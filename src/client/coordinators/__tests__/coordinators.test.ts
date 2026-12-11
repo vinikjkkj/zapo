@@ -7,6 +7,7 @@ import type {
     WaAppStateSyncOptions,
     WaAppStateSyncResult
 } from '@appstate/types'
+import type { WaSuccessPersistAttributes } from '@auth/types'
 import { WaAppStateMutationCoordinator } from '@client/coordinators/WaAppStateMutationCoordinator'
 import { WaIncomingNodeCoordinator } from '@client/coordinators/WaIncomingNodeCoordinator'
 import { WaMessageDispatchCoordinator } from '@client/coordinators/WaMessageDispatchCoordinator'
@@ -54,7 +55,7 @@ import { WaMessageMemoryStore } from '@store/memory/message.store'
 import { WaSessionMemoryStore } from '@store/memory/session.store'
 import type { BinaryNode } from '@transport/types'
 import { delay } from '@util/async'
-import { intToBytes } from '@util/bytes'
+import { bytesToBase64, intToBytes } from '@util/bytes'
 import type { ServerClock } from '@util/clock'
 
 function createStubThreadStore(
@@ -714,6 +715,45 @@ test('incoming node coordinator stanza filters skip success and failure tags', a
     assert.equal(filterCalls, 0)
     assert.equal(emittedSuccess, 1)
     assert.equal(failureEmitted, 1)
+})
+
+test('incoming node coordinator hands the success static_pq_key to the persisted attributes', async () => {
+    const { runtime: baseRuntime } = createIncomingRuntime()
+    const persisted: WaSuccessPersistAttributes[] = []
+    const coordinator = new WaIncomingNodeCoordinator({
+        logger: createNoopLogger(),
+        runtime: {
+            ...baseRuntime,
+            persistSuccessAttributes: async (attributes) => {
+                persisted.push(attributes)
+            }
+        },
+        offlineResume: {
+            trackOfflineStanza() {},
+            handleOfflinePreview() {},
+            handleOfflineComplete() {},
+            reset() {},
+            isComplete: false,
+            isResuming: false
+        } as never
+    })
+
+    const key = new Uint8Array(800).map((_, index) => (index * 5 + 1) & 0xff)
+    await coordinator.handleIncomingNode({
+        tag: 'success',
+        attrs: { lid: '100@lid', static_pq_key: bytesToBase64(key) }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'success',
+        attrs: { static_pq_key: bytesToBase64(new Uint8Array(32).fill(4)) }
+    })
+    await coordinator.handleIncomingNode({ tag: 'success', attrs: { lid: '100@lid' } })
+
+    assert.equal(persisted.length, 3)
+    assert.deepEqual(persisted[0].serverStaticPqKey, key)
+    assert.equal(persisted[0].meLid, '100@lid')
+    assert.equal(persisted[1].serverStaticPqKey, undefined)
+    assert.equal(persisted[2].serverStaticPqKey, undefined)
 })
 
 test('incoming node coordinator tracks offline stanzas before dispatching handlers', async () => {

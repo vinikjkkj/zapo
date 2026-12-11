@@ -669,6 +669,7 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
             companionEncStatic: new Uint8Array([10, 11, 12]),
             platform: 'android',
             serverStaticKey: new Uint8Array([13, 14, 15]),
+            serverStaticPqKey: new Uint8Array(800).fill(18),
             serverHasPreKeys: true,
             routingInfo: new Uint8Array([16, 17]),
             lastSuccessTs: 99_001,
@@ -691,6 +692,17 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         assert.equal(loaded.abPropsVersion, 8)
         assert.equal(loaded.connectionLocation, 'br')
         assert.equal(loaded.accountCreationTs, 88_002)
+        assert.deepEqual(Array.from(loaded.serverStaticKey ?? []), [13, 14, 15])
+        assert.deepEqual(
+            Array.from(loaded.serverStaticPqKey ?? []),
+            Array.from(creds.serverStaticPqKey)
+        )
+
+        await auth.save({ ...creds, serverStaticPqKey: undefined })
+        const replaced = await auth.load()
+        assert.ok(replaced)
+        assert.equal(replaced.serverStaticPqKey, undefined)
+        assert.deepEqual(Array.from(replaced.serverStaticKey ?? []), [13, 14, 15])
 
         await auth.clear()
     })

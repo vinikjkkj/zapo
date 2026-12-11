@@ -421,6 +421,14 @@ const MIGRATIONS: readonly Migration[] = [
                 ADD COLUMN next_kyber_prekey_id BIGINT NOT NULL DEFAULT 1,
                 ADD COLUMN pq_migrated TINYINT(1) NOT NULL DEFAULT 0
         `
+    },
+    {
+        name: '0023_auth_credentials_server_static_pq_key',
+        domain: 'auth',
+        sql: `
+            ALTER TABLE \`__PREFIX__auth_credentials\`
+                ADD COLUMN server_static_pq_key LONGBLOB
+        `
     }
 ]
 

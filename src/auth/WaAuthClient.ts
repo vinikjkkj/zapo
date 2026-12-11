@@ -77,6 +77,7 @@ export class WaAuthClient {
      * counterpart is `credentials.loginCounter`.
      */
     private connectAttemptCount = 0
+    private noisePqIgnoredLogged = false
 
     public constructor(options: WaAuthClientOptions, deps: WaAuthClientDeps) {
         const device = resolveWaDeviceIdentity(options)
@@ -195,20 +196,35 @@ export class WaAuthClient {
         this.versionOverride = null
         const mobileAppVersionOverride = this.mobileAppVersionOverride
         this.mobileAppVersionOverride = null
-        return buildCommsConfig(this.logger, this.requireCredentials(), socketOptions, {
-            connectAttemptCount: this.connectAttemptCount,
-            deviceBrowser: this.options.deviceBrowser,
-            deviceOsDisplayName: this.options.deviceOsDisplayName,
-            deviceOsVersion: this.options.deviceOsVersion,
-            requireFullSync: this.options.requireFullSync,
-            version: override ?? this.options.version,
-            mobileTransport: this.options.mobileTransport,
-            mobileAppVersionOverride: mobileAppVersionOverride ?? undefined,
-            noiseTrustedRootCa: overrides.noiseTrustedRootCa,
-            disableNoiseCertificateChainVerification:
-                overrides.disableNoiseCertificateChainVerification ??
-                this.options.dangerous?.disableNoiseCertificateChainVerification
-        })
+        const config = await buildCommsConfig(
+            this.logger,
+            this.requireCredentials(),
+            socketOptions,
+            {
+                connectAttemptCount: this.connectAttemptCount,
+                deviceBrowser: this.options.deviceBrowser,
+                deviceOsDisplayName: this.options.deviceOsDisplayName,
+                deviceOsVersion: this.options.deviceOsVersion,
+                requireFullSync: this.options.requireFullSync,
+                version: override ?? this.options.version,
+                mobileTransport: this.options.mobileTransport,
+                mobileAppVersionOverride: mobileAppVersionOverride ?? undefined,
+                noisePq: this.options.noisePq,
+                noiseTrustedRootCa: overrides.noiseTrustedRootCa,
+                disableNoiseCertificateChainVerification:
+                    overrides.disableNoiseCertificateChainVerification ??
+                    this.options.dangerous?.disableNoiseCertificateChainVerification
+            }
+        )
+        if (
+            this.options.noisePq !== undefined &&
+            config.noise.pqMode === undefined &&
+            !this.noisePqIgnoredLogged
+        ) {
+            this.noisePqIgnoredLogged = true
+            this.logger.warn('noisePq ignored: post-quantum noise is mobile-only')
+        }
+        return config
     }
 
     /**
@@ -257,14 +273,22 @@ export class WaAuthClient {
         await Promise.all([this.authStore.clear(), this.clearTransientState()])
     }
 
-    /** Stores the server's noise static key for subsequent handshakes. */
+    /**
+     * Stores the server's noise static key for subsequent handshakes. A different
+     * key drops the stored post-quantum key, which belongs to the previous one.
+     */
     public async persistServerStaticKey(serverStaticKey: Uint8Array): Promise<void> {
         this.logger.debug('persisting server static key', {
             keyLength: serverStaticKey.byteLength
         })
         await this.patchCredentials((credentials) => ({
             ...credentials,
-            serverStaticKey
+            serverStaticKey,
+            serverStaticPqKey:
+                credentials.serverStaticKey &&
+                uint8Equal(credentials.serverStaticKey, serverStaticKey)
+                    ? credentials.serverStaticPqKey
+                    : undefined
         }))
     }
 
@@ -329,7 +353,7 @@ export class WaAuthClient {
 
     /**
      * Persists the per-connection success attributes from the server (LID,
-     * display name, companion key, last-success ts, props versions, ...). Only
+     * display name, companion key, server PQ key, last-success ts, props versions, ...). Only
      * persists when at least one attribute actually changed.
      *
      * Pass `countsAsLogin` only for the server `success` node: it advances the
@@ -355,6 +379,12 @@ export class WaAuthClient {
                 (current.companionEncStatic !== undefined &&
                     next.companionEncStatic !== undefined &&
                     !uint8Equal(current.companionEncStatic, next.companionEncStatic)),
+            serverStaticPqKeyChanged:
+                (current.serverStaticPqKey === undefined) !==
+                    (next.serverStaticPqKey === undefined) ||
+                (current.serverStaticPqKey !== undefined &&
+                    next.serverStaticPqKey !== undefined &&
+                    !uint8Equal(current.serverStaticPqKey, next.serverStaticPqKey)),
             lastSuccessTsChanged: next.lastSuccessTs !== current.lastSuccessTs,
             propsVersionChanged: next.propsVersion !== current.propsVersion,
             abPropsVersionChanged: next.abPropsVersion !== current.abPropsVersion,
@@ -367,6 +397,7 @@ export class WaAuthClient {
                 meLid: attributes.meLid ?? credentials.meLid,
                 meDisplayName: attributes.meDisplayName ?? credentials.meDisplayName,
                 companionEncStatic: attributes.companionEncStatic ?? credentials.companionEncStatic,
+                serverStaticPqKey: attributes.serverStaticPqKey ?? credentials.serverStaticPqKey,
                 lastSuccessTs: attributes.lastSuccessTs ?? credentials.lastSuccessTs,
                 loginCounter: countsAsLogin
                     ? (credentials.loginCounter ?? 0) + 1

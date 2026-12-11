@@ -465,3 +465,77 @@ test('buildCommsConfig rejects a 6-part version on a web session', async () => {
         /web session requires a 3- to 5-part numeric version/
     )
 })
+
+test('buildCommsConfig turns on post-quantum noise for a mobile primary and passes its server keys', async () => {
+    const serverStaticKey = new Uint8Array(32).fill(21)
+    const serverStaticPqKey = new Uint8Array(800).fill(22)
+    const credentials: WaAuthCredentials = {
+        ...mobileCredentials(),
+        serverStaticKey,
+        serverStaticPqKey
+    }
+
+    for (const noisePq of ['enable', 'enforce'] as const) {
+        const config = await buildCommsConfig(
+            createNoopLogger(),
+            credentials,
+            { url: 'wss://web.whatsapp.com/ws/chat' },
+            { requireFullSync: false, noisePq }
+        )
+        assert.equal(config.noise.pqMode, noisePq)
+        assert.deepEqual(config.noise.serverStaticKey, serverStaticKey)
+        assert.deepEqual(config.noise.serverStaticPqKey, serverStaticPqKey)
+    }
+
+    const explicit = await buildCommsConfig(
+        createNoopLogger(),
+        { ...createCredentials(), serverStaticKey, serverStaticPqKey },
+        { url: 'wss://web.whatsapp.com/ws/chat' },
+        {
+            requireFullSync: false,
+            noisePq: 'enable',
+            mobileTransport: { deviceInfo: mobileCredentials().deviceInfo! }
+        }
+    )
+    assert.equal(explicit.noise.pqMode, 'enable')
+})
+
+test('buildCommsConfig keeps a mobile primary on classic noise unless noisePq is set', async () => {
+    const config = await buildCommsConfig(
+        createNoopLogger(),
+        {
+            ...mobileCredentials(),
+            serverStaticKey: new Uint8Array(32).fill(21),
+            serverStaticPqKey: new Uint8Array(800).fill(22)
+        },
+        { url: 'wss://web.whatsapp.com/ws/chat' },
+        { requireFullSync: false }
+    )
+    assert.equal(config.noise.pqMode, undefined)
+})
+
+test('buildCommsConfig never pairs a server PQ key with a missing server static key', async () => {
+    const config = await buildCommsConfig(
+        createNoopLogger(),
+        { ...mobileCredentials(), serverStaticPqKey: new Uint8Array(800).fill(22) },
+        { url: 'wss://web.whatsapp.com/ws/chat' },
+        { requireFullSync: false, noisePq: 'enable' }
+    )
+    assert.equal(config.noise.serverStaticKey, undefined)
+    assert.equal(config.noise.serverStaticPqKey, undefined)
+})
+
+test('buildCommsConfig ignores noisePq for a companion session', async () => {
+    const config = await buildCommsConfig(
+        createNoopLogger(),
+        {
+            ...createCredentials(),
+            serverStaticKey: new Uint8Array(32).fill(21),
+            serverStaticPqKey: new Uint8Array(800).fill(22)
+        },
+        { url: 'wss://web.whatsapp.com/ws/chat' },
+        { requireFullSync: false, noisePq: 'enforce' }
+    )
+    assert.equal(config.noise.pqMode, undefined)
+    assert.equal(config.noise.serverStaticPqKey, undefined)
+})

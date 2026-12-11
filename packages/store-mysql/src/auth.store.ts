@@ -20,7 +20,7 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                     signed_prekey_id, signed_prekey_pub_key, signed_prekey_priv_key, signed_prekey_signature,
                     adv_secret_key, signed_identity,
                     me_jid, me_lid, me_display_name, companion_enc_static,
-                    platform, server_static_key, server_has_prekeys, routing_info,
+                    platform, server_static_key, server_static_pq_key, server_has_prekeys, routing_info,
                     last_success_ts, props_version, ab_props_version,
                     connection_location, account_creation_ts,
                     device_info, push_name, year_class, mem_class
@@ -64,6 +64,7 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
             companionEncStatic: toBytesOrNull(row.companion_enc_static) ?? undefined,
             platform: (row.platform as string | null) ?? undefined,
             serverStaticKey: toBytesOrNull(row.server_static_key) ?? undefined,
+            serverStaticPqKey: toBytesOrNull(row.server_static_pq_key) ?? undefined,
             serverHasPreKeys:
                 row.server_has_prekeys === null ? undefined : Number(row.server_has_prekeys) === 1,
             routingInfo: toBytesOrNull(row.routing_info) ?? undefined,
@@ -93,11 +94,11 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 signed_prekey_id, signed_prekey_pub_key, signed_prekey_priv_key, signed_prekey_signature,
                 adv_secret_key, signed_identity,
                 me_jid, me_lid, me_display_name, companion_enc_static,
-                platform, server_static_key, server_has_prekeys, routing_info,
+                platform, server_static_key, server_static_pq_key, server_has_prekeys, routing_info,
                 last_success_ts, props_version, ab_props_version,
                 connection_location, account_creation_ts,
                 device_info, push_name, year_class, mem_class
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 noise_pub_key = VALUES(noise_pub_key),
                 noise_priv_key = VALUES(noise_priv_key),
@@ -116,6 +117,7 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 companion_enc_static = VALUES(companion_enc_static),
                 platform = VALUES(platform),
                 server_static_key = VALUES(server_static_key),
+                server_static_pq_key = VALUES(server_static_pq_key),
                 server_has_prekeys = VALUES(server_has_prekeys),
                 routing_info = VALUES(routing_info),
                 last_success_ts = VALUES(last_success_ts),
@@ -148,6 +150,7 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 credentials.companionEncStatic ?? null,
                 credentials.platform ?? null,
                 credentials.serverStaticKey ?? null,
+                credentials.serverStaticPqKey ?? null,
                 credentials.serverHasPreKeys === undefined
                     ? null
                     : credentials.serverHasPreKeys

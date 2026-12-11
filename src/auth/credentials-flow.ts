@@ -134,6 +134,7 @@ export async function buildCommsConfig(
         | 'requireFullSync'
         | 'version'
         | 'mobileTransport'
+        | 'noisePq'
     > & {
         readonly noiseTrustedRootCa?: WaNoiseRootCa
         readonly disableNoiseCertificateChainVerification?: boolean
@@ -163,6 +164,8 @@ export async function buildCommsConfig(
         registered,
         hasServerStaticKey:
             credentials.serverStaticKey !== null && credentials.serverStaticKey !== undefined,
+        hasServerStaticPqKey: credentials.serverStaticPqKey !== undefined,
+        noisePq: clientOptions.noisePq,
         mobile: Boolean(effectiveMobileTransport),
         mobileSource: clientOptions.mobileTransport
             ? 'option'
@@ -214,6 +217,10 @@ export async function buildCommsConfig(
                 clientStaticKeyPair: credentials.noiseKeyPair,
                 isRegistered: true,
                 serverStaticKey: credentials.serverStaticKey,
+                serverStaticPqKey: credentials.serverStaticKey
+                    ? credentials.serverStaticPqKey
+                    : undefined,
+                pqMode: clientOptions.noisePq,
                 routingInfo: credentials.routingInfo,
                 trustedRootCa: clientOptions.noiseTrustedRootCa,
                 verifyCertificateChain: clientOptions.disableNoiseCertificateChainVerification

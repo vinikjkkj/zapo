@@ -21,7 +21,7 @@ export class WaAuthPgStore extends BasePgStore implements WaAuthStore {
                     signed_prekey_id, signed_prekey_pub_key, signed_prekey_priv_key, signed_prekey_signature,
                     adv_secret_key, signed_identity,
                     me_jid, me_lid, me_display_name, companion_enc_static,
-                    platform, server_static_key, server_has_prekeys, routing_info,
+                    platform, server_static_key, server_static_pq_key, server_has_prekeys, routing_info,
                     last_success_ts, props_version, ab_props_version,
                     connection_location, account_creation_ts,
                     device_info, push_name, year_class, mem_class
@@ -65,6 +65,7 @@ export class WaAuthPgStore extends BasePgStore implements WaAuthStore {
             companionEncStatic: toBytesOrNull(row.companion_enc_static) ?? undefined,
             platform: (row.platform as string | null) ?? undefined,
             serverStaticKey: toBytesOrNull(row.server_static_key) ?? undefined,
+            serverStaticPqKey: toBytesOrNull(row.server_static_pq_key) ?? undefined,
             serverHasPreKeys:
                 row.server_has_prekeys === null ? undefined : Boolean(row.server_has_prekeys),
             routingInfo: toBytesOrNull(row.routing_info) ?? undefined,
@@ -95,11 +96,11 @@ export class WaAuthPgStore extends BasePgStore implements WaAuthStore {
                 signed_prekey_id, signed_prekey_pub_key, signed_prekey_priv_key, signed_prekey_signature,
                 adv_secret_key, signed_identity,
                 me_jid, me_lid, me_display_name, companion_enc_static,
-                platform, server_static_key, server_has_prekeys, routing_info,
+                platform, server_static_key, server_static_pq_key, server_has_prekeys, routing_info,
                 last_success_ts, props_version, ab_props_version,
                 connection_location, account_creation_ts,
                 device_info, push_name, year_class, mem_class
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
             ON CONFLICT (session_id) DO UPDATE SET
                 noise_pub_key = EXCLUDED.noise_pub_key,
                 noise_priv_key = EXCLUDED.noise_priv_key,
@@ -118,6 +119,7 @@ export class WaAuthPgStore extends BasePgStore implements WaAuthStore {
                 companion_enc_static = EXCLUDED.companion_enc_static,
                 platform = EXCLUDED.platform,
                 server_static_key = EXCLUDED.server_static_key,
+                server_static_pq_key = EXCLUDED.server_static_pq_key,
                 server_has_prekeys = EXCLUDED.server_has_prekeys,
                 routing_info = EXCLUDED.routing_info,
                 last_success_ts = EXCLUDED.last_success_ts,
@@ -150,6 +152,7 @@ export class WaAuthPgStore extends BasePgStore implements WaAuthStore {
                 credentials.companionEncStatic ?? null,
                 credentials.platform ?? null,
                 credentials.serverStaticKey ?? null,
+                credentials.serverStaticPqKey ?? null,
                 credentials.serverHasPreKeys ?? null,
                 credentials.routingInfo ?? null,
                 credentials.lastSuccessTs ?? null,

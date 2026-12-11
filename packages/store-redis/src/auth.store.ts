@@ -18,6 +18,7 @@ const BINARY_FIELDS = [
     'signed_identity',
     'companion_enc_static',
     'server_static_key',
+    'server_static_pq_key',
     'routing_info'
 ] as const
 
@@ -77,6 +78,7 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
             companionEncStatic: bin.companion_enc_static ?? undefined,
             platform: toStringOrNull(data.platform) ?? undefined,
             serverStaticKey: bin.server_static_key ?? undefined,
+            serverStaticPqKey: bin.server_static_pq_key ?? undefined,
             serverHasPreKeys:
                 toStringOrNull(data.server_has_prekeys) !== null
                     ? data.server_has_prekeys === '1'
@@ -210,6 +212,12 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
         }
         if (credentials.serverStaticKey !== undefined) {
             pipeline.set(`${key}:server_static_key`, toRedisBuffer(credentials.serverStaticKey))
+        }
+        if (credentials.serverStaticPqKey !== undefined) {
+            pipeline.set(
+                `${key}:server_static_pq_key`,
+                toRedisBuffer(credentials.serverStaticPqKey)
+            )
         }
         if (credentials.routingInfo !== undefined) {
             pipeline.set(`${key}:routing_info`, toRedisBuffer(credentials.routingInfo))
