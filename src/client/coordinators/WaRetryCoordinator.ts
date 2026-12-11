@@ -7,6 +7,7 @@ import { BoundedTaskQueue, BoundedTaskQueueFullError } from '@infra/perf/Bounded
 import type { IcdcMeta } from '@message/crypto/icdc'
 import {
     buildRecoveredIncomingEvent,
+    isStatusAck,
     resolveUnavailableMessageKind
 } from '@message/primitives/incoming'
 import type { PeerDataOperationRequester } from '@message/primitives/peer-data-operation'
@@ -435,16 +436,27 @@ export class WaRetryCoordinator {
             return
         }
         try {
+            const node = context.messageNode
             await this.deps.sendNode(
-                buildAckNode({
-                    kind: 'message',
-                    node: context.messageNode,
-                    id: context.stanzaId,
-                    to: context.from,
-                    participant: context.participant,
-                    from: this.deps.getCurrentCredentials()?.meJid ?? undefined,
-                    error: WA_NACK_REASONS.UNHANDLED_ERROR
-                })
+                isStatusAck(node)
+                    ? buildAckNode({
+                          kind: 'custom',
+                          ackClass: WA_MESSAGE_TYPES.ACK_CLASS_STATUS,
+                          id: context.stanzaId,
+                          to: context.from,
+                          type: node.attrs.type,
+                          participant: context.participant,
+                          error: WA_NACK_REASONS.UNHANDLED_ERROR
+                      })
+                    : buildAckNode({
+                          kind: 'message',
+                          node,
+                          id: context.stanzaId,
+                          to: context.from,
+                          participant: context.participant,
+                          from: this.deps.getCurrentCredentials()?.meJid ?? undefined,
+                          error: WA_NACK_REASONS.UNHANDLED_ERROR
+                      })
             )
             this.deps.logger.trace('acked undecryptable stanza', {
                 id: context.stanzaId,

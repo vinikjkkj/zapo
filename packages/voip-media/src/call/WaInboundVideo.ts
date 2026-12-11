@@ -1,4 +1,6 @@
+import { hexSsrc } from '../bytes.js'
 import { setBoundedMapEntry } from '../collections.js'
+import { toError } from '../errors.js'
 import { isLogLevelEnabled, type Logger } from '../logger.js'
 import { H264Depacketizer } from '../media/h264.js'
 import { findRtpExtensionElement, type RtpHeader } from '../media/rtp.js'
@@ -9,6 +11,9 @@ export const MAX_H264_DEPACKETIZERS = 8
 
 /** Shortest gap between two key frame requests while no key frame has arrived. */
 const KEY_FRAME_REQUEST_INTERVAL_MS = 300
+
+/** Shortest gap between two key frame requests on one stream asked from outside the plane. */
+const EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS = 500
 
 /** Id of the frame-info extension element; the sender's rotation rides in its first byte. */
 const FRAME_INFO_ELEMENT_ID = 3
@@ -29,12 +34,15 @@ interface InboundVideoStream {
     rotation: VideoRotation | null
     keyFrameReceived: boolean
     lastKeyFrameRequestAt: number
+    /** Last request that left; external requests pace on it, so a failed automatic one holds none. */
+    lastKeyFrameSentAt: number
 }
 
 export interface WaInboundVideoOptions {
     readonly logger: Logger
     readonly onFrame?: (frame: InboundVideoFrame) => void
-    readonly requestKeyFrame: (ssrc: number) => void
+    /** Sends the request for `ssrc`; whether a packet left. */
+    readonly requestKeyFrame: (ssrc: number) => boolean
 }
 
 /** Reassembles each inbound video SSRC into frames, bounded, and paces key frame requests. */
@@ -42,7 +50,7 @@ export class WaInboundVideo {
     private readonly logger: Logger
     private readonly traceEnabled: boolean
     private readonly onFrame: ((frame: InboundVideoFrame) => void) | undefined
-    private readonly requestKeyFrame: (ssrc: number) => void
+    private readonly requestKeyFrame: (ssrc: number) => boolean
     private readonly streams = new Map<number, InboundVideoStream>()
     /** Inbound video streams reassembled at once: the default, or two per group sender. */
     private maxStreams = MAX_H264_DEPACKETIZERS
@@ -63,7 +71,8 @@ export class WaInboundVideo {
                 depacketizer: new H264Depacketizer(),
                 rotation: null,
                 keyFrameReceived: false,
-                lastKeyFrameRequestAt: 0
+                lastKeyFrameRequestAt: 0,
+                lastKeyFrameSentAt: 0
             }
             setBoundedMapEntry(
                 this.streams,
@@ -92,7 +101,7 @@ export class WaInboundVideo {
             ) {
                 stream.lastKeyFrameRequestAt = now
                 this.lastKeyFrameRequestAt = now
-                this.requestKeyFrame(header.ssrc)
+                if (this.requestKeyFrame(header.ssrc)) stream.lastKeyFrameSentAt = now
             }
             if (this.traceEnabled) {
                 this.logger.trace('video frame assembled', {
@@ -112,6 +121,43 @@ export class WaInboundVideo {
                 rotation: frame.timestamp === header.timestamp ? stream.rotation : rotationBefore
             })
         }
+    }
+
+    /**
+     * Asks for a key frame on the stream `ssrc`, or on every stream still tracked, for a consumer
+     * that joins a flowing stream or lost frames after the first key frame. Paced per stream
+     * together with the automatic requests; true when at least one request left.
+     */
+    requestKeyFrames(now: number, ssrc?: number): boolean {
+        if (ssrc !== undefined) {
+            const stream = this.streams.get(ssrc)
+            return stream !== undefined && this.requestStreamKeyFrame(ssrc, stream, now)
+        }
+        let sent = false
+        for (const [streamSsrc, stream] of this.streams) {
+            if (this.requestStreamKeyFrame(streamSsrc, stream, now)) sent = true
+        }
+        return sent
+    }
+
+    /** Stamps the pacing only when the request left, so one that failed can be retried at once. */
+    private requestStreamKeyFrame(ssrc: number, stream: InboundVideoStream, now: number): boolean {
+        if (now - stream.lastKeyFrameSentAt < EXTERNAL_KEY_FRAME_REQUEST_INTERVAL_MS) {
+            return false
+        }
+        try {
+            if (!this.requestKeyFrame(ssrc)) return false
+        } catch (err: unknown) {
+            this.logger.debug('video key frame request failed', {
+                ssrc: hexSsrc(ssrc),
+                message: toError(err).message
+            })
+            return false
+        }
+        stream.lastKeyFrameRequestAt = now
+        stream.lastKeyFrameSentAt = now
+        this.lastKeyFrameRequestAt = now
+        return true
     }
 
     /** Bounds the video streams reassembled at once; a lower bound drops the oldest past it. */

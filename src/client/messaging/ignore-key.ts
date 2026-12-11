@@ -13,6 +13,7 @@ import type { BinaryNode } from '@transport/types'
 
 const TAG_TO_KIND: Readonly<Record<string, WaIgnoreStanzaKind>> = {
     [WA_MESSAGE_TAGS.MESSAGE]: 'message',
+    [WA_NODE_TAGS.STATUS]: 'message',
     [WA_MESSAGE_TAGS.RECEIPT]: 'receipt',
     [WA_NODE_TAGS.NOTIFICATION]: 'notification',
     [WA_NODE_TAGS.PRESENCE]: 'presence',

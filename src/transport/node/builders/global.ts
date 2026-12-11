@@ -29,6 +29,14 @@ export type BuildAckNodeInput =
           readonly error?: number | string
       }
     | {
+          /** Echoes `type`, and the author unless `includeParticipant` is `false`. */
+          readonly kind: 'status'
+          readonly node: BinaryNode
+          readonly id: string
+          readonly to: string
+          readonly includeParticipant?: boolean
+      }
+    | {
           readonly kind: 'receipt'
           readonly node: BinaryNode
           readonly retryType?: boolean
@@ -143,6 +151,26 @@ export function buildAckNode(input: BuildAckNodeInput): BinaryNode {
         }
         if (input.from) {
             attrs.from = input.from
+        }
+        return {
+            tag: WA_MESSAGE_TAGS.ACK,
+            attrs
+        }
+    }
+
+    if (input.kind === 'status') {
+        const attrs: Record<string, string> = {
+            id: input.id,
+            to: input.to,
+            class: WA_MESSAGE_TYPES.ACK_CLASS_STATUS
+        }
+        const type = input.node.attrs.type
+        if (type) {
+            attrs.type = type
+        }
+        const participant = input.node.attrs.participant
+        if ((input.includeParticipant ?? true) && participant) {
+            attrs.participant = participant
         }
         return {
             tag: WA_MESSAGE_TAGS.ACK,
@@ -275,6 +303,8 @@ export type BuildReceiptNodeInput =
           readonly node: BinaryNode
           readonly id: string
           readonly to: string
+          /** Tags the receipt `class="status"`, for a status update. */
+          readonly isStatus?: boolean
       }
     | {
           readonly kind: 'retry_custom'
@@ -334,6 +364,9 @@ export function buildReceiptNode(input: BuildReceiptNodeInput): BinaryNode {
         }
         if (input.node.attrs.category === 'peer') {
             attrs.type = WA_MESSAGE_TYPES.RECEIPT_TYPE_PEER
+        }
+        if (input.isStatus) {
+            attrs.class = WA_MESSAGE_TYPES.ACK_CLASS_STATUS
         }
         return {
             tag: WA_MESSAGE_TAGS.RECEIPT,

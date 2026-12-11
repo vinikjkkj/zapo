@@ -508,3 +508,23 @@ test('an offer the server refuses ends the call with setup_failed instead of rin
     // The slot is free again.
     await manager.startCall({ peerJid: '3333333333@lid' })
 })
+
+test('requestVideoKeyFrame throws for a call that is not tracked, like the other controls', () => {
+    const { deps, stores } = createMockDeps()
+    const manager = new WaCallManager({ deps, stores, maxConcurrentCalls: 1 })
+
+    assert.throws(() => manager.requestVideoKeyFrame('NOSUCHCALL'), /No call with id NOSUCHCALL/)
+    assert.throws(
+        () => manager.requestVideoKeyFrame('NOSUCHCALL', 0x44444444),
+        /No call with id NOSUCHCALL/
+    )
+})
+
+test('requestVideoKeyFrame on a call whose media runs remotely is false', async () => {
+    const { deps, stores } = createMockDeps()
+    const manager = new WaCallManager({ deps, stores, maxConcurrentCalls: 1, mediaMode: 'remote' })
+    const callId = await manager.startCall({ peerJid: '2222222222@lid' })
+
+    assert.equal(manager.requestVideoKeyFrame(callId), false)
+    assert.equal(manager.requestVideoKeyFrame(callId, 0x44444444), false)
+})

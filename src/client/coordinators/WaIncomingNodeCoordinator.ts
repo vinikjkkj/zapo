@@ -175,6 +175,13 @@ export class WaIncomingNodeCoordinator {
         if (handled) {
             return
         }
+        // An unrouted status is answered before it is reported, so a throwing listener cannot skip it.
+        if (node.tag === WA_NODE_TAGS.STATUS) {
+            const ack = buildInboundAck(node)
+            if (ack) {
+                await sendSafeAck(this.logger, this.runtime.sendNode, ack)
+            }
+        }
         this.runtime.emitUnhandledIncomingNode(createUnhandledIncomingNodeEvent(node))
     }
 
@@ -379,6 +386,10 @@ export class WaIncomingNodeCoordinator {
         })
         this.registerIncomingHandler({
             tag: WA_MESSAGE_TAGS.MESSAGE,
+            handler: runtime.handleIncomingMessageNode
+        })
+        this.registerIncomingHandler({
+            tag: WA_NODE_TAGS.STATUS,
             handler: runtime.handleIncomingMessageNode
         })
         this.registerIncomingHandler({
