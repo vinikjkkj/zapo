@@ -1,5 +1,18 @@
 # zapo-js
 
+## 1.13.0
+
+### Minor Changes
+
+- Add post-quantum PQXDH (X25519 X3DH plus ML-KEM-1024) for 1:1 Signal sessions, following WA Web. It turns on only when the `pq_keys_upload` and `pq_1on1_message_enabled` AB props are set, the runtime has ML-KEM (Node.js >= 24.7) and the pre-key store implements the new optional post-quantum methods; otherwise the wire is unchanged. Kyber pre-keys are uploaded and replenished, a device that offers a Kyber key gets a post-quantum session next to the classic one (v4 messages, `session_type="pq"`), incoming post-quantum pre-key messages are decapsulated, and 1:1 retry receipts offer the last-resort Kyber key.
+- Add opt-in post-quantum Noise (ML-KEM-512) with `noisePq: 'enable' | 'enforce'`: an XXkem-FS full handshake, an IKkem-FS resume with the server's static post-quantum key from the `success` node (persisted as `serverStaticPqKey`) and the XXkem-FSfallback, as the official mobile client does. `'enable'` uses classic Noise after a failed handshake until a connection succeeds; `'enforce'` never does and fails when ML-KEM-512 is unavailable (Node.js >= 24.7). Companions can opt in, though the web client does not use it.
+- `WaLogoutStoreClearOptions` accepts `chatMetadata`.
+
+### Patch Changes
+
+- Decrypt add-ons (edits, poll votes) on messages this account sent from another device in a 1:1 chat. The stored author of an own 1:1 message was the peer, so the add-on key derivation never matched.
+- Handle inbound `<status>` stanzas: they are decrypted like a status message and acknowledged with `class="status"`. Without the ack the server redelivered the stanza at every connect and recycled the stream 50 minutes later.
+
 ## 1.12.2
 
 ### Patch Changes

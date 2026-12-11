@@ -1,5 +1,24 @@
 # @zapo-js/store-redis
 
+## 1.4.0
+
+### Minor Changes
+
+- e81eede: Persist post-quantum (ML-KEM-1024) pre-keys: a Kyber pre-key table plus a next-id counter and a migrated flag next to the classic prekey state. The SQL stores add a migration for it. The new pre-key methods are optional in the `zapo-js` contract, so a custom store without them keeps the client on classic Signal. The `zapo-js` peer range moves to `^1.13.0`, the first core release with these store types.
+- 18d734b: Cut the Redis work behind `clear()` and the sliding-TTL reads.
+
+    `clear()` now runs one `SCAN` pass per store instead of up to four (app state, sender keys, retry, device list, contacts and messages used one per key family), and none for `auth` and `signal`, whose key sets are fixed. Keys are removed with `UNLINK` in pipelined chunks of 500, so a large set no longer blocks Redis the way `DEL` does. The `SCAN` `COUNT` default moves from 200 to 1000 and is configurable through the new `scanCount` option of `createRedisStore`; a full clear of a 3.76 M-key keyspace drops from about 490 k `SCAN` calls to about 53 k. Keys written by older layouts (`skd:<session>:<group>:<member>` and `signal:pk:<session>:<id>:pub|priv`) are still removed.
+
+    With a store TTL configured, a session, identity or sender-key read that slides the expiry is now one command: `GETEX ... PX` replaces `GET` plus `PEXPIRE`, a batch is one pipeline of `GETEX` instead of `MGET` plus a `PEXPIRE` pipeline, and `hasSession` / `hasSessions` answer with `PEXPIRE` (or `EXISTS` without a TTL) instead of fetching the whole session record. `upsertSenderKey` stamps the TTL inside `SET ... PX` and no longer sends a separate `PEXPIRE` for the key.
+
+    No new Redis version floor: the package already needs Redis 4.0 (multi-field `HSET`), and `clear()` needs `SCAN` (2.8). `GETEX` and `UNLINK` are optional. A server or proxy without `GETEX` (Redis before 6.2) answers `unknown command`, and the store then falls back to the previous `GET` + `PEXPIRE` and `MGET` + `PEXPIRE` reads and retries the read that failed; `UNLINK` falls back to `DEL` the same way. The fallback is detected once per ioredis connection and shared by every store built on it. Other errors are handled as before: they are thrown, except that a `WRONGTYPE` slot in a batch read still reads as `null`, as it did with `MGET`, and `getGroupSenderKeyList` still skips a member it cannot read.
+
+- 6c90fc8: Persist the server's static ML-KEM-512 key (`serverStaticPqKey`) next to `serverStaticKey` in the auth credentials, so a session using post-quantum Noise can resume its handshake. The SQL stores add a nullable `server_static_pq_key` column through a migration, Redis keeps it in a new binary sub-key and Mongo in a new document field. The field is optional, so credentials saved before this change still load.
+
+### Patch Changes
+
+- 18d734b: Escape the glob characters of the session id and the key prefix in every `SCAN` pattern. A session id such as `cliente*`, `a?` or `user[1]` used to be read as a pattern, so `clear()` could delete keys of other sessions (and miss its own), and `threads.list()`, `appState.exportData()` and `senderKey.deleteDeviceSenderKey()` could read or change them. Ids are now matched literally. A `:` in the id is still ambiguous in the key layout; use ids without it.
+
 ## 1.3.0
 
 ### Minor Changes
