@@ -26,6 +26,7 @@ interface AuthDoc {
     companion_enc_static: Binary | null
     platform: string | null
     server_static_key: Binary | null
+    server_static_pq_key?: Binary | null
     server_has_prekeys: boolean | null
     routing_info: Binary | null
     last_success_ts: number | null
@@ -84,6 +85,7 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
             companionEncStatic: fromBinaryOrNull(doc.companion_enc_static) ?? undefined,
             platform: doc.platform ?? undefined,
             serverStaticKey: fromBinaryOrNull(doc.server_static_key) ?? undefined,
+            serverStaticPqKey: fromBinaryOrNull(doc.server_static_pq_key) ?? undefined,
             serverHasPreKeys:
                 doc.server_has_prekeys === null || doc.server_has_prekeys === undefined
                     ? undefined
@@ -143,6 +145,9 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
                     platform: credentials.platform ?? null,
                     server_static_key: credentials.serverStaticKey
                         ? toBinary(credentials.serverStaticKey)
+                        : null,
+                    server_static_pq_key: credentials.serverStaticPqKey
+                        ? toBinary(credentials.serverStaticPqKey)
                         : null,
                     server_has_prekeys: credentials.serverHasPreKeys ?? null,
                     routing_info: credentials.routingInfo

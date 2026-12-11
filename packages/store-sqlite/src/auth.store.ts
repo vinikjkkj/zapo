@@ -39,6 +39,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 companion_enc_static,
                 platform,
                 server_static_key,
+                server_static_pq_key,
                 server_has_prekeys,
                 routing_info,
                 last_success_ts,
@@ -93,6 +94,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
             companionEncStatic: asOptionalBytes(row.companion_enc_static),
             platform: asOptionalString(row.platform),
             serverStaticKey: asOptionalBytes(row.server_static_key),
+            serverStaticPqKey: asOptionalBytes(row.server_static_pq_key),
             serverHasPreKeys: toBoolOrUndef(row.server_has_prekeys),
             routingInfo: asOptionalBytes(row.routing_info),
             lastSuccessTs: asOptionalNumber(row.last_success_ts),
@@ -131,6 +133,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     companion_enc_static,
                     platform,
                     server_static_key,
+                    server_static_pq_key,
                     server_has_prekeys,
                     routing_info,
                     last_success_ts,
@@ -143,7 +146,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     year_class,
                     mem_class
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     noise_pub_key=excluded.noise_pub_key,
@@ -163,6 +166,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     companion_enc_static=excluded.companion_enc_static,
                     platform=excluded.platform,
                     server_static_key=excluded.server_static_key,
+                    server_static_pq_key=excluded.server_static_pq_key,
                     server_has_prekeys=excluded.server_has_prekeys,
                     routing_info=excluded.routing_info,
                     last_success_ts=excluded.last_success_ts,
@@ -195,6 +199,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     credentials.companionEncStatic ?? null,
                     credentials.platform ?? null,
                     credentials.serverStaticKey ?? null,
+                    credentials.serverStaticPqKey ?? null,
                     credentials.serverHasPreKeys === undefined
                         ? null
                         : credentials.serverHasPreKeys

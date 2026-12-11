@@ -8,6 +8,7 @@ export type {
     WaCommsConfig,
     WaCommsState,
     WaNoiseConfig,
+    WaNoisePqMode,
     WaProxyAgent,
     WaProxyDispatcher,
     WaProxyTransport,

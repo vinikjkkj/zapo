@@ -500,6 +500,44 @@ test('WaComms does not mark connected when a replaced session finishes its hands
     assert.equal(comms.getCommsState().connected, false)
 })
 
+test('WaComms does not mark connected when the socket closes during a pending handshake', async (t) => {
+    const releases: (() => void)[] = []
+    t.mock.method(
+        WaNoiseSession.prototype,
+        'start',
+        () => new Promise<void>((resolve) => releases.push(resolve))
+    )
+    const { comms, internals, connect } = await createCommsHarness(t)
+    comms.startComms(() => undefined)
+    const socket = await connect(0)
+    await waitUntil(() => releases.length === 1, 'handshake')
+
+    socket.serverClose()
+    await flush()
+    releases[0]()
+    await flush()
+
+    assert.equal(comms.getCommsState().connected, false)
+    assert.equal(internals.noiseSession, null)
+})
+
+test('WaComms does not mark connected when routing the first frames overflows the pending buffer', async (t) => {
+    stubInstantHandshake(t)
+    t.mock.method(WaNoiseSession.prototype, 'pushWireChunk', () =>
+        Promise.resolve(Array.from({ length: 4_096 }, () => new Uint8Array(1)))
+    )
+    const { comms, sockets } = await createCommsHarness(t)
+    comms.startComms(() => undefined)
+    await waitUntil(() => Boolean(sockets[0]?.onopen), 'socket handlers')
+    sockets[0].autoClose = false
+    sockets[0].open()
+    await waitUntil(() => sockets[0].closeCalls.length === 1, 'overflow close')
+    await flush()
+
+    assert.equal(comms.getCommsState().connected, false)
+    sockets[0].serverClose()
+})
+
 test('WaComms closeSocketAndResume is a no-op while a resume is already in flight', async (t) => {
     stubInstantHandshake(t)
     const { comms, sockets, connect } = await createCommsHarness(t)

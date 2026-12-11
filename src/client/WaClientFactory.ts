@@ -631,7 +631,8 @@ export function buildWaClientDependencies(input: {
             requireFullSync: options.history?.requireFullSync ?? options.requireFullSync,
             version: options.version,
             dangerous: options.dangerous,
-            mobileTransport: options.mobileTransport
+            mobileTransport: options.mobileTransport,
+            noisePq: options.noisePq
         },
         {
             logger,

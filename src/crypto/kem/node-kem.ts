@@ -7,6 +7,8 @@ interface KemEncapsulateResult {
     readonly ciphertext: Buffer
 }
 
+export type MlKemAlgorithm = 'ml-kem-512' | 'ml-kem-1024'
+
 /**
  * The ML-KEM surface of `node:crypto`. Native KEM ships in the runtime with
  * OpenSSL 3.5 (Node >= 24.7), ahead of the pinned `@types/node`, so it is absent
@@ -14,9 +16,9 @@ interface KemEncapsulateResult {
  * is contained in this file; the rest of the KEM code is fully typed against it.
  */
 interface NodeMlKemApi {
-    generateKeyPairSync(type: 'ml-kem-1024'): { publicKey: KeyObject; privateKey: KeyObject }
+    generateKeyPairSync(type: MlKemAlgorithm): { publicKey: KeyObject; privateKey: KeyObject }
     generateKeyPair(
-        type: 'ml-kem-1024',
+        type: MlKemAlgorithm,
         callback: (err: Error | null, publicKey: KeyObject, privateKey: KeyObject) => void
     ): void
     encapsulate?: (key: KeyObject) => KemEncapsulateResult
@@ -26,19 +28,32 @@ interface NodeMlKemApi {
 const api = nodeCrypto as unknown as NodeMlKemApi
 
 const generateKeyPairAsync = promisify(api.generateKeyPair) as unknown as (
-    type: 'ml-kem-1024'
+    type: MlKemAlgorithm
 ) => Promise<{ publicKey: KeyObject; privateKey: KeyObject }>
+
+/**
+ * Zero-copy `Buffer` view over `bytes`, for the DER inputs of `createPublicKey` and
+ * `createPrivateKey`: the pinned `@types/node` only accepts a `Buffer` there.
+ */
+export function toNodeBuffer(bytes: Uint8Array): Buffer {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+}
 
 export function mlKemHasNativeApi(): boolean {
     return typeof api.encapsulate === 'function' && typeof api.decapsulate === 'function'
 }
 
-export function mlKemGenerateKeyPairSync(): { publicKey: KeyObject; privateKey: KeyObject } {
-    return api.generateKeyPairSync('ml-kem-1024')
+export function mlKemGenerateKeyPairSync(algorithm: MlKemAlgorithm): {
+    publicKey: KeyObject
+    privateKey: KeyObject
+} {
+    return api.generateKeyPairSync(algorithm)
 }
 
-export function mlKemGenerateKeyPair(): Promise<{ publicKey: KeyObject; privateKey: KeyObject }> {
-    return generateKeyPairAsync('ml-kem-1024')
+export function mlKemGenerateKeyPair(
+    algorithm: MlKemAlgorithm
+): Promise<{ publicKey: KeyObject; privateKey: KeyObject }> {
+    return generateKeyPairAsync(algorithm)
 }
 
 export function mlKemEncapsulate(key: KeyObject): KemEncapsulateResult {

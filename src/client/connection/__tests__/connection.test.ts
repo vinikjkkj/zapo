@@ -5,6 +5,8 @@ import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { createNoopLogger } from '@infra/log/types'
 import { WA_DEFAULTS } from '@protocol/constants'
+import type { WaCommsConfig } from '@transport/types'
+import { WaComms } from '@transport/WaComms'
 
 test('receipt queue enforces max size and drains in insertion order', () => {
     const queue = new WaReceiptQueue({ maxSize: 2 })
@@ -240,4 +242,97 @@ test('stream:error 515 outside the pairing window is left to the generic path', 
     const { manager } = createPairRestartHarness(t)
 
     assert.equal(manager.handleServerRestartRequest(), false)
+})
+
+interface EnforcedPqHarness {
+    readonly manager: WaConnectionManager
+    readonly internals: {
+        pendingComms: unknown
+        startCommsWithCredentials: (
+            credentials: unknown,
+            frameHandler: () => Promise<void>,
+            lifecycleGeneration: number
+        ) => Promise<void>
+    }
+    readonly socketsOpened: () => number
+    readonly stopCalls: () => number
+}
+
+function createEnforcedPqHarness(t: TestContext): EnforcedPqHarness {
+    let socketsOpened = 0
+    const commsConfig: WaCommsConfig = {
+        urls: ['wss://example.invalid/ws'],
+        rawWebSocketConstructor: class {
+            public constructor() {
+                socketsOpened += 1
+            }
+        } as never,
+        noise: {
+            clientStaticKeyPair: { pubKey: new Uint8Array(32), privKey: new Uint8Array(32) },
+            isRegistered: false,
+            registrationPayload: new Uint8Array([1]),
+            pqMode: 'enforce'
+        }
+    }
+    const originalStartComms = WaComms.prototype.startComms
+    t.mock.method(
+        WaComms.prototype,
+        'startComms',
+        function (this: WaComms, ...args: Parameters<WaComms['startComms']>) {
+            ;(this as unknown as { isPqSupported: () => boolean }).isPqSupported = () => false
+            return originalStartComms.apply(this, args)
+        }
+    )
+    const stopComms = t.mock.method(WaComms.prototype, 'stopComms')
+    const manager = new WaConnectionManager({
+        logger: createNoopLogger(),
+        options: {} as never,
+        authClient: {
+            loadOrCreateCredentials: async () => ({ meJid: null }),
+            buildCommsConfig: async () => commsConfig,
+            clearTransientState: async () => undefined
+        } as never,
+        keepAlive: { stop: () => undefined } as never,
+        nodeOrchestrator: { clearPending: () => undefined } as never,
+        nodeTransport: { bindComms: () => undefined } as never,
+        getPassiveTasks: () => null,
+        clearStoredCredentials: async () => undefined,
+        onPostPairReconnected: () => undefined
+    })
+    return {
+        manager,
+        internals: manager as unknown as EnforcedPqHarness['internals'],
+        socketsOpened: () => socketsOpened,
+        stopCalls: () => stopComms.mock.callCount()
+    }
+}
+
+const ENFORCED_PQ_ERROR = /post-quantum noise is enforced but ML-KEM-512 is unavailable/
+
+test('connect rejects when pq noise is enforced and ML-KEM-512 is unavailable', async (t) => {
+    const { manager, internals, socketsOpened, stopCalls } = createEnforcedPqHarness(t)
+
+    await assert.rejects(
+        manager.connect(async () => undefined),
+        ENFORCED_PQ_ERROR
+    )
+
+    assert.equal(internals.pendingComms, null)
+    assert.equal(manager.getComms(), null)
+    assert.equal(manager.isConnected(), false)
+    assert.equal(socketsOpened(), 0)
+    assert.ok(stopCalls() >= 1)
+})
+
+test('startCommsWithCredentials clears the pending comms when starting comms throws', async (t) => {
+    const { internals, socketsOpened, stopCalls } = createEnforcedPqHarness(t)
+
+    await assert.rejects(
+        internals.startCommsWithCredentials({ meJid: null }, async () => undefined, 0),
+        ENFORCED_PQ_ERROR
+    )
+
+    assert.equal(internals.pendingComms, null)
+    assert.equal(socketsOpened(), 0)
+    assert.equal(stopCalls(), 1)
 })

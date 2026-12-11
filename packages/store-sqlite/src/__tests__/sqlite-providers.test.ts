@@ -76,6 +76,90 @@ test('sqlite auth store saves, loads and clears credentials', async () => {
     }
 })
 
+test('sqlite auth store round-trips the server static PQ key and replaces it on save', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-pq-'))
+    const store = new WaAuthSqliteStore({
+        path: join(dir, 'state.sqlite'),
+        sessionId: 'a',
+        driver: TEST_SQLITE_DRIVER
+    })
+
+    try {
+        const credentials = {
+            ...createCredentials(),
+            serverStaticKey: new Uint8Array(32).fill(21),
+            serverStaticPqKey: new Uint8Array(800).fill(22)
+        }
+        await store.save(credentials)
+
+        const loaded = await store.load()
+        assert.deepEqual(loaded?.serverStaticKey, credentials.serverStaticKey)
+        assert.deepEqual(loaded?.serverStaticPqKey, credentials.serverStaticPqKey)
+
+        await store.save({ ...credentials, serverStaticPqKey: undefined })
+        assert.equal((await store.load())?.serverStaticPqKey, undefined)
+    } finally {
+        await store.destroy()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store migrates a row saved before server_static_pq_key existed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-legacy-'))
+    const connection = await openSqliteConnection({
+        path: join(dir, 'state.sqlite'),
+        sessionId: 'legacy',
+        driver: TEST_SQLITE_DRIVER
+    })
+
+    try {
+        await new WaAuthSqliteStore({ connection, sessionId: 'legacy' }).load()
+        connection.exec('ALTER TABLE auth_credentials DROP COLUMN server_static_pq_key')
+        connection.run('DELETE FROM wa_migrations WHERE id = ?', [
+            '0022_auth_credentials_server_static_pq_key'
+        ])
+        const credentials = createCredentials()
+        const serverStaticKey = new Uint8Array(32).fill(21)
+        connection.run(
+            `INSERT INTO auth_credentials (
+                session_id, noise_pub_key, noise_priv_key, registration_id,
+                identity_pub_key, identity_priv_key, signed_prekey_id, signed_prekey_pub_key,
+                signed_prekey_priv_key, signed_prekey_signature, adv_secret_key, me_jid,
+                server_static_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                'legacy',
+                credentials.noiseKeyPair.pubKey,
+                credentials.noiseKeyPair.privKey,
+                credentials.registrationInfo.registrationId,
+                credentials.registrationInfo.identityKeyPair.pubKey,
+                credentials.registrationInfo.identityKeyPair.privKey,
+                credentials.signedPreKey.keyId,
+                credentials.signedPreKey.keyPair.pubKey,
+                credentials.signedPreKey.keyPair.privKey,
+                credentials.signedPreKey.signature,
+                credentials.advSecretKey,
+                credentials.meJid,
+                serverStaticKey
+            ]
+        )
+
+        const upgraded = new WaAuthSqliteStore({ connection, sessionId: 'legacy' })
+        const loaded = await upgraded.load()
+        assert.ok(loaded)
+        assert.equal(loaded.meJid, credentials.meJid)
+        assert.deepEqual(loaded.serverStaticKey, serverStaticKey)
+        assert.equal(loaded.serverStaticPqKey, undefined)
+
+        const serverStaticPqKey = new Uint8Array(800).fill(22)
+        await upgraded.save({ ...loaded, serverStaticPqKey })
+        assert.deepEqual((await upgraded.load())?.serverStaticPqKey, serverStaticPqKey)
+    } finally {
+        connection.close()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
 test('sqlite message/thread stores are session-scoped and preserve coalesced fields', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-mailbox-'))
     const sqlitePath = join(dir, 'state.sqlite')
