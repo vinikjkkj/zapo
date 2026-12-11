@@ -1,4 +1,10 @@
-import { generateKem512KeyPair, kem512Decapsulate, kem512Encapsulate, X25519 } from '@crypto'
+import {
+    generateKem512KeyPair,
+    isMlKem512Supported,
+    kem512Decapsulate,
+    kem512Encapsulate,
+    X25519
+} from '@crypto'
 import type { SignalKeyPair } from '@crypto/curves/types'
 import { ML_KEM_512_CIPHERTEXT_BYTES, ML_KEM_512_PUBLIC_KEY_BYTES } from '@crypto/kem/constants'
 import { ConsoleLogger } from '@infra/log/ConsoleLogger'
@@ -219,7 +225,13 @@ export class WaNoiseSession {
         this.logger = logger
     }
 
+    /** @throws before anything is sent when `pqMode` is set and ML-KEM-512 is unavailable. */
     public async start(config: WaNoiseConfig): Promise<void> {
+        if (config.pqMode && !isMlKem512Supported()) {
+            throw new Error(
+                'post-quantum noise requires ML-KEM-512, unavailable in this runtime (needs Node >= 24.7)'
+            )
+        }
         this.reset()
         this.logger.debug('noise session start', {
             isRegistered: config.isRegistered,

@@ -562,3 +562,30 @@ test(
         assert.ok(uint8Equal(result.serverSocket.decrypt(cipher), frame))
     }
 )
+
+test(
+    'WaNoiseSession.start rejects pqMode without ML-KEM-512 before writing anything',
+    { skip: isMlKem512Supported() },
+    async () => {
+        const clientStaticKeyPair = await X25519.generateKeyPair()
+        for (const pqMode of ['enable', 'enforce'] as const) {
+            const written: Uint8Array[] = []
+            const session = new WaNoiseSession((wire) => {
+                written.push(wire)
+                return Promise.resolve()
+            }, createNoopLogger())
+
+            await assert.rejects(
+                session.start({
+                    clientStaticKeyPair,
+                    isRegistered: true,
+                    loginPayload: new Uint8Array([0x01]),
+                    pqMode,
+                    verifyCertificateChain: false
+                }),
+                /post-quantum noise requires ML-KEM-512, unavailable in this runtime/
+            )
+            assert.equal(written.length, 0)
+        }
+    }
+)

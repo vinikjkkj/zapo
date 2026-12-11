@@ -103,7 +103,14 @@ jobs:
                   name: core-build
                   path: dist/
             - name: require ML-KEM
-              run: node -e "if (typeof require('node:crypto').encapsulate !== 'function') { console.error('ML-KEM unavailable'); process.exit(1) }"
+              run: |
+                  node --import tsx -e '
+                    const { isMlKemSupported, isMlKem512Supported } = require("./src/crypto/kem/MlKem.ts")
+                    if (!isMlKemSupported() || !isMlKem512Supported()) {
+                      console.error("ML-KEM-512 and ML-KEM-1024 are required")
+                      process.exit(1)
+                    }
+                  '
             - run: >-
                   node --import tsx --test
                   src/crypto/kem/__tests__/MlKem.test.ts
