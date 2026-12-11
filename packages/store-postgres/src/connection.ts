@@ -425,6 +425,13 @@ const MIGRATIONS: readonly Migration[] = [
             ALTER TABLE "__PREFIX__signal_meta" ADD COLUMN IF NOT EXISTS next_kyber_prekey_id BIGINT NOT NULL DEFAULT 1;
             ALTER TABLE "__PREFIX__signal_meta" ADD COLUMN IF NOT EXISTS pq_migrated BOOLEAN NOT NULL DEFAULT FALSE
         `
+    },
+    {
+        name: '0023_auth_credentials_adv_account_type',
+        domain: 'auth',
+        sql: `
+            ALTER TABLE "__PREFIX__auth_credentials" ADD COLUMN IF NOT EXISTS adv_account_type BIGINT
+        `
     }
 ]
 

@@ -86,3 +86,41 @@ export async function buildHistorySyncBootstrapMessage(
     )
     return { message, payloadBytes: payload.byteLength }
 }
+
+/**
+ * `HISTORY_SYNC_NOTIFICATION` of type `NO_HISTORY`: tells a hosted (coex)
+ * companion no history will be shared at pairing, so it stops waiting for one.
+ */
+export function buildNoHistorySyncNotification(): Proto.Message.IProtocolMessage {
+    return {
+        type: proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
+        historySyncNotification: { syncType: proto.Message.HistorySyncType.NO_HISTORY }
+    }
+}
+
+/**
+ * Answer to a `FULL_HISTORY_SYNC_ON_DEMAND` peer data request: the request's
+ * stanza id, its `requestId`, and the response code.
+ */
+export function buildFullHistorySyncOnDemandResponse(input: {
+    readonly stanzaId: string
+    readonly requestId: string
+    readonly responseCode: Proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult.FullHistorySyncOnDemandResponseCode
+}): Proto.Message.IProtocolMessage {
+    return {
+        type: proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE,
+        peerDataOperationRequestResponseMessage: {
+            peerDataOperationRequestType:
+                proto.Message.PeerDataOperationRequestType.FULL_HISTORY_SYNC_ON_DEMAND,
+            stanzaId: input.stanzaId,
+            peerDataOperationResult: [
+                {
+                    fullHistorySyncOnDemandRequestResponse: {
+                        requestMetadata: { requestId: input.requestId },
+                        responseCode: input.responseCode
+                    }
+                }
+            ]
+        }
+    }
+}

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { proto } from 'zapo-js/proto'
+
 import { WaAuthSqliteStore } from '../auth.store'
 import { openSqliteConnection } from '../connection'
 import { createSqliteStore } from '../createSqliteStore'
@@ -72,6 +74,70 @@ test('sqlite auth store saves, loads and clears credentials', async () => {
         assert.equal(await store.load(), null)
     } finally {
         await store.destroy()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store persists the adv account type and reads an unset one as undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-'))
+    const store = new WaAuthSqliteStore({
+        path: join(dir, 'state.sqlite'),
+        sessionId: 'a',
+        driver: TEST_SQLITE_DRIVER
+    })
+
+    try {
+        await store.save(createCredentials())
+        assert.equal((await store.load())?.advAccountType, undefined)
+
+        await store.save({ ...createCredentials(), advAccountType: proto.ADVEncryptionType.HOSTED })
+        assert.equal((await store.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+
+        await store.save({ ...createCredentials(), advAccountType: proto.ADVEncryptionType.E2EE })
+        assert.equal((await store.load())?.advAccountType, proto.ADVEncryptionType.E2EE)
+    } finally {
+        await store.destroy()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store migrates a database saved before adv_account_type existed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-migrate-'))
+    const path = join(dir, 'state.sqlite')
+
+    try {
+        const first = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            await first.save(createCredentials())
+        } finally {
+            await first.destroy()
+        }
+
+        const raw = await openSqliteConnection({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            raw.exec('ALTER TABLE auth_credentials DROP COLUMN adv_account_type')
+            raw.run('DELETE FROM wa_migrations WHERE id = ?', [
+                '0022_auth_credentials_adv_account_type'
+            ])
+        } finally {
+            raw.close()
+        }
+
+        const second = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            const loaded = await second.load()
+            assert.equal(loaded?.meJid, createCredentials().meJid)
+            assert.equal(loaded?.advAccountType, undefined)
+
+            await second.save({
+                ...createCredentials(),
+                advAccountType: proto.ADVEncryptionType.HOSTED
+            })
+            assert.equal((await second.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+        } finally {
+            await second.destroy()
+        }
+    } finally {
         await rm(dir, { recursive: true, force: true })
     }
 })

@@ -87,6 +87,42 @@ test('canonicalizeOwnAccountJid maps own PN device JIDs to LID', () => {
     )
 })
 
+test('canonicalizeOwnAccountJid maps every spelling of the own hosted device to hosted.lid', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    const hostedLid = '111122223333444:99@hosted.lid'
+    assert.equal(canonicalizeOwnAccountJid('5511900001111:99@hosted', meJid, meLid), hostedLid)
+    assert.equal(
+        canonicalizeOwnAccountJid('5511900001111:99@s.whatsapp.net', meJid, meLid),
+        hostedLid
+    )
+    assert.equal(canonicalizeOwnAccountJid('111122223333444:99@lid', meJid, meLid), hostedLid)
+    assert.equal(canonicalizeOwnAccountJid(hostedLid, meJid, meLid), hostedLid)
+    assert.equal(
+        canonicalizeOwnAccountJid('111122223333444:12@lid', meJid, meLid),
+        '111122223333444:12@lid'
+    )
+})
+
+test('canonicalizeOwnAccountJid leaves other accounts and an unknown LID alone', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    for (const jid of [
+        '5511999999999:99@hosted',
+        '5511999999999:99@s.whatsapp.net',
+        '999999999999999:99@lid',
+        '999999999999999:99@hosted.lid',
+        '5511900001111:12@hosted'
+    ]) {
+        assert.equal(canonicalizeOwnAccountJid(jid, meJid, meLid), jid)
+    }
+    assert.equal(
+        canonicalizeOwnAccountJid('5511900001111:99@hosted', meJid, null),
+        '5511900001111:99@hosted'
+    )
+    assert.equal(canonicalizeOwnAccountJid('not a jid', meJid, meLid), 'not a jid')
+})
+
 test('jid split and normalization helpers', () => {
     assert.deepEqual(splitJid('123@s.whatsapp.net'), {
         user: '123',

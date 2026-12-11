@@ -36,12 +36,30 @@ function buildSignedPreKeyNode(signedPreKey: SignedPreKeyRecord) {
     }
 }
 
+/** Ties an upload to a coexistence account transition (`hosted_transition` / `e2ee_transition`). */
+export interface PreKeyUploadTransition {
+    readonly reason: string
+    readonly coexToken: string
+}
+
+/**
+ * Builds the prekey upload IQ. With `transition`, an `<op mode="set" reason>` carrying the
+ * coex token goes first, ahead of `<identity>`; without it the stanza is the plain upload.
+ */
 export function buildPreKeyUploadIq(
     registrationInfo: RegistrationInfo,
     signedPreKey: SignedPreKeyRecord,
-    preKeys: readonly PreKeyRecord[]
+    preKeys: readonly PreKeyRecord[],
+    transition?: PreKeyUploadTransition
 ) {
     const children: BinaryNode[] = []
+    if (transition) {
+        children.push({
+            tag: WA_NODE_TAGS.OP,
+            attrs: { mode: 'set', reason: transition.reason },
+            content: [{ tag: WA_NODE_TAGS.COEX_TOKEN, attrs: {}, content: transition.coexToken }]
+        })
+    }
     children.push(
         {
             tag: WA_NODE_TAGS.IDENTITY,

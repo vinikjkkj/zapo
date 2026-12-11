@@ -39,6 +39,13 @@ export interface WaAuthCredentials {
     readonly pushName?: string
     readonly yearClass?: number
     readonly memClass?: number
+    /**
+     * ADV account type of this account. Absent means `E2EE`; `HOSTED` marks a
+     * primary whose number is also linked to the Cloud API, which makes the
+     * hosted device `<user>:99@hosted` part of the account. Only a mobile-primary
+     * session ever sets it.
+     */
+    readonly advAccountType?: Proto.ADVEncryptionType
 }
 
 export type WaAuthSocketOptions = Pick<

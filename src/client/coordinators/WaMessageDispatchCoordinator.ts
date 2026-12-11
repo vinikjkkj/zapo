@@ -27,6 +27,7 @@ import {
     type BuildReportingTokenArtifactsResult
 } from '@message/crypto/reporting-token'
 import {
+    isLiveLocationMessage,
     isSendAddonCryptoMessage,
     isSendMediaMessage,
     isSendTextMessage,
@@ -94,7 +95,8 @@ import {
     buildButtonAddonNode,
     buildDirectMessageFanoutNode,
     buildGroupSenderKeyMessageNode,
-    buildMetaNode
+    buildMetaNode,
+    mergeMetaNodeAttrs
 } from '@transport/node/builders/message'
 import type { BinaryNode } from '@transport/types'
 import { bytesToHex, TEXT_ENCODER } from '@util/bytes'
@@ -151,6 +153,14 @@ interface WaMessageDispatchCoordinatorOptions {
      * `mobileTransport` option still emits the mobile message-id format.
      */
     readonly mobileMessageIdFormat?: () => boolean
+    /** `true` when this session is a mobile primary whose account is flagged hosted. */
+    readonly isHostedPrimary?: () => boolean
+    /**
+     * Server-synced `backfill_supports_coex_companion` AB prop. While it is on,
+     * every 1:1 send of a hosted primary carries `sender_intent="hosted"`, even
+     * when the hosted device is not in that send's fanout.
+     */
+    readonly isCoexSenderIntentEnabled?: () => boolean
     readonly serverClock: ServerClock
 }
 
@@ -265,6 +275,8 @@ interface WaOutboundEnvelope {
 export class WaMessageDispatchCoordinator {
     private readonly deps: WaMessageDispatchCoordinatorOptions
     private readonly mobileMessageIdFormat: () => boolean
+    private readonly isHostedPrimary: () => boolean
+    private readonly isCoexSenderIntentEnabled: () => boolean
     private readonly serverClock: ServerClock
     private readonly icdcDedup = new PromiseDedup()
     private readonly privacyTokenDedup = new PromiseDedup()
@@ -273,6 +285,8 @@ export class WaMessageDispatchCoordinator {
     public constructor(options: WaMessageDispatchCoordinatorOptions) {
         this.deps = options
         this.mobileMessageIdFormat = options.mobileMessageIdFormat ?? (() => false)
+        this.isHostedPrimary = options.isHostedPrimary ?? (() => false)
+        this.isCoexSenderIntentEnabled = options.isCoexSenderIntentEnabled ?? (() => false)
         this.serverClock = options.serverClock
     }
 
@@ -455,7 +469,9 @@ export class WaMessageDispatchCoordinator {
                 messageIdHint: input.id,
                 toJid: input.to,
                 replayPayload,
-                eligibleRequesterDeviceJids: [input.to]
+                // An own device answers a retry from its LID spelling, not the one `to` carries.
+                eligibleRequesterDeviceJids:
+                    sessionJid === input.to ? [input.to] : [input.to, sessionJid]
             },
             async () =>
                 this.deps.messageClient.publishEncrypted(
@@ -651,7 +667,8 @@ export class WaMessageDispatchCoordinator {
         const messageWithIcdc = injectDeviceListMetadata(
             messageWithSecret,
             senderIcdc,
-            recipientIcdc
+            recipientIcdc,
+            this.isHostedPrimary()
         )
 
         const plaintext = await writeRandomPadMax16(proto.Message.encode(messageWithIcdc).finish())
@@ -768,7 +785,12 @@ export class WaMessageDispatchCoordinator {
                     : undefined
             senderIcdc = await this.resolveUserIcdc(meUserJid, localIdentity)
         }
-        const message = injectDeviceListMetadata({ protocolMessage }, senderIcdc, null)
+        const message = injectDeviceListMetadata(
+            { protocolMessage },
+            senderIcdc,
+            null,
+            this.isHostedPrimary()
+        )
         return this.publishSignalMessage({
             to: deviceJid,
             plaintext: proto.Message.encode(message).finish(),
@@ -1741,7 +1763,8 @@ export class WaMessageDispatchCoordinator {
         )
         const deviceJids = await this.deps.fanoutResolver.resolveDirectFanoutDeviceJids(
             recipientJid,
-            selfDeviceJidForRecipient
+            selfDeviceJidForRecipient,
+            { liveLocation: this.isHostedPrimary() && isLiveLocationMessage(message) }
         )
         const targets: {
             readonly jid: string
@@ -1929,7 +1952,10 @@ export class WaMessageDispatchCoordinator {
                 })
             }
         }
-        const customNodes: BinaryNode[] = envelope.customNodes ? [...envelope.customNodes] : []
+        let customNodes: BinaryNode[] = envelope.customNodes ? [...envelope.customNodes] : []
+        if (this.shouldTagHostedSenderIntent(liveTargets)) {
+            customNodes = mergeMetaNodeAttrs(customNodes, { sender_intent: 'hosted' })
+        }
         if (reportingArtifacts?.node) customNodes.push(reportingArtifacts.node)
         if (privacyTokenNode) customNodes.push(privacyTokenNode)
         const messageNode = buildDirectMessageFanoutNode({
@@ -1963,6 +1989,19 @@ export class WaMessageDispatchCoordinator {
         )
         this.deps.onDirectMessageSent(recipientUserJid)
         return result
+    }
+
+    /**
+     * A hosted primary tags a 1:1 send with `sender_intent="hosted"` when the
+     * fanout reaches a hosted device, or whenever the coex AB prop is on.
+     */
+    private shouldTagHostedSenderIntent(targets: readonly { readonly jid: string }[]): boolean {
+        if (!this.isHostedPrimary()) return false
+        if (this.isCoexSenderIntentEnabled()) return true
+        for (let index = 0; index < targets.length; index += 1) {
+            if (isHostedDeviceJid(targets[index].jid)) return true
+        }
+        return false
     }
 
     private async withResolvedMessageId(

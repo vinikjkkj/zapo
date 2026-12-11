@@ -12,10 +12,12 @@ import type {
     WaAuthDangerousOptions,
     WaAuthSocketOptions
 } from '@auth/types'
+import type { WaCoexPlatformOptions } from '@client/coordinators/WaCoexEnrollment'
 import type { WaPrivacyAccountSyncResult } from '@client/coordinators/WaPrivacyCoordinator'
 import type { WaCallGroupParticipant, WaCallType } from '@client/events/call'
 import type { IncomingPresenceType, PresenceLastSeen } from '@client/events/presence'
 import type { WaBlocklistResult } from '@client/events/privacy'
+import type { WaCoexHistorySource } from '@client/messaging/coex-history'
 import type { CompanionHostPersistence } from '@client/persistence/companion-host'
 import type { WaClientPluginDefinition } from '@client/plugins/types'
 import type { WaMediaProcessor } from '@media/processor'
@@ -107,13 +109,30 @@ export interface WaClientOptions extends WaAuthClientOptions, WaAuthSocketOption
     readonly chatSocketUrls?: readonly string[]
     /**
      * Companion-hosting config for a mobile-primary session (see
-     * {@link WaClient.mobile}). `persistence` survives the ADV epoch across
-     * restarts (without it, relinking breaks previously linked devices);
-     * `includePem` adds the experimental `<pem>` node to the pair-device upload.
+     * {@link WaClient.mobile}). `persistence` survives the ADV epoch and the coex
+     * history consent across restarts (without it, relinking breaks previously
+     * linked devices and the consent is forgotten); `includePem` adds the
+     * experimental `<pem>` node to the pair-device upload.
      */
     readonly companionHost?: {
         readonly persistence?: CompanionHostPersistence
         readonly includePem?: boolean
+        /**
+         * Message source for the history a hosted (coex) companion asks for.
+         * Defaults to the `messages`/`threads` store domains, which are empty
+         * unless a mailbox provider is configured; supply this to read history
+         * from your own database instead. Must yield 1:1 chats with ascending
+         * messages; the window, ephemeral and view-once filters are applied on top.
+         */
+        readonly coexHistorySource?: WaCoexHistorySource
+        /**
+         * Replaces parts of the Business Platform enrollment run by
+         * `client.mobile.connectBusinessPlatform`: the Meta Graph client (by default
+         * the client's own, authenticated with the session's SMB token), the
+         * decoder of the hosted pairing string, and the retry policy of the prekey
+         * upload that follows an identity rotation. Meant for tests and custom backends.
+         */
+        readonly coex?: WaCoexPlatformOptions
     }
     /** Default timeout (ms) for IQ queries. Defaults to `WA_DEFAULTS.IQ_TIMEOUT_MS` (60s). */
     readonly iqTimeoutMs?: number
@@ -932,6 +951,77 @@ export interface WaAccountTakeoverNoticeEvent extends WaIncomingBaseEvent {
     readonly newDeviceAppVersion?: string
 }
 
+/** Fields every `<notification type="hosted">` child event carries; `rawNode` holds the full stanza. */
+interface WaHostedNotificationBaseFields extends WaIncomingBaseEvent {
+    /** Product surface the change is about (e.g. `business_platform`, `ai_from_meta`). */
+    readonly productSurface: string
+}
+
+/** A provider asked to onboard a hosted (coex) companion; carries the pairing nonce. */
+export interface WaHostedOnboardingEvent extends WaHostedNotificationBaseFields {
+    readonly kind: 'onboarding'
+    /** When the nonce was issued (ms since epoch). */
+    readonly creationTimestampMs: number
+    /** How long the nonce stays valid after {@link creationTimestampMs}. */
+    readonly validForMs: number
+    readonly requestId: string
+    readonly version: number
+    readonly nonce: string
+    readonly providerLogoUrl: string
+    readonly providerName: string
+}
+
+/** The provider was disconnected from the account; its coex history state is cleared. */
+export interface WaHostedOffboardingEvent extends WaHostedNotificationBaseFields {
+    readonly kind: 'offboarding'
+}
+
+/** Onboarding progress for a product (`status` is `completed` once the hosted device is paired). */
+export interface WaHostedOnboardingStatusEvent extends WaHostedNotificationBaseFields {
+    readonly kind: 'onboarding_status'
+    readonly status: string
+    /** Id of the provider the status is about, when the stanza names it in `<provider_info>`. */
+    readonly providerId?: string
+}
+
+/** Server-signed metadata for an authentication challenge raised by a provider. */
+export interface WaHostedAuthChallengeMetadataEvent extends WaHostedNotificationBaseFields {
+    readonly kind: 'auth_challenge_metadata'
+    /** Challenge expiry (ms since epoch). */
+    readonly expirationTimestampMs: number
+    readonly serverSignedData: string
+    readonly sessionId: string
+    readonly providerId: string
+    readonly providerName: string
+}
+
+/**
+ * The server sent an empty `<sync/>` child. It carries no fields and no product surface;
+ * the event only tells the application that it arrived.
+ */
+export interface WaHostedSyncEvent extends WaIncomingBaseEvent {
+    readonly kind: 'sync'
+    readonly productSurface?: undefined
+}
+
+export type WaHostedNotificationEvent =
+    | WaHostedOnboardingEvent
+    | WaHostedOffboardingEvent
+    | WaHostedOnboardingStatusEvent
+    | WaHostedAuthChallengeMetadataEvent
+    | WaHostedSyncEvent
+
+/** A hosted (coex) companion asked the primary for its full history. */
+export interface WaCoexHistoryRequestedEvent {
+    readonly requestId: string
+    /** Business product the request named, when it did. */
+    readonly businessProduct?: string
+    /** Own device that sent the request. */
+    readonly requesterJid: string
+    /** Code answered to the requester; `REQUEST_SUCCESS` means the history chunks follow. */
+    readonly responseCode: Proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult.FullHistorySyncOnDemandResponseCode
+}
+
 export type WaAddonKind =
     | 'reaction'
     | 'poll_vote'
@@ -1696,11 +1786,27 @@ export interface WaClientEventMap {
     readonly companion_host_linked: (result: {
         readonly deviceJid: string
         readonly keyIndex: number
+        /** `true` when the linked device is the hosted (Cloud API) one. */
+        readonly hosted?: boolean
     }) => void
     /** A hosted companion device was revoked / unlinked. */
     readonly companion_host_revoked: (payload: { readonly deviceJid: string }) => void
     /** A companion-host link or provisioning operation failed. */
     readonly companion_host_error: (error: Error) => void
+    /**
+     * `<notification type="hosted">` child: a coex provider was onboarded,
+     * offboarded, changed onboarding status, raised an auth challenge, or the
+     * server sent an empty `sync`. For `offboarding` and a completed
+     * `onboarding_status` the primary's history consent state is already
+     * updated when this fires.
+     */
+    readonly hosted_notification: (event: WaHostedNotificationEvent) => void
+    /**
+     * A hosted (coex) companion asked for its full history and the primary
+     * answered; `responseCode` is the `FullHistorySyncOnDemandResponseCode` sent
+     * back. On `0` the history chunks follow.
+     */
+    readonly coex_history_requested: (event: WaCoexHistoryRequestedEvent) => void
 
     /** **debug** – the success node closing the noise handshake; emitted before `connection: { status: 'open' }`. */
     readonly debug_connection_success: (event: { readonly node: BinaryNode }) => void

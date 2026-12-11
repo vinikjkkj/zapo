@@ -37,6 +37,7 @@ interface AuthDoc {
     push_name?: string | null
     year_class?: number | null
     mem_class?: number | null
+    adv_account_type?: number | null
 }
 
 const COLLECTION = 'auth_credentials'
@@ -105,7 +106,11 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
             memClass:
                 doc.mem_class === null || doc.mem_class === undefined
                     ? undefined
-                    : Number(doc.mem_class)
+                    : Number(doc.mem_class),
+            advAccountType:
+                doc.adv_account_type === null || doc.adv_account_type === undefined
+                    ? undefined
+                    : Number(doc.adv_account_type)
         }
     }
 
@@ -156,7 +161,8 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
                     device_info: credentials.deviceInfo ?? null,
                     push_name: credentials.pushName ?? null,
                     year_class: credentials.yearClass ?? null,
-                    mem_class: credentials.memClass ?? null
+                    mem_class: credentials.memClass ?? null,
+                    adv_account_type: credentials.advAccountType ?? null
                 }
             },
             { upsert: true }

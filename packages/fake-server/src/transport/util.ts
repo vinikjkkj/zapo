@@ -10,7 +10,8 @@ export {
     bytesToBase64UrlSafe,
     bytesToHex,
     decodeBase64Url,
-    toError
+    toError,
+    uint8Equal
 } from 'zapo-js/util'
 
 export const TEXT_ENCODER = new TextEncoder()

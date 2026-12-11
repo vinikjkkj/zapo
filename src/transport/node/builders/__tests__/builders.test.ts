@@ -61,7 +61,8 @@ import {
     buildDirectMessageFanoutNode,
     buildGroupRetryMessageNode,
     buildGroupSenderKeyMessageNode,
-    buildMetaNode
+    buildMetaNode,
+    mergeMetaNodeAttrs
 } from '@transport/node/builders/message'
 import { buildOfflineBatchNode } from '@transport/node/builders/offline'
 import {
@@ -2242,6 +2243,31 @@ test('disallowed-list entries prefer the username identifier under lid addressin
         action: 'remove',
         jid: '88881111@lid'
     })
+})
+
+test('mergeMetaNodeAttrs adds attributes to the existing meta node instead of a second one', () => {
+    const biz = buildButtonAddonNode('list')
+    const merged = mergeMetaNodeAttrs([buildMetaNode({ polltype: 'creation' }), biz], {
+        sender_intent: 'hosted'
+    })
+    assert.equal(merged.length, 2)
+    assert.deepEqual(merged[0].attrs, { polltype: 'creation', sender_intent: 'hosted' })
+    assert.equal(merged[1], biz)
+})
+
+test('mergeMetaNodeAttrs puts a new meta node first when there is none and keeps the input', () => {
+    const biz = buildButtonAddonNode('list')
+    const input = [biz]
+    const merged = mergeMetaNodeAttrs(input, { sender_intent: 'hosted' })
+    assert.equal(merged.length, 2)
+    assert.equal(merged[0].tag, 'meta')
+    assert.deepEqual(merged[0].attrs, { sender_intent: 'hosted' })
+    assert.equal(merged[1], biz)
+    assert.deepEqual(input, [biz])
+
+    assert.deepEqual(mergeMetaNodeAttrs([], { sender_intent: 'hosted' }), [
+        buildMetaNode({ sender_intent: 'hosted' })
+    ])
 })
 
 function kyberKeyRecord(keyId: number, lastResort: boolean) {

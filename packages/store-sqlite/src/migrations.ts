@@ -495,6 +495,15 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
                     ADD COLUMN pq_migrated INTEGER NOT NULL DEFAULT 0;
             `)
         }
+    },
+    {
+        id: '0022_auth_credentials_adv_account_type',
+        domain: 'auth',
+        up: (db) => {
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN adv_account_type INTEGER;
+            `)
+        }
     }
 ]
 

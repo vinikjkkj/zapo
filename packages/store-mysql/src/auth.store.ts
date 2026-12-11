@@ -23,7 +23,7 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                     platform, server_static_key, server_has_prekeys, routing_info,
                     last_success_ts, props_version, ab_props_version,
                     connection_location, account_creation_ts,
-                    device_info, push_name, year_class, mem_class
+                    device_info, push_name, year_class, mem_class, adv_account_type
              FROM ${this.t('auth_credentials')}
              WHERE session_id = ?`,
                 [this.sessionId]
@@ -80,7 +80,8 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                     : undefined,
             pushName: (row.push_name as string | null) ?? undefined,
             yearClass: row.year_class !== null ? Number(row.year_class) : undefined,
-            memClass: row.mem_class !== null ? Number(row.mem_class) : undefined
+            memClass: row.mem_class !== null ? Number(row.mem_class) : undefined,
+            advAccountType: row.adv_account_type !== null ? Number(row.adv_account_type) : undefined
         }
     }
 
@@ -96,8 +97,8 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 platform, server_static_key, server_has_prekeys, routing_info,
                 last_success_ts, props_version, ab_props_version,
                 connection_location, account_creation_ts,
-                device_info, push_name, year_class, mem_class
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                device_info, push_name, year_class, mem_class, adv_account_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 noise_pub_key = VALUES(noise_pub_key),
                 noise_priv_key = VALUES(noise_priv_key),
@@ -126,7 +127,8 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 device_info = VALUES(device_info),
                 push_name = VALUES(push_name),
                 year_class = VALUES(year_class),
-                mem_class = VALUES(mem_class)`,
+                mem_class = VALUES(mem_class),
+                adv_account_type = VALUES(adv_account_type)`,
             [
                 this.sessionId,
                 credentials.noiseKeyPair.pubKey,
@@ -162,7 +164,8 @@ export class WaAuthMysqlStore extends BaseMysqlStore implements WaAuthStore {
                 credentials.deviceInfo ? JSON.stringify(credentials.deviceInfo) : null,
                 credentials.pushName ?? null,
                 credentials.yearClass ?? null,
-                credentials.memClass ?? null
+                credentials.memClass ?? null,
+                credentials.advAccountType ?? null
             ]
         )
     }

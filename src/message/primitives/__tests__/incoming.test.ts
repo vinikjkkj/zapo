@@ -238,6 +238,34 @@ test('1:1 message from my hosted device is detected as fromMe', async () => {
     assert.equal(key.remoteJidAlt, undefined)
 })
 
+test('the own hosted device decrypts on one session whichever address it speaks from', async () => {
+    const decryptedFor: unknown[] = []
+    for (const from of ['133300000000000:99@hosted.lid', '5511999999999:99@hosted']) {
+        await handleIncomingMessageAck(
+            {
+                tag: 'message',
+                attrs: { id: 'msg-hosted-session', from, t: '123' },
+                content: [{ tag: 'enc', attrs: { type: 'msg' }, content: new Uint8Array([1]) }]
+            },
+            {
+                ...createDecryptingOptions([], {
+                    getMeJid: () => '5511999999999@s.whatsapp.net',
+                    getMeLid: () => '133300000000000@lid'
+                }),
+                signalProtocol: {
+                    decryptMessage: async (address: unknown) => {
+                        decryptedFor.push(address)
+                        return paddedPlaintext({ conversation: 'hi' })
+                    }
+                } as never
+            }
+        )
+    }
+
+    const hostedLidAddress = { user: '133300000000000', server: 'hosted.lid', device: 99 }
+    assert.deepEqual(decryptedFor, [hostedLidAddress, hostedLidAddress])
+})
+
 test('self-sent 1:1 message with an unresolved chat keeps the own number out of remoteJidAlt', async () => {
     const emitted: WaIncomingMessageEvent[] = []
     await handleIncomingMessageAck(

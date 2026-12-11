@@ -12,6 +12,7 @@ import {
 import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
 import { FakeCompanionHostState, readCompanionKeyIndex } from '../state/fake-companion-host'
 import { type BinaryNode } from '../transport/codec'
+import { proto } from '../transport/protos'
 
 import { AppStateSyncManager } from './AppStateSyncManager'
 import {
@@ -23,6 +24,8 @@ import { PreKeyDispenser } from './PreKeyDispenser'
 import { ServerRegistries, toDeviceIdPart } from './ServerRegistries'
 
 const HOST_DOMAIN = 's.whatsapp.net'
+const HOSTED_SERVER = 'hosted'
+const HOSTED_DEVICE_ID = 99
 
 export interface ExpectIqOptions {
     readonly timeoutMs?: number
@@ -337,6 +340,8 @@ export class FakeServerSession {
                 }
             },
             capturePreKeyBundle: (bundle) => preKey.captureBundle(bundle),
+            preKeyUploadRejection: (bundle) =>
+                companionHost.screenPreKeyUpload(bundle, preKey.replacesIdentity(bundle)),
             countServerPreKeys: () => preKey.preKeysAvailable(),
             consumeOutboundAppStatePatches: (iq) => appState.consumeOutboundAppStatePatches(iq),
             get appStateCollectionProviders() {
@@ -345,6 +350,9 @@ export class FakeServerSession {
             requireMediaHttpsInfo: () => host.requireMediaHttpsInfo(),
             get mobilePrimary() {
                 return companionHost.primary
+            },
+            get removalCoexToken() {
+                return companionHost.removalCoexToken
             },
             relayLinkCodeStage: (iq, context) => host.relayLinkCodeStage(iq, context),
             linkCompanionDevice: (upload) => this.linkCompanionDevice(host, upload),
@@ -367,6 +375,9 @@ export class FakeServerSession {
         const primary = this.companionHost.primary
         if (!primary) {
             return null
+        }
+        if (upload.refCert !== null) {
+            return this.linkHostedDevice(upload, upload.refCert, primary.username, primary.jid)
         }
         const deviceId = this.companionHost.allocateDeviceId()
         const deviceJid = `${primary.username}:${deviceId}@${HOST_DOMAIN}`
@@ -400,7 +411,46 @@ export class FakeServerSession {
         return { deviceJid, companionPropsBytes: completed.companionPropsBytes }
     }
 
-    private revokeCompanionDevices(deviceJids: readonly string[] | null): readonly string[] {
+    /**
+     * Hosted (Cloud API) device link: there is no companion connection to relay
+     * to, so the offer registered with `offerHostedPairing` is the only thing the
+     * ref has to match. The device always takes id 99 on the `hosted` server.
+     */
+    private linkHostedDevice(
+        upload: ParsedPairDeviceUpload,
+        refCert: string,
+        username: string,
+        primaryJid: string
+    ): LinkedCompanionResult | null {
+        if (!this.companionHost.consumeHostedOffer(upload.ref, refCert)) {
+            return null
+        }
+        const deviceId = HOSTED_DEVICE_ID
+        const deviceJid = `${username}:${deviceId}@${HOSTED_SERVER}`
+        this.companionHost.recordCompanion({
+            deviceJid,
+            deviceId,
+            ref: upload.ref,
+            keyIndex: readCompanionKeyIndex(upload.deviceIdentityBytes),
+            deviceIdentityBytes: upload.deviceIdentityBytes,
+            linkedAtSeconds: Math.floor(Date.now() / 1_000),
+            hosted: true
+        })
+        this.companionHost.recordKeyIndexList(
+            upload.keyIndexListBytes,
+            upload.keyIndexListTimestampSeconds
+        )
+        this.registries.registerDeviceId(primaryJid, deviceId)
+        return {
+            deviceJid,
+            companionPropsBytes: proto.DeviceProps.encode({
+                platformType: proto.DeviceProps.PlatformType.CLOUD_API
+            }).finish()
+        }
+    }
+
+    /** Unlinks the given companions, or every one of them when passed `null`. */
+    public revokeCompanionDevices(deviceJids: readonly string[] | null): readonly string[] {
         const removed = deviceJids
             ? this.companionHost.removeCompanions(deviceJids)
             : this.companionHost.removeAllCompanions()

@@ -94,7 +94,13 @@ export interface IqHandlerDeps {
     notifyDirtyBitsClear(op: CapturedDirtyBitsClear): void
     notifyPrivacySet(change: CapturedPrivacySet): void
     notifyBlocklistChange(change: CapturedBlocklistChange): void
-    capturePreKeyBundle(bundle: ClientPreKeyBundle): void
+    /** Returns `true` when the upload replaced the account's identity key. */
+    capturePreKeyBundle(bundle: ClientPreKeyBundle): boolean
+    /** The error to answer a prekey upload with, or `null` to accept it. */
+    preKeyUploadRejection?(bundle: ClientPreKeyBundle): {
+        readonly code: number
+        readonly text: string
+    } | null
     countServerPreKeys(): number
     consumeOutboundAppStatePatches(iq: BinaryNode): Promise<void>
     readonly appStateCollectionProviders: ReadonlyMap<
@@ -104,6 +110,8 @@ export interface IqHandlerDeps {
     requireMediaHttpsInfo(): { readonly host: string; readonly port: number }
     /** Mobile primary bound to this session, or `null` for a web session. */
     readonly mobilePrimary: FakeMobilePrimaryIdentity | null
+    /** `coex_token` attached to the primary's `remove-companion-device` answers, when set. */
+    readonly removalCoexToken?: string | null
     /**
      * Completes the primary's `pair-device` upload. Resolves `null` when the
      * session has no primary or the ref belongs to no live connection.
@@ -207,10 +215,16 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
     router.register({
         label: 'prekey-upload',
         matcher: { xmlns: 'encrypt', type: 'set' },
-        respond: (iq) => {
+        respond: (iq, context) => {
             try {
                 const bundle = parsePreKeyUploadIq(iq)
-                deps.capturePreKeyBundle(bundle)
+                const rejection = deps.preKeyUploadRejection?.(bundle)
+                if (rejection) {
+                    return buildIqError(iq, rejection)
+                }
+                if (deps.capturePreKeyBundle(bundle)) {
+                    context?.connection.markIdentityRotated?.()
+                }
             } catch {
                 /* ignore */
             }
@@ -454,7 +468,13 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
                     // sparing it leaves the registry untouched.
                     deps.revokeCompanionDevices(null)
                 }
-                return buildIqResult(iq)
+                return deps.removalCoexToken
+                    ? buildIqResult(iq, {
+                          content: [
+                              { tag: 'coex_token', attrs: {}, content: deps.removalCoexToken }
+                          ]
+                      })
+                    : buildIqResult(iq)
             }
             // Anyone else may only unlink itself: a connection that is not the
             // account's phone must never drop someone else's device. Its own

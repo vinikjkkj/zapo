@@ -13,6 +13,8 @@ export type WaFakeIqType = 'get' | 'set'
 export interface WaFakeIqConnection {
     sendStanza(node: BinaryNode): Promise<void>
     readonly clientPayload: ParsedClientPayload | null
+    /** Flags the connection's account identity as replaced; see `WaFakeConnectionPipeline`. */
+    markIdentityRotated?(): void
 }
 
 export interface WaFakeIqContext {

@@ -9,18 +9,38 @@ export interface CompanionRecord {
     readonly keyIndex: number
     readonly companionIdentityPublicKey: Uint8Array
     readonly addedAtSeconds: number
+    /** `true` for the hosted (Cloud API) device; records saved before coex read as not hosted. */
+    readonly hosted?: boolean
+    /** `DeviceProps.PlatformType` of the device when known (`CLOUD_API` for a hosted one). */
+    readonly platformType?: number
+}
+
+/**
+ * History-sharing state of one coex product (a business surface that hosts a
+ * companion on this account). `chatHistorySharedTs` is when the user agreed to
+ * share chat history (ms since epoch); `0` means no consent or a refusal.
+ * `onboardingTs` is when the product was onboarded (ms since epoch).
+ */
+export interface CoexProductState {
+    readonly entrypoint: number
+    readonly productId: string
+    readonly onboardingTs: number
+    readonly chatHistorySharedTs: number
 }
 
 /**
  * The primary's ADV epoch state. `rawId` is the account's stable ADV identity
  * id; `currentKeyIndex` is the last-issued companion key index (companions get
  * `currentKeyIndex + 1`). This MUST persist across restarts, otherwise reissuing
- * an already-used key index breaks previously linked devices.
+ * an already-used key index breaks previously linked devices. `coexProducts`
+ * carries the coex history consent and must be stored verbatim: without it a
+ * restart forgets what the user agreed to share.
  */
 export interface CompanionHostEpochState {
     readonly rawId: number
     readonly currentKeyIndex: number
     readonly companions: readonly CompanionRecord[]
+    readonly coexProducts?: readonly CoexProductState[]
 }
 
 /**
@@ -38,12 +58,15 @@ interface SerializedCompanion {
     readonly keyIndex: number
     readonly companionIdentityPublicKey: string
     readonly addedAtSeconds: number
+    readonly hosted?: boolean
+    readonly platformType?: number
 }
 
 interface SerializedEpoch {
     readonly rawId: number
     readonly currentKeyIndex: number
     readonly companions: readonly SerializedCompanion[]
+    readonly coexProducts?: readonly CoexProductState[]
 }
 
 /**
@@ -74,8 +97,13 @@ export function createFileCompanionHostPersistence(filePath: string): CompanionH
                     deviceJid: companion.deviceJid,
                     keyIndex: companion.keyIndex,
                     companionIdentityPublicKey: base64ToBytes(companion.companionIdentityPublicKey),
-                    addedAtSeconds: companion.addedAtSeconds
-                }))
+                    addedAtSeconds: companion.addedAtSeconds,
+                    ...(companion.hosted === true ? { hosted: true } : {}),
+                    ...(companion.platformType !== undefined
+                        ? { platformType: companion.platformType }
+                        : {})
+                })),
+                ...(parsed.coexProducts ? { coexProducts: parsed.coexProducts } : {})
             }
         },
         async save(state: CompanionHostEpochState): Promise<void> {
@@ -86,8 +114,13 @@ export function createFileCompanionHostPersistence(filePath: string): CompanionH
                     deviceJid: companion.deviceJid,
                     keyIndex: companion.keyIndex,
                     companionIdentityPublicKey: bytesToBase64(companion.companionIdentityPublicKey),
-                    addedAtSeconds: companion.addedAtSeconds
-                }))
+                    addedAtSeconds: companion.addedAtSeconds,
+                    ...(companion.hosted === true ? { hosted: true } : {}),
+                    ...(companion.platformType !== undefined
+                        ? { platformType: companion.platformType }
+                        : {})
+                })),
+                ...(state.coexProducts ? { coexProducts: state.coexProducts } : {})
             }
             await mkdir(dirname(filePath), { recursive: true })
             const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`

@@ -1,5 +1,6 @@
 /** Per-session account state for a mobile primary hosting companion devices. */
 
+import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
 import { proto } from '../transport/protos'
 
 /** Identity of the mobile primary that owns this session's account. */
@@ -19,6 +20,8 @@ export interface FakeLinkedCompanion {
     readonly keyIndex: number
     readonly deviceIdentityBytes: Uint8Array
     readonly linkedAtSeconds: number
+    /** `true` for the hosted (Cloud API) device, linked without a companion connection. */
+    readonly hosted?: boolean
 }
 
 export interface FakePublishedKeyIndexList {
@@ -34,6 +37,9 @@ export class FakeCompanionHostState {
     private readonly companions = new Map<string, FakeLinkedCompanion>()
     private readonly reservedDeviceIds = new Set<number>()
     private keyIndexList: FakePublishedKeyIndexList | null = null
+    private readonly hostedOffers = new Map<string, string>()
+    private coexTokenForRemoval: string | null = null
+    private requiredTeardownToken: string | null = null
     private readonly linkListeners = new Set<(companion: FakeLinkedCompanion) => void>()
     private readonly revokeListeners = new Set<(deviceJids: readonly string[]) => void>()
 
@@ -53,6 +59,67 @@ export class FakeCompanionHostState {
             return
         }
         this.primaryIdentity = identity
+    }
+
+    /**
+     * Offers a hosted (Cloud API) pairing: the primary's `pair-device` upload for
+     * `ref` is accepted only with the matching `ref-cert`. Returns what the
+     * provider would put in the pairing string.
+     */
+    public offerHostedPairing(options: { readonly ref?: string; readonly refCert?: string } = {}): {
+        readonly ref: string
+        readonly refCert: string
+    } {
+        const ref = options.ref ?? `hosted-ref-${this.hostedOffers.size + 1}`
+        const refCert = options.refCert ?? `cert-${ref}`
+        this.hostedOffers.set(ref, refCert)
+        return { ref, refCert }
+    }
+
+    /** Consumes a hosted offer; `false` when the ref is unknown or the cert does not match. */
+    public consumeHostedOffer(ref: string, refCert: string): boolean {
+        if (this.hostedOffers.get(ref) !== refCert) {
+            return false
+        }
+        this.hostedOffers.delete(ref)
+        return true
+    }
+
+    /** `coex_token` the server attaches to the next `remove-companion-device` answers. */
+    public get removalCoexToken(): string | null {
+        return this.coexTokenForRemoval
+    }
+
+    public setRemovalCoexToken(token: string | null): void {
+        this.coexTokenForRemoval = token
+    }
+
+    /**
+     * Arms a coexistence teardown: while armed, a prekey upload that replaces the account's
+     * identity is refused with 503 unless it is an `e2ee_transition` carrying `coexToken`.
+     */
+    public requireCoexTokenForTeardown(coexToken: string | null): void {
+        this.requiredTeardownToken = coexToken
+    }
+
+    /**
+     * Screens a prekey upload against the armed teardown. Returns the error the server
+     * answers with, or `null` to accept; an accepted transition disarms the teardown.
+     */
+    public screenPreKeyUpload(
+        bundle: ClientPreKeyBundle,
+        replacesIdentity: boolean
+    ): { readonly code: number; readonly text: string } | null {
+        const required = this.requiredTeardownToken
+        if (required === null || !replacesIdentity) {
+            return null
+        }
+        const { transition } = bundle
+        if (transition?.reason === 'e2ee_transition' && transition.coexToken === required) {
+            this.requiredTeardownToken = null
+            return null
+        }
+        return { code: 503, text: 'service-unavailable' }
     }
 
     /** Companions linked from this account, in link order. */

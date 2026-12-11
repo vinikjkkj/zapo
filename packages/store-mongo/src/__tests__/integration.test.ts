@@ -3,6 +3,7 @@ import { after, before, describe, it } from 'node:test'
 
 import { MongoClient } from 'mongodb'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
+import { proto } from 'zapo-js/proto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
 import { hasPqPreKeyStore } from 'zapo-js/store'
@@ -643,7 +644,8 @@ describe('store-mongo integration', { timeout: 60_000 }, () => {
             propsVersion: 7,
             abPropsVersion: 8,
             connectionLocation: 'br',
-            accountCreationTs: 88_002
+            accountCreationTs: 88_002,
+            advAccountType: proto.ADVEncryptionType.HOSTED
         }
 
         await auth.save(creds)
@@ -659,6 +661,7 @@ describe('store-mongo integration', { timeout: 60_000 }, () => {
         assert.equal(loaded.abPropsVersion, 8)
         assert.equal(loaded.connectionLocation, 'br')
         assert.equal(loaded.accountCreationTs, 88_002)
+        assert.equal(loaded.advAccountType, proto.ADVEncryptionType.HOSTED)
 
         await auth.clear()
     })

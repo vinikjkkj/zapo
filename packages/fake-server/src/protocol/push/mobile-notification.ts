@@ -9,6 +9,7 @@
  */
 
 import type { BinaryNode } from '../../transport/codec'
+import { TEXT_ENCODER } from '../../transport/util'
 
 export interface FakeAccountDevice {
     readonly deviceJid: string
@@ -22,6 +23,11 @@ export interface BuildAccountSyncDevicesInput {
     readonly id?: string
     readonly from?: string
     readonly timestampSeconds?: number
+    /**
+     * `coex_token` of a coexistence teardown, sent ahead of the device list as ASCII
+     * bytes the way the server does when the provider removes the hosted device.
+     */
+    readonly coexToken?: string
 }
 
 /**
@@ -44,16 +50,27 @@ export function buildAccountSyncDevicesNotification(
             {
                 tag: 'devices',
                 attrs: {},
-                content: input.devices.map((device) => ({
-                    tag: 'device',
-                    attrs: {
-                        jid: device.deviceJid,
-                        ...(device.keyIndex !== undefined
-                            ? { 'key-index': String(device.keyIndex) }
-                            : {}),
-                        ...(device.deviceLid !== undefined ? { lid: device.deviceLid } : {})
-                    }
-                }))
+                content: [
+                    ...(input.coexToken !== undefined
+                        ? [
+                              {
+                                  tag: 'coex_token',
+                                  attrs: {},
+                                  content: TEXT_ENCODER.encode(input.coexToken)
+                              }
+                          ]
+                        : []),
+                    ...input.devices.map((device) => ({
+                        tag: 'device',
+                        attrs: {
+                            jid: device.deviceJid,
+                            ...(device.keyIndex !== undefined
+                                ? { 'key-index': String(device.keyIndex) }
+                                : {}),
+                            ...(device.deviceLid !== undefined ? { lid: device.deviceLid } : {})
+                        }
+                    }))
+                ]
             }
         ]
     }

@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import type { WaAuthCredentials } from '@auth/types'
+import { WaAuthClient } from '@auth/WaAuthClient'
+import { createNoopLogger } from '@infra/log/types'
+import { generateRegistrationInfo, generateSignedPreKey } from '@signal'
+import { WaPreKeyMemoryStore } from '@store/memory/pre-key.store'
+import { WaSignalMemoryStore } from '@store/memory/signal.store'
+import { uint8Equal } from '@util/bytes'
+
+test('persistSignalIdentity swaps the identity in credentials and the signal store', async () => {
+    const state: { saved: WaAuthCredentials | null } = { saved: null }
+    const signalStore = new WaSignalMemoryStore()
+    const preKeyStore = new WaPreKeyMemoryStore()
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                load: () => Promise.resolve(state.saved),
+                save: (credentials) => {
+                    state.saved = credentials
+                    return Promise.resolve()
+                },
+                clear: () => Promise.resolve()
+            },
+            signalStore,
+            preKeyStore,
+            socket: {
+                sendNode: () => Promise.resolve(),
+                query: () => Promise.resolve({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    const created = await client.loadOrCreateCredentials()
+    await client.persistServerHasPreKeys(true)
+
+    const registrationInfo = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(1, registrationInfo.identityKeyPair.privKey)
+    await client.persistSignalIdentity(registrationInfo, signedPreKey)
+
+    const current = client.getCurrentCredentials()
+    assert.ok(current)
+    assert.equal(current.registrationInfo.registrationId, registrationInfo.registrationId)
+    assert.equal(
+        uint8Equal(
+            current.registrationInfo.identityKeyPair.pubKey,
+            created.registrationInfo.identityKeyPair.pubKey
+        ),
+        false
+    )
+    assert.equal(
+        current.serverHasPreKeys,
+        false,
+        'the server holds no prekeys for the new identity'
+    )
+    assert.equal(state.saved?.registrationInfo.registrationId, registrationInfo.registrationId)
+
+    const mirrored = await signalStore.getRegistrationInfo()
+    assert.equal(mirrored?.registrationId, registrationInfo.registrationId)
+    assert.equal((await signalStore.getSignedPreKey())?.keyId, signedPreKey.keyId)
+    assert.equal(await preKeyStore.getServerHasPreKeys(), false)
+})

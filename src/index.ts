@@ -31,6 +31,7 @@ export type {
     WaBusinessEvent,
     WaBusinessEventAction,
     WaBusinessProfileResult,
+    WaCoexHistoryRequestedEvent,
     WaConnectionEvent,
     WaGroupEvent,
     WaGroupEventAction,
@@ -38,6 +39,12 @@ export type {
     WaGroupEventMembershipRequest,
     WaGroupEventParticipant,
     WaGroupEventSubgroupSuggestion,
+    WaHostedAuthChallengeMetadataEvent,
+    WaHostedNotificationEvent,
+    WaHostedOffboardingEvent,
+    WaHostedOnboardingEvent,
+    WaHostedOnboardingStatusEvent,
+    WaHostedSyncEvent,
     WaIgnoreKey,
     WaIgnoreKeyContext,
     WaIgnoreKeyPredicate,
@@ -158,15 +165,43 @@ export type {
     WaUnlinkSubGroupsResult
 } from '@client/coordinators/WaGroupCoordinator'
 export type {
+    WaCoexAuthChallenge,
+    WaCoexConnectOptions,
+    WaCoexGraphClient,
+    WaCoexPlatformOptions,
+    WaCoexPrekeyUploadRetry
+} from '@client/coordinators/WaCoexEnrollment'
+export { WaCoexSmbTokenError } from '@client/coordinators/WaCoexGraphCoordinator'
+export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaCoexGraphCoordinator'
+export type {
     LinkCompanionResult,
     WaMobileCoordinator
 } from '@client/coordinators/WaMobileCoordinator'
+export { WaMetaGraphError } from '@client/coex/graph-client'
+export type { WaMetaGraphErrorCode } from '@client/coex/graph-client'
+export type {
+    WaCoexGraphData,
+    WaCoexLoggingContext,
+    WaCoexPairingStatus,
+    WaCoexPairingStatusCallbackInput,
+    WaCoexProcessAuthChallengeInput,
+    WaCoexProcessAuthChallengeResult
+} from '@client/coex/graph-operations'
+export {
+    isCoexProviderQr,
+    parseCoexPairingString,
+    parseCoexProviderQr
+} from '@auth/pairing/coex-qr'
+export type { ParsedCoexPairingString, ParsedCoexProviderQr } from '@auth/pairing/coex-qr'
+export { WaCoexError, type WaCoexErrorCode } from '@auth/pairing/hosted-pairing'
 export { createFileCompanionHostPersistence } from '@client/persistence/companion-host'
 export type {
+    CoexProductState,
     CompanionHostEpochState,
     CompanionHostPersistence,
     CompanionRecord
 } from '@client/persistence/companion-host'
+export type { WaCoexHistorySource, WaCoexHistoryWindow } from '@client/messaging/coex-history'
 export type {
     WaNewsletterAdminInfo,
     WaNewsletterAdminInviteInput,
@@ -410,6 +445,9 @@ export {
     WA_BROWSERS,
     WA_BUSINESS_HOURS_DAYS,
     WA_BUSINESS_HOURS_MODES,
+    WA_COEX_ENTRYPOINTS,
+    WA_COEX_HISTORY_DEFAULTS,
+    WA_COEX_PRODUCT_SURFACES,
     WA_COMPANION_PLATFORM_IDS,
     WA_DEFAULTS,
     WA_DIRTY_PROTOCOLS,
@@ -442,6 +480,8 @@ export type {
     ParsedJid,
     WaBusinessHoursDay,
     WaBusinessHoursMode,
+    WaCoexEntrypoint,
+    WaCoexProductSurface,
     WaConnectionCode,
     WaConnectionOpenReason,
     WaDisconnectReason,
