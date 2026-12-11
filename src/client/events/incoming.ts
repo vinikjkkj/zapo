@@ -28,10 +28,11 @@ import {
     WA_DISCONNECT_REASONS,
     WA_MESSAGE_TAGS,
     WA_MESSAGE_TYPES,
+    WA_NACK_REASONS,
     WA_NODE_TAGS,
     WA_NOTIFICATION_TYPES
 } from '@protocol/constants'
-import { isLidJid, normalizeDeviceJid, toUserJid } from '@protocol/jid'
+import { isLidJid, isNewsletterJid, normalizeDeviceJid, toUserJid } from '@protocol/jid'
 import type { WaConnectionCode, WaDisconnectReason } from '@protocol/stream'
 import { normalizeUsername } from '@protocol/username'
 import { buildAckNode, buildReceiptNode } from '@transport/node/builders/global'
@@ -134,8 +135,9 @@ const RECEIPT_RETRY_TYPES = new Set<string>([
 ])
 
 /**
- * Builds the inbound ack for `message`/`receipt`/`notification` tags. Returns
- * `null` for other tags or when required attrs are missing.
+ * Builds the inbound ack for `message`/`receipt`/`notification`/`status` tags.
+ * Returns `null` for other tags or when required attrs are missing (a `<status>`
+ * needs `id` and `from`; without `type` it is nacked: 490, or 500 for a newsletter).
  */
 export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     if (node.tag === WA_MESSAGE_TAGS.MESSAGE) {
@@ -169,6 +171,32 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
                 type === WA_NOTIFICATION_TYPES.GROUP ||
                 NOTIFICATION_TYPES_WITH_PARTICIPANT_ACK.has(type),
             includeType: !NOTIFICATION_TYPES_WITHOUT_TYPE_ACK.has(type)
+        })
+    }
+    if (node.tag === WA_NODE_TAGS.STATUS) {
+        const { id, from, type } = node.attrs
+        if (!id || !from) {
+            return null
+        }
+        const isNewsletter = isNewsletterJid(from)
+        if (!type) {
+            return buildAckNode({
+                kind: 'nack',
+                stanzaTag: WA_NODE_TAGS.STATUS,
+                id,
+                to: from,
+                participant: node.attrs.participant,
+                error: isNewsletter
+                    ? WA_NACK_REASONS.UNHANDLED_ERROR
+                    : WA_NACK_REASONS.UNRECOGNIZED_STANZA_TYPE
+            })
+        }
+        return buildAckNode({
+            kind: 'status',
+            node,
+            id,
+            to: from,
+            includeParticipant: !isNewsletter
         })
     }
     return null

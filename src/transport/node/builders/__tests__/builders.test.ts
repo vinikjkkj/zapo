@@ -1279,6 +1279,71 @@ test('message builders cover group and inbound receipt branches', () => {
     assert.equal(nack.content[0].attrs.failure_reason, '12')
 })
 
+test('status ack and delivery receipt carry class status only on request', () => {
+    const status: BinaryNode = {
+        tag: 'status',
+        attrs: { type: 'media', participant: '5511:2@s.whatsapp.net' }
+    }
+    assert.deepEqual(
+        buildAckNode({ kind: 'status', node: status, id: 's1', to: 'status@broadcast' }),
+        {
+            tag: 'ack',
+            attrs: {
+                id: 's1',
+                to: 'status@broadcast',
+                class: 'status',
+                type: 'media',
+                participant: '5511:2@s.whatsapp.net'
+            }
+        }
+    )
+    assert.deepEqual(
+        buildAckNode({
+            kind: 'status',
+            node: status,
+            id: 's1',
+            to: '120363000000000000@newsletter',
+            includeParticipant: false
+        }),
+        {
+            tag: 'ack',
+            attrs: {
+                id: 's1',
+                to: '120363000000000000@newsletter',
+                class: 'status',
+                type: 'media'
+            }
+        }
+    )
+
+    const message: BinaryNode = { tag: 'message', attrs: { participant: '5511:2@s.whatsapp.net' } }
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: message,
+            id: 's1',
+            to: 'status@broadcast',
+            isStatus: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 's1',
+                to: 'status@broadcast',
+                participant: '5511:2@s.whatsapp.net',
+                class: 'status'
+            }
+        }
+    )
+    assert.deepEqual(
+        buildReceiptNode({ kind: 'delivery', node: message, id: 's1', to: 'status@broadcast' }),
+        {
+            tag: 'receipt',
+            attrs: { id: 's1', to: 'status@broadcast', participant: '5511:2@s.whatsapp.net' }
+        }
+    )
+})
+
 test('message builders merge additionalAttributes with user-wins semantics', () => {
     const direct = buildDirectMessageFanoutNode({
         to: '5511@s.whatsapp.net',

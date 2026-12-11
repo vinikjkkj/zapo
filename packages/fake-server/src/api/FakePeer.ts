@@ -11,6 +11,7 @@ import {
     buildHistorySyncMessage
 } from '../protocol/push/history-sync'
 import { buildMessage, type FakeEncChild } from '../protocol/push/message'
+import { buildStatus } from '../protocol/push/status'
 import { FakePeerDoubleRatchet } from '../protocol/signal/fake-peer-double-ratchet'
 import { FakePeerGroupRecvSession } from '../protocol/signal/fake-peer-group-recv-session'
 import type { FakePeerIdentity } from '../protocol/signal/fake-peer-identity'
@@ -43,6 +44,8 @@ export interface SendMessageOptions {
     readonly type?: string
     readonly from?: string
     readonly participant?: string
+    /** Delivers the message as a top-level `<status/>` stanza instead of `<message/>`. */
+    readonly asStatus?: boolean
     /** Mutates ciphertext before wrapping in `<enc>` (for corruption tests). */
     readonly tamperCiphertext?: (ciphertext: Uint8Array) => Uint8Array
 }
@@ -90,7 +93,14 @@ export class FakePeer {
     private readonly sentPlaintextById = new Map<string, proto.IMessage>()
     private readonly sentEncryptedById = new Map<
         string,
-        { readonly type: 'pkmsg' | 'msg'; readonly ciphertext: Uint8Array }
+        {
+            readonly type: 'pkmsg' | 'msg'
+            readonly ciphertext: Uint8Array
+            readonly asStatus: boolean
+            readonly from: string
+            readonly participant: string | undefined
+            readonly stanzaType: string
+        }
     >()
     private readonly senderKeysByGroup = new Map<string, FakeSenderKey>()
     private readonly groupsBootstrapped = new Set<string>()
@@ -140,6 +150,8 @@ export class FakePeer {
 
         const enc: FakeEncChild = { type, ciphertext: finalCiphertext }
         const id = options.id ?? this.nextId()
+        const from = options.from ?? this.jid
+        const stanzaType = options.type ?? 'text'
         if (this.replayCacheEnabled) {
             // Stash the plaintext so the bench / a test can replay this
             // exact payload later in response to an incoming retry
@@ -150,13 +162,20 @@ export class FakePeer {
             // recipient asks for retry: same counter + ratchet key,
             // just an uncorrupted body.
             this.sentPlaintextById.set(id, message)
-            this.sentEncryptedById.set(id, { type, ciphertext })
+            this.sentEncryptedById.set(id, {
+                type,
+                ciphertext,
+                asStatus: options.asStatus === true,
+                from,
+                participant: options.participant,
+                stanzaType
+            })
         }
-        const stanza = buildMessage({
+        const stanza = (options.asStatus ? buildStatus : buildMessage)({
             id,
-            from: options.from ?? this.jid,
+            from,
             t: options.t,
-            type: options.type ?? 'text',
+            type: stanzaType,
             notify: this.displayName,
             participant: options.participant,
             enc: [enc]
@@ -191,11 +210,12 @@ export class FakePeer {
             // a frame the recipient failed to decrypt.
             const enc: FakeEncChild = { type: stored.type, ciphertext: stored.ciphertext }
             const id = options.resendId ?? originalMsgId
-            const stanza = buildMessage({
+            const stanza = (stored.asStatus ? buildStatus : buildMessage)({
                 id,
-                from: this.jid,
-                type: 'text',
+                from: stored.from,
+                type: stored.stanzaType,
                 notify: this.displayName,
+                participant: stored.participant,
                 enc: [enc]
             })
             await this.deps.pushStanza(stanza)
@@ -549,7 +569,7 @@ export class FakePeer {
 
         encChildren.push({ type: 'skmsg', ciphertext })
 
-        const groupStanza = buildMessage({
+        const groupStanza = (options.asStatus ? buildStatus : buildMessage)({
             id: options.id ?? this.nextId(),
             from: groupJid,
             participant: this.jid,
