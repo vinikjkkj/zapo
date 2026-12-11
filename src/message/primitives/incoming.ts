@@ -641,9 +641,9 @@ export function isStatusStanza(node: BinaryNode, from: string): boolean {
     )
 }
 
-/** Class of an ack or nack: any `<status>` tag, and every stanza in a status context. */
-export function isStatusAck(node: BinaryNode, from: string): boolean {
-    return node.tag === WA_NODE_TAGS.STATUS || isStatusStanza(node, from)
+/** Class of an ack or nack: `status` only for a `<status>` stanza, a `<message>` always gets `message`. */
+export function isStatusAck(node: BinaryNode): boolean {
+    return node.tag === WA_NODE_TAGS.STATUS
 }
 
 function buildFallbackAck(
@@ -652,7 +652,7 @@ function buildFallbackAck(
     from: string,
     options: WaIncomingMessageAckHandlerOptions
 ): BinaryNode {
-    return isStatusAck(node, from)
+    return isStatusAck(node)
         ? buildAckNode({ kind: 'status', node, id, to: from })
         : buildAckNode({ kind: 'message', node, id, to: from, from: options.getMeJid?.() })
 }

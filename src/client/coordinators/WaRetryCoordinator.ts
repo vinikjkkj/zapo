@@ -424,7 +424,7 @@ export class WaRetryCoordinator {
         try {
             const node = context.messageNode
             await this.deps.sendNode(
-                isStatusAck(node, context.from)
+                isStatusAck(node)
                     ? buildAckNode({
                           kind: 'custom',
                           ackClass: WA_MESSAGE_TYPES.ACK_CLASS_STATUS,

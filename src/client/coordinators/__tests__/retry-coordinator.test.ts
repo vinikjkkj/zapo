@@ -836,26 +836,45 @@ test('decrypt-failure ack of a <status> from a user JID carries the status class
     ])
 })
 
-test('decrypt-failure ack of a group <message> flagged is_group_status carries the status class', async () => {
-    const sentNodes = await collectOverLimitDecryptFailureAcks({
-        messageNode: {
-            tag: 'message',
-            attrs: { type: 'text' },
-            content: [{ tag: 'meta', attrs: { is_group_status: 'true' } }]
-        },
-        stanzaId: 'group-status-over-limit',
-        from: '120363000000000000@g.us',
-        participant: '120000000000001:3@lid'
-    })
+test('decrypt-failure ack of a <message> in a status context keeps the message class', async () => {
+    const sentNodes = [
+        ...(await collectOverLimitDecryptFailureAcks({
+            messageNode: {
+                tag: 'message',
+                attrs: { type: 'text' },
+                content: [{ tag: 'meta', attrs: { is_group_status: 'true' } }]
+            },
+            stanzaId: 'group-status-over-limit',
+            from: '120363000000000000@g.us',
+            participant: '120000000000001:3@lid'
+        })),
+        ...(await collectOverLimitDecryptFailureAcks({
+            messageNode: { tag: 'message', attrs: { type: 'media' } },
+            stanzaId: 'broadcast-status-over-limit',
+            from: 'status@broadcast',
+            participant: '120000000000001:3@lid'
+        }))
+    ]
 
     assert.deepEqual(toTagAndAttrs(sentNodes), [
         {
             tag: 'ack',
             attrs: {
-                class: 'status',
+                class: 'message',
                 id: 'group-status-over-limit',
                 to: '120363000000000000@g.us',
                 type: 'text',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'message',
+                id: 'broadcast-status-over-limit',
+                to: 'status@broadcast',
+                type: 'media',
                 participant: '120000000000001:3@lid',
                 error: '500'
             }

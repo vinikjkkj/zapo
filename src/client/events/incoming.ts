@@ -22,7 +22,6 @@ import type {
     WaRegistrationCodeEvent
 } from '@client/types'
 import type { Logger } from '@infra/log/types'
-import { isStatusAck } from '@message/primitives/incoming'
 import {
     WA_CALL_NODE_ATTRS,
     WA_CALL_RECEIPT_PAYLOAD_TAGS,
@@ -138,7 +137,7 @@ const RECEIPT_RETRY_TYPES = new Set<string>([
 /**
  * Builds the inbound ack for `message`/`receipt`/`notification`/`status` tags.
  * Returns `null` for other tags or when required attrs are missing (a `<status>`
- * needs `id` and `from`; without `type` it is nacked as a parse error).
+ * needs `id` and `from`; without `type` it is nacked: 490, or 500 for a newsletter).
  */
 export function buildInboundAck(node: BinaryNode): BinaryNode | null {
     if (node.tag === WA_MESSAGE_TAGS.MESSAGE) {
@@ -146,9 +145,6 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
         const from = node.attrs.from
         if (!id || !from) {
             return null
-        }
-        if (isStatusAck(node, from)) {
-            return buildAckNode({ kind: 'status', node, id, to: from })
         }
         return buildAckNode({ kind: 'message', node, id, to: from })
     }
@@ -182,18 +178,26 @@ export function buildInboundAck(node: BinaryNode): BinaryNode | null {
         if (!id || !from) {
             return null
         }
-        const includeParticipant = !isNewsletterJid(from)
+        const isNewsletter = isNewsletterJid(from)
         if (!type) {
             return buildAckNode({
                 kind: 'nack',
                 stanzaTag: WA_NODE_TAGS.STATUS,
                 id,
                 to: from,
-                participant: includeParticipant ? node.attrs.participant : undefined,
-                error: WA_NACK_REASONS.PARSING_ERROR
+                participant: node.attrs.participant,
+                error: isNewsletter
+                    ? WA_NACK_REASONS.UNHANDLED_ERROR
+                    : WA_NACK_REASONS.UNRECOGNIZED_STANZA_TYPE
             })
         }
-        return buildAckNode({ kind: 'status', node, id, to: from, includeParticipant })
+        return buildAckNode({
+            kind: 'status',
+            node,
+            id,
+            to: from,
+            includeParticipant: !isNewsletter
+        })
     }
     return null
 }

@@ -966,7 +966,7 @@ test('retry receipt of an undecryptable <status> carries no class', async () => 
     )
 })
 
-test('fallback acks of a <status> use class status, those of a <message> keep class message', async () => {
+test('fallback acks of a <status> use class status, those of a <message> keep class message even in a status context', async () => {
     const { coordinator, sent, emitted } = createStatusHarness()
 
     await coordinator.handleIncomingNode({
@@ -991,6 +991,28 @@ test('fallback acks of a <status> use class status, those of a <message> keep cl
     await coordinator.handleIncomingNode({
         tag: 'message',
         attrs: { id: 'MSG1', from: '5511888880000@s.whatsapp.net', type: 'medianotify' }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: {
+            id: 'MSTATUS1',
+            from: 'status@broadcast',
+            type: 'medianotify',
+            participant: STATUS_POSTER_DEVICE
+        }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'message',
+        attrs: {
+            id: 'GSTATUS3',
+            from: STATUS_GROUP,
+            type: 'text',
+            participant: STATUS_POSTER_DEVICE
+        },
+        content: [
+            { tag: 'meta', attrs: { is_group_status: 'true' } },
+            { tag: 'unavailable', attrs: { type: 'view_once' } }
+        ]
     })
 
     assert.deepEqual(sent, [
@@ -1021,6 +1043,28 @@ test('fallback acks of a <status> use class status, those of a <message> keep cl
                 to: '5511888880000@s.whatsapp.net',
                 class: 'message',
                 type: 'medianotify',
+                from: '5511000000000@s.whatsapp.net'
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'MSTATUS1',
+                to: 'status@broadcast',
+                class: 'message',
+                type: 'medianotify',
+                participant: STATUS_POSTER_DEVICE,
+                from: '5511000000000@s.whatsapp.net'
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'GSTATUS3',
+                to: STATUS_GROUP,
+                class: 'message',
+                type: 'text',
+                participant: STATUS_POSTER_DEVICE,
                 from: '5511000000000@s.whatsapp.net'
             }
         }
@@ -1077,7 +1121,7 @@ test('incoming node coordinator cannot answer a <status> without id or from', as
     )
 })
 
-test('incoming node coordinator nacks a <status> without type as a parse error', async () => {
+test('incoming node coordinator nacks a <status> without type as an unrecognized type, a newsletter one as unhandled', async () => {
     const { coordinator, sent, emitted } = createStatusHarness()
 
     await coordinator.handleIncomingNode({
@@ -1088,6 +1132,14 @@ test('incoming node coordinator nacks a <status> without type as a parse error',
         tag: 'status',
         attrs: { id: 'STATUS3', from: STATUS_POSTER_USER }
     })
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS4', from: STATUS_NEWSLETTER }
+    })
+    await coordinator.handleIncomingNode({
+        tag: 'status',
+        attrs: { id: 'STATUS5', from: STATUS_NEWSLETTER, participant: STATUS_POSTER_DEVICE }
+    })
 
     assert.deepEqual(toTagAndAttrs(sent), [
         {
@@ -1096,13 +1148,27 @@ test('incoming node coordinator nacks a <status> without type as a parse error',
                 id: 'STATUS2',
                 to: 'status@broadcast',
                 class: 'status',
-                error: '487',
+                error: '490',
                 participant: STATUS_POSTER_DEVICE
             }
         },
         {
             tag: 'ack',
-            attrs: { id: 'STATUS3', to: STATUS_POSTER_USER, class: 'status', error: '487' }
+            attrs: { id: 'STATUS3', to: STATUS_POSTER_USER, class: 'status', error: '490' }
+        },
+        {
+            tag: 'ack',
+            attrs: { id: 'STATUS4', to: STATUS_NEWSLETTER, class: 'status', error: '500' }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                id: 'STATUS5',
+                to: STATUS_NEWSLETTER,
+                class: 'status',
+                error: '500',
+                participant: STATUS_POSTER_DEVICE
+            }
         }
     ])
     assert.equal(emitted.length, 0)
@@ -1136,7 +1202,7 @@ test('a <status> from a user JID gets a receipt without class and fallback acks 
     ])
 })
 
-test('incoming node coordinator acks a <status> dropped by a stanza filter', async () => {
+test('a <status> dropped by a stanza filter is acked with class status, a <message> from status@broadcast with class message', async () => {
     const { coordinator, sent, emitted, unhandled } = createStatusHarness()
     coordinator.registerIncomingStanzaFilter(() => true)
 
@@ -1172,7 +1238,7 @@ test('incoming node coordinator acks a <status> dropped by a stanza filter', asy
             {
                 id: 'MSTATUS4',
                 to: 'status@broadcast',
-                class: 'status',
+                class: 'message',
                 type: 'media',
                 participant: STATUS_POSTER_DEVICE
             }
@@ -1182,7 +1248,7 @@ test('incoming node coordinator acks a <status> dropped by a stanza filter', asy
     assert.equal(unhandled.length, 0)
 })
 
-test('a group <message> dropped by a stanza filter is acked by its status context', async () => {
+test('a group <message> flagged is_group_status dropped by a stanza filter is acked with class message', async () => {
     const { coordinator, sent } = createStatusHarness()
     coordinator.registerIncomingStanzaFilter(() => true)
 
@@ -1207,7 +1273,7 @@ test('a group <message> dropped by a stanza filter is acked by its status contex
             {
                 id: 'GSTATUS5',
                 to: STATUS_GROUP,
-                class: 'status',
+                class: 'message',
                 type: 'text',
                 participant: STATUS_POSTER_DEVICE
             },
