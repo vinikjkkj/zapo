@@ -468,7 +468,9 @@ export class WaMessageDispatchCoordinator {
                 messageIdHint: input.id,
                 toJid: input.to,
                 replayPayload,
-                eligibleRequesterDeviceJids: [input.to]
+                // An own device answers a retry from its LID spelling, not the one `to` carries.
+                eligibleRequesterDeviceJids:
+                    sessionJid === input.to ? [input.to] : [input.to, sessionJid]
             },
             async () =>
                 this.deps.messageClient.publishEncrypted(

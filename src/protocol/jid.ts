@@ -290,8 +290,9 @@ export function isOwnAccountJid(
 
 /**
  * Rewrites the account's own PN device JID to its LID equivalent so self traffic
- * keys one LID session instead of forking into separate PN and LID ratchets.
- * No-op for other users, already-LID/unparseable JIDs, or unknown identity.
+ * keys one LID session instead of forking into separate PN and LID ratchets; the
+ * own hosted device (id 99) lands on `<lid>:99@hosted.lid` from any of its spellings.
+ * No-op for other users, already-canonical/unparseable JIDs, or unknown identity.
  */
 export function canonicalizeOwnAccountJid(
     jid: string,
@@ -305,7 +306,8 @@ export function canonicalizeOwnAccountJid(
     } catch {
         return jid
     }
-    if ((address.server ?? WA_DEFAULTS.HOST_DOMAIN) !== WA_DEFAULTS.HOST_DOMAIN) return jid
+    const server = address.server ?? WA_DEFAULTS.HOST_DOMAIN
+    const hosted = isHostedDeviceId(address.device)
     let mePnUser: string
     let meLidUser: string
     try {
@@ -314,7 +316,15 @@ export function canonicalizeOwnAccountJid(
     } catch {
         return jid
     }
-    if (address.user !== mePnUser) return jid
+    if (server === WA_DEFAULTS.HOST_DOMAIN || server === WA_DEFAULTS.HOSTED_SERVER) {
+        if (address.user !== mePnUser) return jid
+    } else if (server !== WA_DEFAULTS.LID_SERVER || !hosted || address.user !== meLidUser) {
+        return jid
+    }
+    if (hosted) {
+        return `${meLidUser}:${WA_DEFAULTS.HOSTED_DEVICE_ID}@${WA_DEFAULTS.HOSTED_LID_SERVER}`
+    }
+    if (server === WA_DEFAULTS.HOSTED_SERVER) return jid
     return address.device === 0
         ? `${meLidUser}@${WA_DEFAULTS.LID_SERVER}`
         : `${meLidUser}:${address.device}@${WA_DEFAULTS.LID_SERVER}`

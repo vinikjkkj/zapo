@@ -31,6 +31,8 @@ import { createZapoMobileClient } from './helpers/zapo-mobile-client'
 
 const PHONE = '5511970004444'
 const HOSTED_JID = `${PHONE}:99@hosted`
+const LID_USER = '111122223333444'
+const HOSTED_LID_JID = `${LID_USER}:99@hosted.lid`
 
 async function hostedPairing(
     server: FakeWaServer,
@@ -975,6 +977,67 @@ test('hosted notifications with a provider id and an empty sync reach the app as
                 ['sync', undefined, undefined]
             ]
         )
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('the hosted device answers from its LID on the session the primary opened toward its PN address', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const seen = trackConnections(server)
+    const { client: primary } = await createZapoMobileClient(server, {
+        sessionId: 'coex-one-hosted-session',
+        phoneNumber: PHONE,
+        lidUser: LID_USER
+    })
+    const received: string[] = []
+    primary.on('message', (event) => {
+        if (event.message?.conversation) {
+            received.push(event.message.conversation)
+        }
+    })
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+
+        const hosted = await server.createFakePeer(
+            { jid: HOSTED_LID_JID, aliases: [HOSTED_JID] },
+            seen.pipelines[1]
+        )
+        const provisioning = await hosted.expectMessage({ timeoutMs: 15_000 })
+        assert.equal(
+            provisioning.stanza.attrs.to,
+            HOSTED_JID,
+            'the pairing answer is what it is sent to'
+        )
+        assert.equal(provisioning.encType, 'pkmsg')
+
+        await hosted.sendConversation('hello from the hosted device')
+        await until(() => received.includes('hello from the hosted device'))
+        await new Promise((resolve) => setTimeout(resolve, 100))
+
+        const retries = server
+            .capturedStanzaSnapshot()
+            .filter((node) => node.tag === 'receipt' && node.attrs.type === 'retry')
+        assert.deepEqual(retries, [], 'its first message decrypts without a retry')
+
+        const sentToHosted = () =>
+            server
+                .capturedStanzaSnapshot()
+                .filter((node) => node.tag === 'message' && node.attrs.to === HOSTED_JID)
+        await until(() => sentToHosted().length === 2, 5_000)
+        const sentBefore = sentToHosted().length
+        await primary.mobile.sendNoHistorySync(HOSTED_JID)
+        const reply = sentToHosted()
+        assert.equal(reply.length, sentBefore + 1)
+        const content = reply[reply.length - 1].content
+        const enc = Array.isArray(content)
+            ? content.find((child) => child.tag === 'enc')
+            : undefined
+        assert.equal(enc?.attrs.type, 'msg', 'it goes on the session the hosted device answered on')
     } finally {
         await primary.disconnect().catch(() => undefined)
         await server.stop()

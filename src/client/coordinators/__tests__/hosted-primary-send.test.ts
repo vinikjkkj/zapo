@@ -21,6 +21,12 @@ const PEER_HOSTED_DEVICE = '5511999999999:99@hosted'
 interface Harness {
     readonly coordinator: WaMessageDispatchCoordinator
     readonly nodes: BinaryNode[]
+    readonly signalSends: {
+        readonly to: string
+        readonly ensured: string
+        readonly encryptedFor: string
+        readonly eligible: readonly string[] | undefined
+    }[]
     readonly fanoutCalls: {
         readonly liveLocation: boolean | undefined
     }[]
@@ -32,8 +38,13 @@ function createHarness(options: {
     readonly coexAb?: boolean
     readonly message?: Proto.IMessage
     readonly fanout: readonly string[]
+    readonly meLid?: string
 }): Harness {
     const nodes: BinaryNode[] = []
+    const signalSends: Harness['signalSends'] = []
+    const ensured: string[] = []
+    const encryptedFor: string[] = []
+    let eligible: readonly string[] | undefined
     const fanoutCalls: { liveLocation: boolean | undefined }[] = []
     const plaintextsByJid = new Map<string, Uint8Array>()
     const groupMetadataCache = createGroupMetadataCache({
@@ -48,13 +59,29 @@ function createHarness(options: {
                 nodes.push(node)
                 return { id: node.attrs.id, ack: { attrs: {} } }
             },
-            publishEncrypted: async () => ({ id: 'peer', ack: { attrs: {} } })
+            publishEncrypted: async (input: { readonly to: string }) => {
+                signalSends.push({
+                    to: input.to,
+                    ensured: ensured[ensured.length - 1],
+                    encryptedFor: encryptedFor[encryptedFor.length - 1],
+                    eligible
+                })
+                return { id: 'peer', ack: { attrs: {} } }
+            }
         } as never,
         retryTracker: {
-            track: async (_hint: unknown, publish: () => unknown) => publish()
+            track: async (
+                hint: { readonly eligibleRequesterDeviceJids?: readonly string[] },
+                publish: () => unknown
+            ) => {
+                eligible = hint.eligibleRequesterDeviceJids
+                return publish()
+            }
         } as never,
         sessionResolver: {
-            ensureSession: async () => undefined,
+            ensureSession: async (_address: unknown, jid: string) => {
+                ensured.push(jid)
+            },
             ensureSessionsBatch: async (jids: readonly string[]) =>
                 jids.map((jid) => ({ jid, address: parseSignalAddressFromJid(jid), session: {} }))
         } as never,
@@ -75,9 +102,10 @@ function createHarness(options: {
         senderKeyManager: {} as never,
         signalProtocol: {
             encryptMessage: async (
-                address: { user: string; device: number },
+                address: { user: string; server: string; device: number },
                 plaintext: Uint8Array
             ) => {
+                encryptedFor.push(`${address.user}:${address.device}@${address.server}`)
                 plaintextsByJid.set(`${address.user}:${address.device}`, plaintext)
                 return { type: 'msg' as const, ciphertext: plaintext }
             },
@@ -109,14 +137,15 @@ function createHarness(options: {
             resolveUserJidPair: async (userJid: string) => ({ lidJid: null, pnJid: userJid })
         } as never,
         messageSecretStore: { set: async () => undefined } as never,
-        getCurrentCredentials: () => ({ meJid: ME_JID }) as never,
+        getCurrentCredentials: () =>
+            ({ meJid: ME_JID, ...(options.meLid ? { meLid: options.meLid } : {}) }) as never,
         resolvePrivacyTokenNode: async () => null,
         onDirectMessageSent: () => undefined,
         isHostedPrimary: () => options.hostedPrimary,
         isCoexSenderIntentEnabled: () => options.coexAb === true,
         serverClock: { nowMs: () => Date.now(), nowSeconds: () => Math.floor(Date.now() / 1000) }
     })
-    return { coordinator, nodes, fanoutCalls, plaintextsByJid }
+    return { coordinator, nodes, signalSends, fanoutCalls, plaintextsByJid }
 }
 
 function metaNodes(node: BinaryNode): BinaryNode[] {
@@ -253,4 +282,49 @@ test('hosted primary stamps senderAccountType=HOSTED on a peer protocol message 
         decoded.messageContextInfo?.deviceListMetadata?.senderAccountType,
         proto.ADVEncryptionType.HOSTED
     )
+})
+
+const OWN_LID = '111122223333444@lid'
+const OWN_HOSTED_LID_DEVICE = '111122223333444:99@hosted.lid'
+
+test('a peer message to the own hosted device in PN form rides the hosted.lid session', async () => {
+    const harness = createHarness({ hostedPrimary: true, fanout: [], meLid: OWN_LID })
+    await harness.coordinator.publishProtocolMessageToDevice(OWN_HOSTED_DEVICE, {
+        type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST
+    })
+
+    assert.deepEqual(harness.signalSends, [
+        {
+            to: OWN_HOSTED_DEVICE,
+            ensured: OWN_HOSTED_LID_DEVICE,
+            encryptedFor: OWN_HOSTED_LID_DEVICE,
+            eligible: [OWN_HOSTED_DEVICE, OWN_HOSTED_LID_DEVICE]
+        }
+    ])
+})
+
+test('a peer message to the own hosted device in LID form keeps the one session', async () => {
+    const harness = createHarness({ hostedPrimary: true, fanout: [], meLid: OWN_LID })
+    await harness.coordinator.publishProtocolMessageToDevice(OWN_HOSTED_LID_DEVICE, {
+        type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST
+    })
+
+    assert.deepEqual(harness.signalSends, [
+        {
+            to: OWN_HOSTED_LID_DEVICE,
+            ensured: OWN_HOSTED_LID_DEVICE,
+            encryptedFor: OWN_HOSTED_LID_DEVICE,
+            eligible: [OWN_HOSTED_LID_DEVICE]
+        }
+    ])
+})
+
+test('without a known LID the own hosted device keeps its PN session', async () => {
+    const harness = createHarness({ hostedPrimary: true, fanout: [] })
+    await harness.coordinator.publishProtocolMessageToDevice(OWN_HOSTED_DEVICE, {
+        type: proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST
+    })
+
+    assert.deepEqual(harness.signalSends[0].ensured, OWN_HOSTED_DEVICE)
+    assert.deepEqual(harness.signalSends[0].encryptedFor, '5511000000000:99@hosted')
 })

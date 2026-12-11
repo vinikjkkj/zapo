@@ -277,6 +277,9 @@ export class ServerRegistries {
 
     public registerPeer(peer: FakePeer): void {
         this.peerRegistry.set(peer.jid, peer)
+        for (const alias of peer.aliases) {
+            this.peerRegistry.set(alias, peer)
+        }
         this.registerDeviceId(toUserJidPart(peer.jid), toDeviceIdPart(peer.jid))
     }
 

@@ -43,6 +43,8 @@ import {
 const PHONE = '5511999999999'
 const ME_JID = `${PHONE}@s.whatsapp.net`
 const HOSTED_JID = `${PHONE}:99@hosted`
+const ME_LID = '111122223333444@lid'
+const HOSTED_LID_JID = '111122223333444:99@hosted.lid'
 const PLAIN_JID = `${PHONE}:12@s.whatsapp.net`
 const NOW_MS = 1_700_000_000_000
 const SOCKET = {
@@ -69,7 +71,7 @@ function authClientOptions() {
     return { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' } as const
 }
 
-async function createAuthClient(hosted: boolean) {
+async function createAuthClient(hosted: boolean, lid: boolean) {
     const seed = new WaAuthClient(authClientOptions(), {
         logger: createNoopLogger(),
         authStore: createAuthStore(null),
@@ -85,6 +87,7 @@ async function createAuthClient(hosted: boolean) {
         authStore: createAuthStore({
             ...fresh,
             meJid: ME_JID,
+            ...(lid ? { meLid: ME_LID } : {}),
             ...(hosted ? { advAccountType: proto.ADVEncryptionType.HOSTED } : {})
         }),
         signalStore,
@@ -119,6 +122,8 @@ function errorIq(code: number): BinaryNode {
 
 interface HarnessConfig {
     readonly hosted?: boolean
+    /** Gives the account the LID the server lists its devices under. */
+    readonly lid?: boolean
     readonly epoch?: CompanionHostEpochState
     readonly serverDeviceJids?: readonly string[]
     readonly respond?: (context: string, node: BinaryNode) => BinaryNode | undefined
@@ -136,7 +141,10 @@ interface PeerMessageLog {
 }
 
 async function createHarness(config: HarnessConfig = {}) {
-    const { authClient, signalStore, preKeyStore } = await createAuthClient(config.hosted === true)
+    const { authClient, signalStore, preKeyStore } = await createAuthClient(
+        config.hosted === true,
+        config.lid === true
+    )
     const stores = {
         signal: signalStore,
         preKey: preKeyStore,
@@ -766,6 +774,96 @@ test('a devices notification about someone else is ignored', async () => {
 
     assert.deepEqual(harness.contexts(), [])
     assert.equal(harness.coordinator.isHostedAccount(), true)
+})
+
+function accountSyncListing(hostedJid?: string): BinaryNode {
+    return {
+        tag: 'notification',
+        attrs: { type: 'account_sync' },
+        content: [
+            {
+                tag: 'devices',
+                attrs: {},
+                content: [
+                    { tag: 'device', attrs: { jid: ME_JID, 'key-index': '0' } },
+                    ...(hostedJid
+                        ? [{ tag: 'device', attrs: { jid: hostedJid, 'key-index': '1' } }]
+                        : [])
+                ]
+            }
+        ]
+    }
+}
+
+for (const [label, recorded] of [
+    ['PN', HOSTED_JID],
+    ['LID', HOSTED_LID_JID]
+] as const) {
+    test(`a ${label} hosted record stays tracked while the server lists it as hosted.lid`, async () => {
+        const harness = await createHarness({
+            hosted: true,
+            lid: true,
+            epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(recorded, 1, true)] },
+            serverDeviceJids: [ME_JID, HOSTED_LID_JID]
+        })
+
+        await harness.incomingHandlers[0](accountSyncListing(HOSTED_LID_JID))
+        const reconciled = await harness.coordinator.reconcileCompanions()
+        await idle()
+
+        assert.deepEqual(reconciled, [])
+        assert.deepEqual(harness.contexts(), [])
+        assert.equal(harness.coordinator.isHostedAccount(), true)
+        assert.deepEqual(
+            (await harness.coordinator.listCompanions()).map((companion) => companion.deviceJid),
+            [recorded]
+        )
+    })
+
+    test(`a ${label} hosted record is dropped, and the account unpaired, once account_sync stops listing it`, async () => {
+        const harness = await createHarness({
+            hosted: true,
+            lid: true,
+            epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(recorded, 1, true)] }
+        })
+
+        await harness.incomingHandlers[0](accountSyncListing())
+        await until(() => !harness.coordinator.isHostedAccount())
+
+        assert.deepEqual(
+            harness.emitted
+                .filter(([event]) => event === 'companion_host_revoked')
+                .map(([, args]) => args[0]),
+            [{ deviceJid: recorded }]
+        )
+        assert.deepEqual(harness.contexts(), ['coex.prekeys-upload'])
+    })
+}
+
+test('a devices notification removing the hosted.lid device unpairs a PN hosted record', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        lid: true,
+        epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(HOSTED_JID, 1, true)] }
+    })
+
+    await harness.incomingHandlers[0]({
+        tag: 'notification',
+        attrs: { type: 'devices', id: 'n1', from: ME_LID },
+        content: [
+            {
+                tag: 'remove',
+                attrs: {},
+                content: [{ tag: 'device', attrs: { jid: HOSTED_LID_JID } }]
+            }
+        ]
+    })
+    await until(() => !harness.coordinator.isHostedAccount())
+
+    assert.deepEqual(harness.contexts(), [
+        'companion-host.remove-all-devices',
+        'coex.prekeys-upload'
+    ])
 })
 
 interface GraphBehaviour {
