@@ -5,10 +5,11 @@ import { createNoopLogger, type Logger } from '@infra/log/types'
 import type { SenderKeyRecord, SignalAddress, SignalSessionRecord } from '@signal/types'
 import { createStore } from '@store/createStore'
 import { WaIdentityMemoryStore } from '@store/memory/identity.store'
+import { WaMessageMemoryStore } from '@store/memory/message.store'
 import { WaPrivacyTokenMemoryStore } from '@store/memory/privacy-token.store'
 import { SenderKeyMemoryStore } from '@store/memory/sender-key.store'
 import { WaSessionMemoryStore } from '@store/memory/session.store'
-import type { WaStoreBackend } from '@store/types'
+import type { WaStoreBackend, WaStoreSession } from '@store/types'
 
 const mockAuthBackend = {
     stores: {
@@ -565,4 +566,188 @@ test('session.destroy() leaves public memory stores shared as a backend intact',
         assert.ok(await senderKeys.getDeviceSenderKey('g', address), id)
         await store.destroy()
     }
+})
+
+// Every member of the session bundle that exposes `clear()`; a new domain shows up here by itself.
+type StoreDomain = {
+    [K in keyof WaStoreSession]: WaStoreSession[K] extends { clear(): Promise<void> } ? K : never
+}[keyof WaStoreSession]
+
+// A new domain without an entry here fails to compile. Caches are the domains `destroyCaches()`
+// resets; persistent ones must survive it and must not be cleared by `destroy()`.
+const DOMAIN_KINDS: Record<StoreDomain, 'cache' | 'persistent'> = {
+    auth: 'persistent',
+    signal: 'persistent',
+    preKey: 'persistent',
+    session: 'persistent',
+    identity: 'persistent',
+    senderKey: 'persistent',
+    appState: 'persistent',
+    messages: 'persistent',
+    threads: 'persistent',
+    contacts: 'persistent',
+    privacyToken: 'persistent',
+    retry: 'cache',
+    groupMetadata: 'cache',
+    chatMetadata: 'cache',
+    deviceList: 'cache',
+    messageSecret: 'cache'
+}
+
+function listStoreDomains(session: WaStoreSession): StoreDomain[] {
+    const members = session as unknown as Record<string, { clear?: unknown } | undefined>
+    return Object.keys(members).filter(
+        (key) => typeof members[key]?.clear === 'function'
+    ) as StoreDomain[]
+}
+
+function assertEveryDomainHasAKind(domains: readonly StoreDomain[]): void {
+    const known = Object.keys(DOMAIN_KINDS)
+    const unknown = domains.filter((domain) => !known.includes(domain))
+    assert.deepEqual(
+        unknown,
+        [],
+        `store domains with no entry in DOMAIN_KINDS: ${unknown.join(', ')}`
+    )
+    const gone = known.filter((domain) => !domains.includes(domain as StoreDomain))
+    assert.deepEqual(gone, [], `DOMAIN_KINDS lists domains the store lacks: ${gone.join(', ')}`)
+}
+
+/**
+ * Wraps `clear()` and `destroy()` of every domain, calling through, and records who ran.
+ * A `clear()` made by the store's own `destroy()` is ignored: the teardown must clear on its own,
+ * since a persistent cache backend does not wipe itself on destroy.
+ */
+function spyOnLifecycle(t: TestContext, session: WaStoreSession) {
+    const domains = listStoreDomains(session)
+    const cleared = new Set<string>()
+    const destroyed = new Set<string>()
+    const destroyable = new Set<string>()
+    for (const domain of domains) {
+        const target = session[domain] as { clear(): Promise<void>; destroy(): Promise<void> }
+        const clear = target.clear.bind(target)
+        let destroying = false
+        t.mock.method(target, 'clear', async () => {
+            if (!destroying) cleared.add(domain)
+            return clear()
+        })
+        if (typeof target.destroy === 'function') {
+            const destroy = target.destroy.bind(target)
+            destroyable.add(domain)
+            t.mock.method(target, 'destroy', async () => {
+                destroyed.add(domain)
+                destroying = true
+                try {
+                    return await destroy()
+                } finally {
+                    destroying = false
+                }
+            })
+        }
+    }
+    return { domains, cleared, destroyed, destroyable }
+}
+
+function openSession(t: TestContext, id: string): WaStoreSession {
+    const store = createStore({})
+    t.after(() => store.destroy())
+    return store.session(id)
+}
+
+test('every store domain is classified the way the session exposes it', (t) => {
+    const session = openSession(t, 'kinds')
+    const domains = listStoreDomains(session)
+
+    assertEveryDomainHasAKind(domains)
+    for (const domain of domains) {
+        // cache domains are getters because `destroyCaches()` swaps fresh ones in
+        const isGetter = Object.getOwnPropertyDescriptor(session, domain)?.get !== undefined
+        assert.equal(
+            isGetter,
+            DOMAIN_KINDS[domain] === 'cache',
+            `${domain} is declared ${DOMAIN_KINDS[domain]} but the session exposes it as the other kind`
+        )
+    }
+})
+
+test('destroyCaches clears and destroys every cache domain and leaves the persistent ones alone', async (t) => {
+    const session = openSession(t, 'reset')
+    const { domains, cleared, destroyed, destroyable } = spyOnLifecycle(t, session)
+    assertEveryDomainHasAKind(domains)
+
+    await session.destroyCaches()
+
+    for (const domain of domains) {
+        if (DOMAIN_KINDS[domain] === 'cache') {
+            assert.ok(cleared.has(domain), `destroyCaches did not clear the ${domain} cache`)
+            assert.ok(
+                !destroyable.has(domain) || destroyed.has(domain),
+                `destroyCaches did not destroy the ${domain} cache`
+            )
+        } else {
+            assert.ok(!cleared.has(domain), `destroyCaches cleared persistent domain ${domain}`)
+            assert.ok(!destroyed.has(domain), `destroyCaches destroyed persistent domain ${domain}`)
+        }
+    }
+})
+
+test('session destroy destroys every domain, clears every cache and never wipes persistent data', async (t) => {
+    const session = openSession(t, 'final')
+    const { domains, cleared, destroyed, destroyable } = spyOnLifecycle(t, session)
+    assertEveryDomainHasAKind(domains)
+
+    await session.destroy()
+
+    for (const domain of domains) {
+        assert.ok(
+            !destroyable.has(domain) || destroyed.has(domain),
+            `session destroy did not destroy ${domain}`
+        )
+        if (DOMAIN_KINDS[domain] === 'cache') {
+            assert.ok(cleared.has(domain), `session destroy did not clear the ${domain} cache`)
+        } else {
+            assert.ok(!cleared.has(domain), `session destroy cleared persistent domain ${domain}`)
+        }
+    }
+})
+
+test('destroyCaches and destroy leave the data of a persistent backend in place', async (t) => {
+    // One store outlives every bundle, the way a database does.
+    const database = new WaMessageMemoryStore()
+    const backend = {
+        stores: { messages: () => database },
+        caches: {}
+    } satisfies WaStoreBackend<'messages', never>
+    const store = createStore({
+        backends: { database: backend },
+        providers: {
+            auth: 'memory',
+            signal: 'memory',
+            preKey: 'memory',
+            session: 'memory',
+            identity: 'memory',
+            senderKey: 'memory',
+            appState: 'memory',
+            privacyToken: 'memory',
+            messages: 'database',
+            threads: 'memory',
+            contacts: 'memory'
+        }
+    })
+    t.after(() => store.destroy())
+    const session = store.session('keep')
+    await session.messages.upsert({
+        id: 'm1',
+        threadJid: 'chat@s.whatsapp.net',
+        fromMe: true,
+        timestampMs: 1
+    })
+
+    await session.destroyCaches()
+    assert.equal((await session.messages.getById('m1'))?.id, 'm1', 'destroyCaches dropped a record')
+
+    await session.destroy()
+    const reopened = store.session('keep')
+    assert.notStrictEqual(reopened, session)
+    assert.equal((await reopened.messages.getById('m1'))?.id, 'm1', 'destroy wiped the backend')
 })

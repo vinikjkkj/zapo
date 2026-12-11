@@ -1,6 +1,6 @@
 import type { TestContext } from 'node:test'
 
-import type { InboundVideoFrame } from '../../types.js'
+import type { InboundVideoFrame, VideoRotation } from '../../types.js'
 
 export class FakeVideoFrame {
     static readonly all: FakeVideoFrame[] = []
@@ -129,9 +129,9 @@ export class FakeVideoDecoder {
         this.state = 'closed'
     }
 
-    /** One decoded picture out of the output callback. */
-    output(): FakeVideoFrame {
-        const picture = new FakeVideoFrame({ width: 640, height: 480 })
+    /** One decoded picture out of the output callback, stamped with the chunk's `timestamp`. */
+    output(timestamp = 0): FakeVideoFrame {
+        const picture = new FakeVideoFrame({ width: 640, height: 480 }, { timestamp })
         this.init.output(picture as unknown as VideoFrame)
         return picture
     }
@@ -228,7 +228,8 @@ export function inbound(
     ssrc: number,
     timestamp: number,
     keyFrame: boolean,
-    bytes: number[] = keyFrame ? KEY_FRAME : DELTA_FRAME
+    bytes: number[] = keyFrame ? KEY_FRAME : DELTA_FRAME,
+    rotation: VideoRotation | null = null
 ): InboundVideoFrame {
-    return { codec: 'h264', ssrc, timestamp, keyFrame, data: Uint8Array.from(bytes) }
+    return { codec: 'h264', ssrc, timestamp, keyFrame, data: Uint8Array.from(bytes), rotation }
 }

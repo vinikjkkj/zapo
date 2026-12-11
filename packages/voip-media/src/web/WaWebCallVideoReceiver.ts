@@ -1,9 +1,12 @@
 import { H264_CONSTRAINED_BASELINE_CODEC, readH264Codec } from '../media/h264.js'
-import type { InboundVideoFrame } from '../types.js'
+import type { InboundVideoFrame, VideoRotation } from '../types.js'
 
 export interface WaWebCallVideoReceiverOptions {
-    /** Each decoded frame of the peer, with the SSRC it arrived on. It is the callee's to close. */
-    readonly onFrame: (frame: VideoFrame, ssrc: number) => void
+    /**
+     * Each decoded frame of the peer, with the SSRC it arrived on and the rotation its access
+     * unit carried (see {@link InboundVideoFrame.rotation}). It is the callee's to close.
+     */
+    readonly onFrame: (frame: VideoFrame, ssrc: number, rotation: VideoRotation | null) => void
     /**
      * Whether the decoder may run on the GPU. Default: the browser's choice. A hardware decoder
      * may buffer several frames before its first output; `prefer-software` avoids that latency.
@@ -43,12 +46,54 @@ const VIDEO_CLOCK_KHZ = 90
  */
 const MAX_TIMESTAMP_STEP_TICKS = 10_000 * VIDEO_CLOCK_KHZ
 
+/**
+ * Chunks a stream may have in the decoder at once, as slots: past the backlog cap, with room
+ * for what the decoder buffers inside. A power of two, so a slot index wraps with a mask.
+ */
+const PENDING_SLOTS = 64
+
+/** Marks a slot of a chunk that carried no rotation. */
+const NO_ROTATION = -1
+
+/**
+ * The rotation of each chunk a decoder holds, by the chunk timestamp its picture returns
+ * with, in a fixed ring. A chunk older than the ring is forgotten and its picture gets `null`.
+ */
+class PendingRotations {
+    private readonly timestamps = new Float64Array(PENDING_SLOTS).fill(Number.NaN)
+    private readonly rotations = new Int8Array(PENDING_SLOTS)
+    private next = 0
+
+    add(timestamp: number, rotation: VideoRotation | null): void {
+        this.timestamps[this.next] = timestamp
+        this.rotations[this.next] = rotation ?? NO_ROTATION
+        this.next = (this.next + 1) & (PENDING_SLOTS - 1)
+    }
+
+    /** The rotation of the newest chunk stamped `timestamp`; it is forgotten once taken. */
+    take(timestamp: number): VideoRotation | null {
+        for (let back = 1; back <= PENDING_SLOTS; back++) {
+            const slot = (this.next - back) & (PENDING_SLOTS - 1)
+            if (this.timestamps[slot] !== timestamp) continue
+            this.timestamps[slot] = Number.NaN
+            const rotation = this.rotations[slot]
+            return rotation === NO_ROTATION ? null : (rotation as VideoRotation)
+        }
+        return null
+    }
+
+    clear(): void {
+        this.timestamps.fill(Number.NaN)
+    }
+}
+
 interface DecodedStream {
     decoder: VideoDecoder | null
     codec: string | null
     waitingForKeyFrame: boolean
     lastRtpTimestamp: number | null
     elapsedTicks: number
+    readonly pending: PendingRotations
 }
 
 /**
@@ -56,7 +101,11 @@ interface DecodedStream {
  * frame's SPS. A stream starts, and restarts after a failure or backlog, on a key frame.
  */
 export class WaWebCallVideoReceiver {
-    private readonly onFrameDecoded: (frame: VideoFrame, ssrc: number) => void
+    private readonly onFrameDecoded: (
+        frame: VideoFrame,
+        ssrc: number,
+        rotation: VideoRotation | null
+    ) => void
     private readonly onError: ((error: unknown, ssrc: number) => void) | undefined
     private readonly hardwareAcceleration: HardwareAcceleration | undefined
     private readonly maxStreams: number
@@ -122,6 +171,7 @@ export class WaWebCallVideoReceiver {
             return
         }
 
+        stream.pending.add(timestamp, frame.rotation)
         try {
             decoder.decode(
                 new EncodedVideoChunk({
@@ -159,7 +209,8 @@ export class WaWebCallVideoReceiver {
             codec: null,
             waitingForKeyFrame: true,
             lastRtpTimestamp: null,
-            elapsedTicks: 0
+            elapsedTicks: 0,
+            pending: new PendingRotations()
         }
         this.streams.set(ssrc, stream)
         return stream
@@ -175,7 +226,7 @@ export class WaWebCallVideoReceiver {
                 }
                 this.framesDecoded++
                 try {
-                    this.onFrameDecoded(picture, ssrc)
+                    this.onFrameDecoded(picture, ssrc, stream.pending.take(picture.timestamp))
                 } catch (error) {
                     picture.close()
                     this.onError?.(error, ssrc)
@@ -228,5 +279,6 @@ function advanceTimestamp(stream: DecodedStream, rtpTimestamp: number): number {
 function closeDecoder(stream: DecodedStream): void {
     const decoder = stream.decoder
     stream.decoder = null
+    stream.pending.clear()
     if (decoder && decoder.state !== 'closed') decoder.close()
 }

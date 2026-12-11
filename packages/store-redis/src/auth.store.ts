@@ -3,13 +3,7 @@ import { proto } from 'zapo-js/proto'
 import type { WaAuthStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import {
-    deleteKeysChunked,
-    scanKeys,
-    toBytesOrNull,
-    toRedisBuffer,
-    toStringOrNull
-} from './helpers'
+import { toBytesOrNull, toRedisBuffer, toStringOrNull, unlinkKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const BINARY_FIELDS = [
@@ -232,11 +226,12 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
     }
 
     public async clear(): Promise<void> {
-        const baseKey = this.k('auth', this.sessionId)
-        const subKeys = await scanKeys(this.redis, `${baseKey}:*`)
-        if (subKeys.length > 0) {
-            await deleteKeysChunked(this.redis, subKeys)
-        }
-        await this.redis.del(baseKey)
+        // The key set is closed (the hash plus BINARY_FIELDS), so no SCAN is needed.
+        const key = this.k('auth', this.sessionId)
+        await unlinkKeys(
+            this.redis,
+            [key, ...BINARY_FIELDS.map((field) => `${key}:${field}`)],
+            this.logger
+        )
     }
 }

@@ -721,6 +721,16 @@ export class WaCallMediaPlane {
     }
 
     /**
+     * Asks the peer for a key frame on the inbound video stream `ssrc`, or on every one seen so
+     * far; in a group call pass the stream's ssrc, or every sender is asked for an IDR. Paced
+     * at 500 ms per stream, shared with the automatic requests. Returns whether a request left.
+     */
+    requestVideoKeyFrame(ssrc?: number): boolean {
+        if (!this.srtcpContext || !this.videoRtpSession) return false
+        return this.inboundVideo.requestKeyFrames(Date.now(), ssrc)
+    }
+
+    /**
      * Sends one emoji reaction in-band on the media socket. Returns whether the first
      * packet left; a `false` does not lose it, the retransmission carries it.
      */

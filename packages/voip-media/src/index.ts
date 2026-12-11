@@ -57,4 +57,9 @@ export type { WaJitterBufferStats } from './media/WaJitterBuffer.js'
 
 export type { RawUdpLeg, RawUdpLegOptions } from './relay/leg.js'
 
-export type { InboundVideoFrame, InboundVideoRtpPacket, SrtpKeyingMaterial } from './types.js'
+export type {
+    InboundVideoFrame,
+    InboundVideoRtpPacket,
+    SrtpKeyingMaterial,
+    VideoRotation
+} from './types.js'

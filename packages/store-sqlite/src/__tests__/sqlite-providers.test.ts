@@ -117,7 +117,7 @@ test('sqlite auth store migrates a database saved before adv_account_type existe
         try {
             raw.exec('ALTER TABLE auth_credentials DROP COLUMN adv_account_type')
             raw.run('DELETE FROM wa_migrations WHERE id = ?', [
-                '0021_auth_credentials_adv_account_type'
+                '0022_auth_credentials_adv_account_type'
             ])
         } finally {
             raw.close()

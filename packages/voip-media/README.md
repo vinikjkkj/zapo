@@ -182,13 +182,15 @@ await audio.setOutput(headsetId)
 
 The plane carries H.264 access units; the browser's WebCodecs makes and shows them.
 `WaWebCallVideoSender` encodes a video track and hands each access unit to the plane, and
-`WaWebCallVideoReceiver` decodes the peer's frames as the plane reassembles them.
+`WaWebCallVideoReceiver` decodes the peer's frames as the plane reassembles them, and hands each
+one over with the last rotation its stream carried, or `null` until one arrives
+(`InboundVideoFrame.rotation`).
 
 ```ts
 import { WaWebCallVideoReceiver, WaWebCallVideoSender } from '@zapo-js/voip-media/web'
 
 const video = new WaWebCallVideoReceiver({
-    onFrame: (frame, ssrc) => {
+    onFrame: (frame, ssrc, rotation) => {
         context2d.drawImage(frame, 0, 0)
         frame.close()
     }
@@ -224,6 +226,13 @@ timer that a background tab throttles. Tracks stay the caller's to stop.
 
 The receiver keeps one decoder per stream, configured from each key frame's own parameter set, and
 starts a stream, or restarts it after a failure or a backlog, at its next key frame.
+
+A consumer that joins a flowing stream, or lost frames after its first key frame, asks the peer for
+one with `plane.requestVideoKeyFrame(ssrc?)`: a PLI and a FIR on the stream `ssrc`
+(`InboundVideoFrame.ssrc`), or on every stream the plane still tracks, a bounded set that drops
+the oldest. In a group call pass the ssrc, or every
+sender is asked for an IDR. A stream takes one request per 500 ms, shared with the plane's own
+requests for a stream that has no key frame yet, and the call returns whether a request left.
 
 ## What the host provides
 

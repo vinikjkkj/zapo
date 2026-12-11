@@ -82,7 +82,8 @@ function createUploadCoordinator(mediaUploadOptions: WaMediaMessageOptions): WaM
         mexSocket: { query: async () => ({ tag: 'iq', attrs: { type: 'result' } }) },
         peerDataOperation: {} as never,
         isGroupHistorySendEnabled: () => true,
-        getAbPropNumber: () => 100
+        getAbPropNumber: () => 100,
+        getOwnJids: () => []
     })
 }
 

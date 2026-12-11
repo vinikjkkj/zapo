@@ -453,6 +453,32 @@ test('the transition logs companions out first and wipes the old Signal state', 
     )
 })
 
+test('the rotation drops the post-quantum keys of the old identity and the upload stays classic', async () => {
+    const harness = await createHarness()
+    const { preKey } = harness.stores
+    const kyber = (keyId: number, lastResort: boolean) => ({
+        keyId,
+        keyPair: { pubKey: new Uint8Array(1568), privKey: new Uint8Array(3168) },
+        signature: new Uint8Array(64),
+        lastResort
+    })
+    await preKey.putKyberPreKeys([kyber(10, false), kyber(11, true)])
+    await preKey.reserveKyberPreKeyIds(5)
+    await preKey.setPqMigrated(true)
+    const { info } = await makeHostedInfo()
+
+    await harness.coordinator.linkHostedDevice(info)
+
+    assert.equal(await preKey.getKyberPreKeyById(10), null)
+    assert.equal(await preKey.getLatestKyberLastResortKey(), null)
+    assert.equal(await preKey.getPqMigrated(), false, 'the new identity provisions its own set')
+    assert.equal(await preKey.reserveKyberPreKeyIds(1), 1)
+    assert.deepEqual(
+        getNodeChildren(harness.query('coex.prekeys-upload')[0].node).map((child) => child.tag),
+        ['op', 'identity', 'registration', 'type', 'list', 'skey']
+    )
+})
+
 test('the rotated identity lands in credentials and the signal store together', async () => {
     const harness = await createHarness()
     const before = harness.credentials().registrationInfo

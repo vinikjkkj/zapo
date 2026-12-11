@@ -1,18 +1,24 @@
 import type { WaAbPropName } from '@abprops-spec'
 import type { WaAuthCredentials } from '@auth/types'
-import type { WaIncomingMessageEvent } from '@client/types'
+import type { WaIncomingMessageEvent, WaUnavailableMessageKind } from '@client/types'
 import { toRawPubKey } from '@crypto/core/keys'
 import type { Logger } from '@infra/log/types'
 import { BoundedTaskQueue, BoundedTaskQueueFullError } from '@infra/perf/BoundedTaskQueue'
 import type { IcdcMeta } from '@message/crypto/icdc'
-import { buildRecoveredIncomingEvent } from '@message/primitives/incoming'
+import {
+    buildRecoveredIncomingEvent,
+    isStatusAck,
+    resolveUnavailableMessageKind
+} from '@message/primitives/incoming'
 import type { PeerDataOperationRequester } from '@message/primitives/peer-data-operation'
 import type { WaMessageClient } from '@message/WaMessageClient'
 import { proto } from '@proto'
 import { WA_MESSAGE_TAGS, WA_MESSAGE_TYPES, WA_NACK_REASONS } from '@protocol/constants'
 import {
+    isBotJid,
     isGroupOrBroadcastJid,
     isHostedDeviceJid,
+    isOwnAccountJid,
     normalizeDeviceJid,
     parseJidFull,
     parseSignalAddressFromJid,
@@ -37,17 +43,22 @@ import type {
 import type { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
 import type { SignalMissingPreKeysSyncApi } from '@signal/api/SignalMissingPreKeysSyncApi'
 import { generatePreKeyPair } from '@signal/registration/keygen'
+import {
+    deleteSessionScopes,
+    SIGNAL_PQ_DISABLED,
+    type SignalPqPolicy,
+    toPqSessionAddress
+} from '@signal/session/pq-scope'
 import type { SignalSessionResolver } from '@signal/session/resolver'
 import type { SignalProtocol } from '@signal/session/SignalProtocol'
-import type { SignalPreKeyBundle } from '@signal/types'
-import type { WaPreKeyStore } from '@store/contracts/pre-key.store'
+import type { KyberPreKeyRecord, SignalPreKeyBundle } from '@signal/types'
+import { hasPqPreKeyStore, type WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaRetryStore } from '@store/contracts/retry.store'
 import type { WaSenderKeyStore } from '@store/contracts/sender-key.store'
 import type { WaSessionStore } from '@store/contracts/session.store'
 import type { WaSignalStore } from '@store/contracts/signal.store'
 import { buildAckNode } from '@transport/node/builders/global'
 import { buildRetryReceiptNode } from '@transport/node/builders/retry'
-import { findNodeChild } from '@transport/node/helpers'
 import type { BinaryNode } from '@transport/types'
 import { uint8Equal } from '@util/bytes'
 import { tryAsNumber } from '@util/coercion'
@@ -96,6 +107,8 @@ interface WaRetryCoordinatorOptions {
      * is read; falls back to the spec default when unwired.
      */
     readonly getAbPropNumber?: (name: WaAbPropName) => number
+    /** Post-quantum gates; omitted means classic Signal only. */
+    readonly pqPolicy?: SignalPqPolicy
 }
 
 type RetryAuthorization =
@@ -133,11 +146,17 @@ const PLACEHOLDER_RESEND_FALLBACK_MAX_AGE_DAYS = 14
 const PLACEHOLDER_RESEND_IN_FLIGHT_MAX = 256
 const PLACEHOLDER_RESEND_TIMEOUT_MS = 120_000
 const DAY_SECONDS = 24 * 60 * 60
-const PLACEHOLDER_RESEND_SKIP_SUBTYPES = new Set<string>([
-    'bot_unavailable_fanout',
-    'hosted_unavailable_fanout',
-    'view_once_unavailable_fanout'
-])
+const PLACEHOLDER_RESEND_SKIP_SUBTYPE_BY_KIND: Readonly<
+    Record<Exclude<WaUnavailableMessageKind, 'other'>, string>
+> = {
+    bot: 'bot_unavailable_fanout',
+    hosted: 'hosted_unavailable_fanout',
+    view_once: 'view_once_unavailable_fanout',
+    sender_drop: 'acp_unavailable_fanout'
+}
+const PLACEHOLDER_RESEND_SKIP_SUBTYPES = new Set<string>(
+    Object.values(PLACEHOLDER_RESEND_SKIP_SUBTYPE_BY_KIND)
+)
 
 interface PlaceholderResendQueueItem {
     readonly remoteJid: string
@@ -175,31 +194,21 @@ function getRemoteRetryReasonLogFields(reason: number | undefined): {
 
 /**
  * Returns the placeholder subtype the primary never resends (bot fanout, hosted
- * account, consumed view-once), or `null` when the message is recoverable.
+ * account, consumed view-once, restricted chat), or `null` when the message is
+ * recoverable.
  */
 function resolvePlaceholderResendSkipSubtype(node: BinaryNode): string | null {
     const subtype = node.attrs.subtype
     if (typeof subtype === 'string' && PLACEHOLDER_RESEND_SKIP_SUBTYPES.has(subtype)) {
         return subtype
     }
-    const unavailable = findNodeChild(node, 'unavailable')
-    if (!unavailable) {
-        return null
-    }
-    if (findNodeChild(node, 'bot')) {
-        return 'bot_unavailable_fanout'
-    }
-    if (unavailable.attrs.hosted === 'true') {
-        return 'hosted_unavailable_fanout'
-    }
-    if (unavailable.attrs.type === 'view_once') {
-        return 'view_once_unavailable_fanout'
-    }
-    return null
+    const kind = resolveUnavailableMessageKind(node)
+    return kind === null || kind === 'other' ? null : PLACEHOLDER_RESEND_SKIP_SUBTYPE_BY_KIND[kind]
 }
 
 export class WaRetryCoordinator {
     private readonly deps: WaRetryCoordinatorOptions
+    private readonly pqPolicy: SignalPqPolicy
     private readonly retryTtlMs: number
     private readonly retryReplayService: WaRetryReplayService
     private readonly retryProcessingByMessageId: Map<string, Promise<void>>
@@ -212,6 +221,7 @@ export class WaRetryCoordinator {
 
     public constructor(options: WaRetryCoordinatorOptions) {
         this.deps = options
+        this.pqPolicy = options.pqPolicy ?? SIGNAL_PQ_DISABLED
         this.retryTtlMs = options.retryStore.getTtlMs?.() ?? RETRY_OUTBOUND_TTL_MS
         this.retryReplayService = new WaRetryReplayService({
             logger: options.logger,
@@ -223,7 +233,9 @@ export class WaRetryCoordinator {
             isHostedPrimary: options.isHostedPrimary,
             isCoexSenderIntentEnabled: options.isCoexSenderIntentEnabled,
             resolveUserIcdc: options.resolveUserIcdc,
-            resolvePrivacyTokenNode: options.resolvePrivacyTokenNode
+            resolvePrivacyTokenNode: options.resolvePrivacyTokenNode,
+            sessionStore: options.sessionStore,
+            pqPolicy: this.pqPolicy
         })
         this.retryProcessingByMessageId = new Map()
         this.retrySessionBaseKeys = new Map()
@@ -430,16 +442,27 @@ export class WaRetryCoordinator {
             return
         }
         try {
+            const node = context.messageNode
             await this.deps.sendNode(
-                buildAckNode({
-                    kind: 'message',
-                    node: context.messageNode,
-                    id: context.stanzaId,
-                    to: context.from,
-                    participant: context.participant,
-                    from: this.deps.getCurrentCredentials()?.meJid ?? undefined,
-                    error: WA_NACK_REASONS.UNHANDLED_ERROR
-                })
+                isStatusAck(node)
+                    ? buildAckNode({
+                          kind: 'custom',
+                          ackClass: WA_MESSAGE_TYPES.ACK_CLASS_STATUS,
+                          id: context.stanzaId,
+                          to: context.from,
+                          type: node.attrs.type,
+                          participant: context.participant,
+                          error: WA_NACK_REASONS.UNHANDLED_ERROR
+                      })
+                    : buildAckNode({
+                          kind: 'message',
+                          node,
+                          id: context.stanzaId,
+                          to: context.from,
+                          participant: context.participant,
+                          from: this.deps.getCurrentCredentials()?.meJid ?? undefined,
+                          error: WA_NACK_REASONS.UNHANDLED_ERROR
+                      })
             )
             this.deps.logger.trace('acked undecryptable stanza', {
                 id: context.stanzaId,
@@ -667,9 +690,10 @@ export class WaRetryCoordinator {
         identity: Uint8Array,
         logContext: { readonly stanzaId?: string; readonly from?: string }
     ): Promise<WaRetryKeyBundle | null> {
-        const [signedPreKey, preKey] = await Promise.all([
+        const [signedPreKey, preKey, kyberKey] = await Promise.all([
             this.deps.signalStore.getSignedPreKey(),
-            this.deps.preKeyStore.getOrGenSinglePreKey(generatePreKeyPair)
+            this.deps.preKeyStore.getOrGenSinglePreKey(generatePreKeyPair),
+            this.resolveRetryKyberKey(logContext.from)
         ])
         if (!signedPreKey) {
             this.deps.logger.warn('retry keys section skipped: signed prekey unavailable', {
@@ -691,10 +715,42 @@ export class WaRetryCoordinator {
                 publicKey: toRawPubKey(signedPreKey.keyPair.pubKey),
                 signature: signedPreKey.signature
             },
+            ...(kyberKey
+                ? {
+                      kyberKey: {
+                          id: kyberKey.keyId,
+                          publicKey: kyberKey.keyPair.pubKey,
+                          signature: kyberKey.signature
+                      }
+                  }
+                : {}),
             deviceIdentity: signedIdentity
                 ? proto.ADVSignedDeviceIdentity.encode(signedIdentity).finish()
                 : undefined
         }
+    }
+
+    /**
+     * The last-resort Kyber key a 1:1 retry receipt offers, once the PQ upload
+     * completed. Receipts to our own account never carry one.
+     */
+    private async resolveRetryKyberKey(
+        chatJid: string | undefined
+    ): Promise<KyberPreKeyRecord | null> {
+        const preKeyStore = this.deps.preKeyStore
+        const credentials = this.deps.getCurrentCredentials()
+        if (
+            !this.pqPolicy.isOneToOneEnabled() ||
+            !chatJid ||
+            isGroupOrBroadcastJid(chatJid) ||
+            isBotJid(chatJid) ||
+            isOwnAccountJid(chatJid, credentials?.meJid, credentials?.meLid) ||
+            !hasPqPreKeyStore(preKeyStore) ||
+            !(await preKeyStore.getPqMigrated())
+        ) {
+            return null
+        }
+        return preKeyStore.getLatestKyberLastResortKey()
     }
 
     private async updateLocalSessionFromRetryRequest(
@@ -715,7 +771,7 @@ export class WaRetryCoordinator {
         const regIdMismatch =
             !!currentSession && request.regId > 0 && currentSession.remote.regId !== request.regId
         if (regIdMismatch && !request.keyBundle) {
-            await this.deps.sessionStore.deleteSession(requesterAddress)
+            await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
         }
         if (request.keyBundle) {
             if (!request.keyBundle.key || !request.keyBundle.skey.signature) {
@@ -730,7 +786,7 @@ export class WaRetryCoordinator {
                             ...getRemoteRetryReasonLogFields(request.retryReason)
                         }
                     )
-                    await this.deps.sessionStore.deleteSession(requesterAddress)
+                    await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
                     return false
                 }
                 if (regIdMismatch) {
@@ -741,11 +797,11 @@ export class WaRetryCoordinator {
                             ...getRemoteRetryReasonLogFields(request.retryReason)
                         }
                     )
-                    await this.deps.sessionStore.deleteSession(requesterAddress)
+                    await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
                     return false
                 }
             } else if (regIdMismatch) {
-                await this.deps.sessionStore.deleteSession(requesterAddress)
+                await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
             }
             await this.deps.signalProtocol.establishOutgoingSession(
                 requesterAddress,
@@ -764,6 +820,7 @@ export class WaRetryCoordinator {
                 },
                 { reuseExisting: true }
             )
+            await this.refreshPqSessionFromRetryBundle(request, requesterAddress, requestLogger)
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
@@ -800,6 +857,55 @@ export class WaRetryCoordinator {
         )
     }
 
+    /**
+     * A 1:1 retry bundle from another account resets the post-quantum session:
+     * the old one is dropped and, when the bundle offers a Kyber key, a fresh one
+     * is built. Failures keep the classic session that was just rebuilt.
+     */
+    private async refreshPqSessionFromRetryBundle(
+        request: WaParsedRetryRequest,
+        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        requestLogger: Logger
+    ): Promise<void> {
+        const bundle = request.keyBundle
+        const credentials = this.deps.getCurrentCredentials()
+        const pqAddress =
+            bundle &&
+            this.pqPolicy.isOneToOneEnabled() &&
+            !isGroupOrBroadcastJid(request.from) &&
+            !isOwnAccountJid(
+                `${requesterAddress.user}@${requesterAddress.server}`,
+                credentials?.meJid,
+                credentials?.meLid
+            )
+                ? toPqSessionAddress(requesterAddress)
+                : null
+        if (!bundle || !pqAddress) {
+            return
+        }
+        try {
+            await this.deps.sessionStore.deleteSession(pqAddress)
+            if (!bundle.kyberKey || !bundle.key) {
+                return
+            }
+            await this.deps.signalProtocol.establishOutgoingSession(pqAddress, {
+                regId: request.regId,
+                identity: bundle.identity,
+                signedKey: {
+                    id: bundle.skey.id,
+                    publicKey: bundle.skey.publicKey,
+                    signature: bundle.skey.signature!
+                },
+                oneTimeKey: { id: bundle.key.id, publicKey: bundle.key.publicKey },
+                kyberKey: bundle.kyberKey
+            })
+        } catch (error) {
+            requestLogger.warn('retry request pq session rebuild failed', {
+                message: toError(error).message
+            })
+        }
+    }
+
     private async applySessionBaseKeyPolicy(
         request: WaParsedRetryRequest,
         requesterJid: string,
@@ -833,7 +939,7 @@ export class WaRetryCoordinator {
             return true
         }
 
-        await this.deps.sessionStore.deleteSession(requesterAddress)
+        await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
         this.deps.logger.debug('retry request forcing session refresh due to repeated base key', {
             id: request.stanzaId,
             originalMsgId: request.originalMsgId,

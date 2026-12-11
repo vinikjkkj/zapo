@@ -281,6 +281,15 @@ test('placeholder resend: skips unavailable fanout subtypes', async () => {
             }
         })
     )
+    harness.enqueue(
+        buildPlaceholderContext({
+            stanzaId: 'restricted-chat-msg',
+            messageNode: {
+                tag: 'message',
+                attrs: { subtype: 'acp_unavailable_fanout' }
+            }
+        })
+    )
     harness.enqueue(buildPlaceholderContext({ stanzaId: 'normal' }))
     const flushPromise = harness.flush()
     harness.resolveNext([])
@@ -412,7 +421,7 @@ test('unavailable message: requests a resend for a plain fanout placeholder', as
     assert.equal(harness.emitted[0].message?.conversation, 'recovered')
 })
 
-test('unavailable message: skips bot, hosted and view-once placeholders', () => {
+test('unavailable message: skips bot, hosted, view-once and sender-drop placeholders', () => {
     const harness = createPlaceholderHarness()
     const buildUnavailable = (unavailableAttrs: Record<string, string>, bot = false) =>
         buildPlaceholderContext({
@@ -434,6 +443,10 @@ test('unavailable message: skips bot, hosted and view-once placeholders', () => 
     )
     assert.equal(
         harness.coordinator.onUnavailableMessage(buildUnavailable({ type: 'view_once' })),
+        false
+    )
+    assert.equal(
+        harness.coordinator.onUnavailableMessage(buildUnavailable({ type: 'sender_drop' })),
         false
     )
     assert.equal(harness.captured.length, 0)
@@ -722,6 +735,151 @@ test('decrypt-failure retry gives up past the retry ceiling (acks stanza, no rec
     assert.equal(sentNodes[0].attrs.class, 'message')
     assert.equal(sentNodes[0].attrs.error, '500')
     assert.equal(placeholderRequests.length, 0)
+})
+
+function toTagAndAttrs(nodes: readonly BinaryNode[]) {
+    return nodes.map((node) => ({ tag: node.tag, attrs: node.attrs }))
+}
+
+async function collectOverLimitDecryptFailureAcks(
+    overrides: Partial<WaRetryDecryptFailureContext>
+): Promise<BinaryNode[]> {
+    const sentNodes: BinaryNode[] = []
+    const coordinator = new WaRetryCoordinator({
+        logger: createNoopLogger(),
+        retryStore: {
+            getTtlMs: () => 60_000,
+            // Past MAX_RETRY_ATTEMPTS (5): a redelivered stanza that keeps failing.
+            incrementInboundCounter: async () => 6,
+            cleanupExpired: async () => 0
+        } as unknown as WaRetryStore,
+        signalStore: {
+            getRegistrationInfo: async () => ({
+                registrationId: 42,
+                identityKeyPair: { pubKey: new Uint8Array(32), privKey: new Uint8Array(32) }
+            }),
+            getSignedPreKey: async () => {
+                throw new Error('should not build keys past the ceiling')
+            }
+        } as never,
+        preKeyStore: {} as never,
+        sessionStore: {} as never,
+        senderKeyStore: {} as never,
+        signalProtocol: {} as never,
+        sessionResolver: {} as never,
+        signalDeviceSync: {} as never,
+        signalMissingPreKeysSync: {} as never,
+        messageClient: {} as never,
+        sendNode: async (node: BinaryNode) => {
+            sentNodes.push(node)
+        },
+        getCurrentCredentials: () => null,
+        peerDataOperation: {
+            request: async () => [],
+            send: async () => ({ messageId: 'unused' })
+        },
+        emitIncomingMessage: () => undefined
+    })
+
+    const handled = await coordinator.onDecryptFailure(
+        buildPlaceholderContext({ t: String(Math.trunc(Date.now() / 1000)), ...overrides }),
+        new Error('signal session not found')
+    )
+
+    assert.equal(handled, true)
+    await flushMicrotasks()
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return sentNodes
+}
+
+test('decrypt-failure ack of a status carries the status class, type and participant', async () => {
+    const sentNodes = await collectOverLimitDecryptFailureAcks({
+        messageNode: { tag: 'status', attrs: { type: 'media' } },
+        stanzaId: 'status-over-limit',
+        from: 'status@broadcast',
+        participant: '120000000000001:3@lid'
+    })
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'status',
+                id: 'status-over-limit',
+                to: 'status@broadcast',
+                type: 'media',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        }
+    ])
+})
+
+test('decrypt-failure ack of a <status> from a user JID carries the status class', async () => {
+    const sentNodes = await collectOverLimitDecryptFailureAcks({
+        messageNode: { tag: 'status', attrs: { type: 'text' } },
+        stanzaId: 'user-status-over-limit',
+        from: '120000000000001@lid'
+    })
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'status',
+                id: 'user-status-over-limit',
+                to: '120000000000001@lid',
+                type: 'text',
+                error: '500'
+            }
+        }
+    ])
+})
+
+test('decrypt-failure ack of a <message> in a status context keeps the message class', async () => {
+    const sentNodes = [
+        ...(await collectOverLimitDecryptFailureAcks({
+            messageNode: {
+                tag: 'message',
+                attrs: { type: 'text' },
+                content: [{ tag: 'meta', attrs: { is_group_status: 'true' } }]
+            },
+            stanzaId: 'group-status-over-limit',
+            from: '120363000000000000@g.us',
+            participant: '120000000000001:3@lid'
+        })),
+        ...(await collectOverLimitDecryptFailureAcks({
+            messageNode: { tag: 'message', attrs: { type: 'media' } },
+            stanzaId: 'broadcast-status-over-limit',
+            from: 'status@broadcast',
+            participant: '120000000000001:3@lid'
+        }))
+    ]
+
+    assert.deepEqual(toTagAndAttrs(sentNodes), [
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'message',
+                id: 'group-status-over-limit',
+                to: '120363000000000000@g.us',
+                type: 'text',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        },
+        {
+            tag: 'ack',
+            attrs: {
+                class: 'message',
+                id: 'broadcast-status-over-limit',
+                to: 'status@broadcast',
+                type: 'media',
+                participant: '120000000000001:3@lid',
+                error: '500'
+            }
+        }
+    ])
 })
 
 test('retry coordinator serializes outbound receipt tracking per message id', async () => {
