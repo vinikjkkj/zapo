@@ -70,6 +70,7 @@ function createHarness(
     readonly comms: WaComms
     readonly attempts: WaNoiseConfig[]
     readonly warnings: string[]
+    readonly sockets: readonly FakeSocket[]
     readonly runAttempt: (index: number) => Promise<void>
 } {
     const attempts: WaNoiseConfig[] = []
@@ -122,7 +123,7 @@ function createHarness(
         sockets[index].open()
         await waitUntil(() => attempts.length === index + 1, `handshake ${index}`)
     }
-    return { comms, attempts, warnings, runAttempt }
+    return { comms, attempts, warnings, sockets, runAttempt }
 }
 
 test("WaComms in 'enable' mode runs classic noise after a failed pq handshake, then tries pq again", async (t) => {
@@ -181,9 +182,30 @@ test("WaComms in 'enforce' mode never downgrades after a failed pq handshake", a
     )
 })
 
-test('WaComms runs classic noise and warns once when the runtime lacks ML-KEM-512', async (t) => {
-    const { comms, attempts, warnings, runAttempt } = createHarness(t, {
+test("WaComms in 'enforce' mode refuses to start when the runtime lacks ML-KEM-512", async (t) => {
+    const { comms, attempts, sockets } = createHarness(t, {
         pqMode: 'enforce',
+        pqSupported: false,
+        serverStaticKey: SERVER_STATIC_KEY,
+        serverStaticPqKey: SERVER_STATIC_PQ_KEY
+    })
+
+    assert.throws(
+        () => comms.startComms(() => undefined),
+        /post-quantum noise is enforced but ML-KEM-512 is unavailable in this runtime \(needs Node >= 24\.7\)/
+    )
+    for (let tick = 0; tick < 3; tick += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+
+    assert.equal(sockets.length, 0)
+    assert.equal(attempts.length, 0)
+    assert.equal(comms.getCommsState().started, false)
+})
+
+test("WaComms in 'enable' mode runs classic noise and warns once when the runtime lacks ML-KEM-512", async (t) => {
+    const { comms, attempts, warnings, runAttempt } = createHarness(t, {
+        pqMode: 'enable',
         pqSupported: false,
         failingAttempts: 1,
         serverStaticKey: SERVER_STATIC_KEY,

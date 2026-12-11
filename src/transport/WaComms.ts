@@ -179,7 +179,13 @@ export class WaComms {
         }
     }
 
+    /** @throws before opening any socket when `pqMode` is `'enforce'` and ML-KEM-512 is unavailable. */
     public startComms(handleStanza: StanzaHandler, inflateFrame?: InflateFrame): void {
+        if (this.config.noise.pqMode === 'enforce' && !this.isPqSupported()) {
+            throw new Error(
+                'post-quantum noise is enforced but ML-KEM-512 is unavailable in this runtime (needs Node >= 24.7)'
+            )
+        }
         this.logger.debug('comms start requested')
         this.stanzaHandler = handleStanza
         this.inflateFrame = inflateFrame ?? null
@@ -520,11 +526,15 @@ export class WaComms {
             throw error
         }
         const buffered = await session.pushWireChunk(EMPTY_BYTES)
-        if (generation !== this.connectionGeneration) {
+        if (generation !== this.connectionGeneration || session !== this.noiseSession) {
             this.logger.debug('noise session replaced before it was established')
             return
         }
         this.routeDecodedFrames(buffered)
+        if (generation !== this.connectionGeneration || session !== this.noiseSession) {
+            this.logger.debug('noise session torn down while routing its first frames')
+            return
+        }
         this.resumeHandshakeFailures = 0
         this.pqFallbackActive = false
         this.lastServerStaticKey = session.getServerStaticKey()

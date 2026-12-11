@@ -74,8 +74,9 @@ export interface WaCommsState {
 }
 
 /**
- * Post-Quantum Noise policy. `enable` runs classic Noise on the attempt after a failed
- * post-quantum handshake; `enforce` never downgrades.
+ * Post-Quantum Noise policy. `enable` runs classic Noise after a failed post-quantum handshake until
+ * a connection succeeds, then tries post-quantum again; `enforce` never runs classic Noise and fails
+ * when ML-KEM-512 is unavailable (Node >= 24.7).
  */
 export type WaNoisePqMode = 'enable' | 'enforce'
 

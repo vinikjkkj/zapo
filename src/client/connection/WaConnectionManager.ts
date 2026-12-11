@@ -353,8 +353,8 @@ export class WaConnectionManager {
         this.pendingComms = comms
 
         this.mediaConnCache = null
-        comms.startComms(async (frame) => frameHandler(frame))
         try {
+            comms.startComms(async (frame) => frameHandler(frame))
             await comms.waitForConnection(commsConfig.connectTimeoutMs)
             this.assertLifecycleCurrent(lifecycleGeneration, 'start comms')
             if (this.pendingComms !== comms) {

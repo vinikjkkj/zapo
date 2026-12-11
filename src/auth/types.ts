@@ -133,8 +133,9 @@ export interface WaAuthClientOptions {
     readonly mobileTransport?: WaMobileTransportOptions
     /**
      * Opt-in post-quantum Noise (ML-KEM-512), applied to every connection (companion or mobile
-     * primary); the web client itself does not use it. `'enable'` falls back to classic Noise
-     * after a failed post-quantum handshake, `'enforce'` never downgrades. Off by default.
+     * primary); the web client itself does not use it. `'enable'` runs classic Noise after a failed
+     * post-quantum handshake until a connection succeeds, then tries post-quantum again; `'enforce'`
+     * never runs classic Noise and fails when ML-KEM-512 is unavailable (Node >= 24.7). Off by default.
      */
     readonly noisePq?: WaNoisePqMode
 }

@@ -52,6 +52,25 @@ test('success static_pq_key parser ignores a payload that is not base64', () => 
     assert.equal(reasons.length, 1)
 })
 
+test('success static_pq_key parser rejects padding characters inside the data', () => {
+    const encoded = bytesToBase64(syntheticKey(800))
+    const middle = encoded.length >> 1
+    const corrupted = [
+        encoded[0] + '=' + encoded.slice(2),
+        encoded.slice(0, middle) + '=' + encoded.slice(middle + 1),
+        '=' + encoded,
+        encoded.slice(0, -3) + '=' + encoded.slice(-2)
+    ]
+
+    for (const value of corrupted) {
+        const reasons: string[] = []
+        const parsed = parseSuccessStaticPqKey(value, (reason) => reasons.push(reason))
+
+        assert.equal(parsed, undefined)
+        assert.deepEqual(reasons, ['not base64'])
+    }
+})
+
 test('success static_pq_key parser leaves an absent attribute alone', () => {
     const reasons: string[] = []
     assert.equal(
