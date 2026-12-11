@@ -97,6 +97,9 @@ export class FakePeer {
             readonly type: 'pkmsg' | 'msg'
             readonly ciphertext: Uint8Array
             readonly asStatus: boolean
+            readonly from: string
+            readonly participant: string | undefined
+            readonly stanzaType: string
         }
     >()
     private readonly senderKeysByGroup = new Map<string, FakeSenderKey>()
@@ -147,6 +150,8 @@ export class FakePeer {
 
         const enc: FakeEncChild = { type, ciphertext: finalCiphertext }
         const id = options.id ?? this.nextId()
+        const from = options.from ?? this.jid
+        const stanzaType = options.type ?? 'text'
         if (this.replayCacheEnabled) {
             // Stash the plaintext so the bench / a test can replay this
             // exact payload later in response to an incoming retry
@@ -160,14 +165,17 @@ export class FakePeer {
             this.sentEncryptedById.set(id, {
                 type,
                 ciphertext,
-                asStatus: options.asStatus === true
+                asStatus: options.asStatus === true,
+                from,
+                participant: options.participant,
+                stanzaType
             })
         }
         const stanza = (options.asStatus ? buildStatus : buildMessage)({
             id,
-            from: options.from ?? this.jid,
+            from,
             t: options.t,
-            type: options.type ?? 'text',
+            type: stanzaType,
             notify: this.displayName,
             participant: options.participant,
             enc: [enc]
@@ -204,9 +212,10 @@ export class FakePeer {
             const id = options.resendId ?? originalMsgId
             const stanza = (stored.asStatus ? buildStatus : buildMessage)({
                 id,
-                from: this.jid,
-                type: 'text',
+                from: stored.from,
+                type: stored.stanzaType,
                 notify: this.displayName,
+                participant: stored.participant,
                 enc: [enc]
             })
             await this.deps.pushStanza(stanza)

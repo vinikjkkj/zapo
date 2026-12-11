@@ -193,8 +193,9 @@ test('fake peer replays a sent status as <status/>, not as <message/>', async ()
             client,
             (event) => event.message?.conversation === statusText
         )
+        messagePromise.catch(() => undefined)
         const retryPromise = server.expectStanza(
-            { tag: 'receipt', to: peerJid },
+            { tag: 'receipt', to: 'status@broadcast' },
             { timeoutMs: 5_000 }
         )
 
@@ -203,6 +204,8 @@ test('fake peer replays a sent status as <status/>, not as <message/>', async ()
             {
                 id: 'status-replay-1',
                 asStatus: true,
+                from: 'status@broadcast',
+                participant: peerJid,
                 tamperCiphertext: (bytes) => {
                     const tampered = new Uint8Array(bytes)
                     tampered[tampered.byteLength - 1] ^= 0xff
@@ -217,6 +220,9 @@ test('fake peer replays a sent status as <status/>, not as <message/>', async ()
         const event = await messagePromise
         assert.equal(event.rawNode.tag, 'status')
         assert.equal(event.key.id, 'status-replay-1')
+        assert.equal(event.key.remoteJid, 'status@broadcast')
+        assert.equal(event.key.isBroadcast, true)
+        assert.equal(event.key.participant, peerJid)
     } finally {
         await client.disconnect().catch(() => undefined)
         await server.stop()
