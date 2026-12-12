@@ -39,6 +39,7 @@ import { WaOfflineResumeCoordinator } from '@client/coordinators/WaOfflineResume
 import { WaPassiveTasksCoordinator } from '@client/coordinators/WaPassiveTasksCoordinator'
 import {
     createPresenceCoordinator,
+    type WaOwnPresenceCoordinator,
     type WaPresenceCoordinator
 } from '@client/coordinators/WaPresenceCoordinator'
 import {
@@ -113,7 +114,6 @@ import {
     parseSignalAddressFromJid,
     toUserJid
 } from '@protocol/jid'
-import { WA_PRESENCE_TYPES } from '@protocol/presence'
 import type { WaConnectionCode, WaConnectionOpenReason, WaDisconnectReason } from '@protocol/stream'
 import { createOutboundRetryTracker } from '@retry/tracker'
 import type { WaRetryDecryptFailureContext } from '@retry/types'
@@ -130,7 +130,6 @@ import { SignalProtocol } from '@signal/session/SignalProtocol'
 import type { WaStoredContactRecord } from '@store/contracts/contact.store'
 import { WaKeepAlive } from '@transport/keepalive/WaKeepAlive'
 import { buildAckNode } from '@transport/node/builders/global'
-import { buildPresenceNode } from '@transport/node/builders/presence'
 import { findNodeChild, getFirstNodeChild } from '@transport/node/helpers'
 import { createUsyncSidGenerator } from '@transport/node/usync'
 import { WaNodeOrchestrator } from '@transport/node/WaNodeOrchestrator'
@@ -432,7 +431,7 @@ function createPassiveTasksRuntime(input: {
     readonly getCurrentCredentials: () => ReturnType<WaAuthClient['getCurrentCredentials']>
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly offlineResume: WaOfflineResumeCoordinator
-    readonly markOnlineOnConnect: boolean
+    readonly presenceCoordinator: WaOwnPresenceCoordinator
 }): ConstructorParameters<typeof WaPassiveTasksCoordinator>[0]['runtime'] {
     const {
         queryWithContext,
@@ -442,7 +441,7 @@ function createPassiveTasksRuntime(input: {
         getCurrentCredentials,
         abPropsCoordinator,
         offlineResume,
-        markOnlineOnConnect
+        presenceCoordinator
     } = input
 
     return {
@@ -458,14 +457,7 @@ function createPassiveTasksRuntime(input: {
         waitForAbPropsSync: () => abPropsCoordinator.waitForSync(),
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
         waitForOfflineDeliveryEnd: () => offlineResume.waitForCompletion(),
-        sendInitialPresence: async () => {
-            const credentials = getCurrentCredentials()
-            const name = credentials?.meDisplayName ?? undefined
-            const node = markOnlineOnConnect
-                ? buildPresenceNode({ name })
-                : buildPresenceNode({ type: WA_PRESENCE_TYPES.UNAVAILABLE, name })
-            await nodeOrchestrator.sendNode(node, false)
-        }
+        sendInitialPresence: () => presenceCoordinator.sendInitial()
     }
 }
 
@@ -830,6 +822,7 @@ export function buildWaClientDependencies(input: {
     })
 
     const presenceCoordinator = createPresenceCoordinator({
+        markOnlineOnConnect: options.markOnlineOnConnect ?? false,
         sendNode: (node) => nodeOrchestrator.sendNode(node, false),
         getCurrentCredentials,
         resolvePrivacyTokenNode: (jid) => trustedContactToken.resolveReceiverTokenNode(jid)
@@ -939,15 +932,16 @@ export function buildWaClientDependencies(input: {
     })
 
     // Persists a pushName change and re-broadcasts presence carrying it (how the
-    // name reaches peers on primary connections). No-op when unchanged, which
-    // also collapses the app-state echo of our own SettingPushName write.
+    // name reaches peers on primary connections), keeping the announced
+    // availability. No-op when unchanged, which also collapses the app-state
+    // echo of our own SettingPushName write.
     const applyOwnPushName = async (name: string): Promise<void> => {
         if (getCurrentCredentials()?.meDisplayName === name) {
             return
         }
         await authClient.persistSuccessAttributes({ meDisplayName: name })
         if (connectionManager?.isConnected()) {
-            await presenceCoordinator.send()
+            await presenceCoordinator.sendPushNameUpdate()
         }
     }
 
@@ -1509,7 +1503,7 @@ export function buildWaClientDependencies(input: {
             getCurrentCredentials,
             abPropsCoordinator,
             offlineResume,
-            markOnlineOnConnect: options.markOnlineOnConnect ?? false
+            presenceCoordinator
         }),
         mobilePrimary: isMobilePrimary,
         appStateSync,
