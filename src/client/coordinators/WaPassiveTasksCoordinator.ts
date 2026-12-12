@@ -7,7 +7,8 @@ import {
     SIGNAL_PQ_DEFAULT_MAX_KEYS_ON_SERVER,
     SIGNAL_SIGNED_PREKEY_ROTATION_INTERVAL_MS,
     SIGNAL_SIGNED_PREKEY_SERVER_ERROR_BACKOFF_MS,
-    SIGNAL_UPLOAD_PREKEYS_COUNT
+    SIGNAL_UPLOAD_PREKEYS_COUNT,
+    signalPqUploadRetryDelayMs
 } from '@signal/api/constants'
 import {
     buildKyberPreKeyAddIq,
@@ -32,6 +33,7 @@ import {
 import type { WaSignalStore } from '@store/contracts/signal.store'
 import { buildPassiveModeIqNode } from '@transport/node/builders/passive'
 import type { BinaryNode } from '@transport/types'
+import { uint8Equal } from '@util/bytes'
 import { toError } from '@util/primitives'
 
 type WaPassiveTasksRuntime = {
@@ -57,6 +59,25 @@ type WaPassiveTasksRuntime = {
     readonly sendInitialPresence: () => Promise<void>
 }
 
+/**
+ * How the server took a post-quantum upload. Only `refused` (a 4xx) is final:
+ * `server_error` and `unknown` (no reply) are sent again with the same keys,
+ * and after an `unknown` the server may already hold them.
+ */
+type PqUploadOutcome = 'accepted' | 'refused' | 'server_error' | 'unknown'
+
+/** A SET that has no final answer yet; every retry sends these same keys. */
+interface PendingPqSet {
+    readonly identityPubKey: Uint8Array
+    readonly startId: number
+    readonly batchSize: number
+    readonly maxOnServer: number
+    readonly keys: readonly KyberPreKeyRecord[]
+    readonly lastResort: KyberPreKeyRecord
+    attempts: number
+    mayBeOnServer: boolean
+}
+
 export class WaPassiveTasksCoordinator {
     private readonly logger: Logger
     private readonly signalStore: WaSignalStore
@@ -75,6 +96,11 @@ export class WaPassiveTasksCoordinator {
     private pqReplenishPromise: Promise<void> | null
     /** Bumped by every accepted SET; a pool fill belongs to the value it started under. */
     private pqSetGeneration: number
+    private readonly pqUploadRetryDelayMs: (attempt: number) => number
+    private pendingPqSet: PendingPqSet | null
+    private pqReplenishRetrying: boolean
+    /** Cancels every post-quantum retry still waiting for its backoff. */
+    private pqRetryAbort: AbortController
 
     public constructor(options: {
         readonly logger: Logger
@@ -84,6 +110,7 @@ export class WaPassiveTasksCoordinator {
         readonly signalRotateKey: SignalRotateKeyApi
         readonly signedPreKeyRotationIntervalMs?: number
         readonly signedPreKeyServerErrorBackoffMs?: number
+        readonly pqUploadRetryDelayMs?: (attempt: number) => number
         readonly runtime: WaPassiveTasksRuntime
         /**
          * Resolved when passive tasks run (post-connect, after credentials
@@ -111,6 +138,10 @@ export class WaPassiveTasksCoordinator {
         this.pqUploadPromise = null
         this.pqReplenishPromise = null
         this.pqSetGeneration = 0
+        this.pqUploadRetryDelayMs = options.pqUploadRetryDelayMs ?? signalPqUploadRetryDelayMs
+        this.pendingPqSet = null
+        this.pqReplenishRetrying = false
+        this.pqRetryAbort = new AbortController()
         this.preKeyUploadTail = Promise.resolve()
     }
 
@@ -155,7 +186,10 @@ export class WaPassiveTasksCoordinator {
         await this.uploadPqPreKeys()
     }
 
+    /** Called on disconnect. A pending post-quantum SET is kept and sent again on the next connect. */
     public resetInFlightState(): void {
+        this.pqRetryAbort.abort()
+        this.pqRetryAbort = new AbortController()
         if (!this.passiveTasksPromise) {
             return
         }
@@ -376,6 +410,7 @@ export class WaPassiveTasksCoordinator {
      * Never throws: a post-quantum failure must not block the classic prekey path.
      */
     private async runPqUpload(pqStore: WaPqPreKeyStore): Promise<void> {
+        const { signal } = this.pqRetryAbort
         try {
             if (await pqStore.getPqMigrated()) {
                 this.logger.trace('pq prekey upload skipped: already migrated')
@@ -386,53 +421,113 @@ export class WaPassiveTasksCoordinator {
                 this.logger.warn('pq prekey upload skipped: registration info is missing')
                 return
             }
-            const identityPrivKey = localKeyBundle.registrationInfo.identityKeyPair.privKey
-            const batchSize = Math.max(1, this.runtime.getAbPropNumber('pq_batch_upload_size'))
-            const maxOnServer = this.resolvePqMaxKeysOnServer()
-            const startId = await pqStore.reserveKyberPreKeyIds(maxOnServer + 1)
-            const firstCount = Math.min(batchSize, maxOnServer)
-            const lastResort = await generateKyberPreKey(
-                (startId + maxOnServer) % SIGNAL_KYBER_PREKEY_ID_BORDER,
-                identityPrivKey,
-                true
+            const { identityKeyPair } = localKeyBundle.registrationInfo
+            const set =
+                this.pendingPqSet &&
+                uint8Equal(this.pendingPqSet.identityPubKey, identityKeyPair.pubKey)
+                    ? this.pendingPqSet
+                    : await this.createPqSet(pqStore, identityKeyPair)
+            this.pendingPqSet = set
+            const { keys, lastResort, startId, batchSize, maxOnServer } = set
+            const outcome = await this.sendPqUpload(
+                'prekeys.upload.pq',
+                buildKyberPreKeySetIq(keys, lastResort),
+                keys.length
             )
-            const keys = await this.generateKyberPreKeys(startId, firstCount, identityPrivKey)
-            const stored = [lastResort, ...keys]
-            await pqStore.putKyberPreKeys(stored)
-            let accepted: boolean
-            try {
-                accepted = await this.sendPqUpload(
-                    'prekeys.upload.pq',
-                    buildKyberPreKeySetIq(keys, lastResort),
-                    keys.length
-                )
-            } catch (error) {
-                this.logger.warn('pq prekey upload outcome unknown, keeping the stored keys', {
-                    message: toError(error).message
-                })
+            if (outcome === 'server_error' || outcome === 'unknown') {
+                set.mayBeOnServer ||= outcome === 'unknown'
+                set.attempts += 1
+                void this.retryPqSetLater(set, signal)
                 return
             }
-            if (!accepted) {
-                await this.removeKyberPreKeysQuietly(pqStore, stored)
+            this.pendingPqSet = null
+            if (outcome === 'refused') {
+                if (!set.mayBeOnServer) {
+                    await this.removeKyberPreKeysQuietly(pqStore, [lastResort, ...keys])
+                }
                 return
             }
             await pqStore.setPqMigrated(true)
             this.pqSetGeneration += 1
             this.logger.info('uploaded pq prekeys to server', { count: keys.length })
-            const remaining = maxOnServer - firstCount
+            const remaining = maxOnServer - keys.length
             if (remaining > 0) {
                 void this.addPqPreKeysInBatches(
                     pqStore,
                     this.pqSetGeneration,
-                    (startId + firstCount) % SIGNAL_KYBER_PREKEY_ID_BORDER,
+                    (startId + keys.length) % SIGNAL_KYBER_PREKEY_ID_BORDER,
                     batchSize,
                     remaining,
-                    identityPrivKey
+                    identityKeyPair.privKey
                 )
             }
         } catch (error) {
             this.logger.warn('pq prekey upload errored', { message: toError(error).message })
         }
+    }
+
+    private async createPqSet(
+        pqStore: WaPqPreKeyStore,
+        identityKeyPair: { readonly pubKey: Uint8Array; readonly privKey: Uint8Array }
+    ): Promise<PendingPqSet> {
+        const batchSize = Math.max(1, this.runtime.getAbPropNumber('pq_batch_upload_size'))
+        const maxOnServer = this.resolvePqMaxKeysOnServer()
+        const startId = await pqStore.reserveKyberPreKeyIds(maxOnServer + 1)
+        const lastResort = await generateKyberPreKey(
+            (startId + maxOnServer) % SIGNAL_KYBER_PREKEY_ID_BORDER,
+            identityKeyPair.privKey,
+            true
+        )
+        const keys = await this.generateKyberPreKeys(
+            startId,
+            Math.min(batchSize, maxOnServer),
+            identityKeyPair.privKey
+        )
+        await pqStore.putKyberPreKeys([lastResort, ...keys])
+        return {
+            identityPubKey: identityKeyPair.pubKey,
+            startId,
+            batchSize,
+            maxOnServer,
+            keys,
+            lastResort,
+            attempts: 0,
+            mayBeOnServer: false
+        }
+    }
+
+    /**
+     * Waits outside the exclusive queue, so a classic upload never sits behind the backoff. Does
+     * nothing when something else sent the SET again meanwhile: that attempt scheduled its own.
+     */
+    private async retryPqSetLater(set: PendingPqSet, signal: AbortSignal): Promise<void> {
+        const { attempts } = set
+        if (
+            (await this.waitForPqRetry(attempts - 1, signal)) &&
+            this.pendingPqSet === set &&
+            set.attempts === attempts
+        ) {
+            await this.uploadPqPreKeys()
+        }
+    }
+
+    /** Resolves `true` once the backoff is over, `false` when a disconnect cancels it. */
+    private waitForPqRetry(attempt: number, signal: AbortSignal): Promise<boolean> {
+        if (signal.aborted) {
+            return Promise.resolve(false)
+        }
+        return new Promise((resolve) => {
+            const onAbort = (): void => {
+                clearTimeout(timer)
+                resolve(false)
+            }
+            const timer = setTimeout(() => {
+                signal.removeEventListener('abort', onAbort)
+                resolve(true)
+            }, this.pqUploadRetryDelayMs(attempt))
+            timer.unref?.()
+            signal.addEventListener('abort', onAbort, { once: true })
+        })
     }
 
     /**
@@ -447,6 +542,7 @@ export class WaPassiveTasksCoordinator {
         total: number,
         identityPrivKey: Uint8Array
     ): Promise<void> {
+        const { signal } = this.pqRetryAbort
         try {
             await this.runtime.waitForOfflineDeliveryEnd()
             let added = 0
@@ -460,12 +556,17 @@ export class WaPassiveTasksCoordinator {
                     count,
                     identityPrivKey
                 )
-                const uploaded = await this.runPreKeyUploadExclusive(async () =>
-                    generation === this.pqSetGeneration && (await pqStore.getPqMigrated())
-                        ? this.addStoredPqPreKeys(pqStore, keys)
-                        : false
-                )
-                if (!uploaded) {
+                const outcome = await this.runPreKeyUploadExclusive(async () => {
+                    if (!(await this.isPqPoolCurrent(pqStore, generation))) {
+                        return null
+                    }
+                    await pqStore.putKyberPreKeys(keys)
+                    return this.sendPqAdd(keys)
+                })
+                if (
+                    outcome === null ||
+                    !(await this.settlePqAdd(pqStore, keys, generation, outcome, signal))
+                ) {
                     break
                 }
                 added += keys.length
@@ -485,10 +586,14 @@ export class WaPassiveTasksCoordinator {
         }
     }
 
-    /** One batch for a post-quantum low-pool notification; a no-op before the first upload. */
+    /**
+     * One batch for a post-quantum low-pool notification; a no-op before the first upload and
+     * while an earlier batch is still being retried. Resolves after the first attempt, so the
+     * notification handler never waits for the backoff.
+     */
     private replenishPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
+        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqReplenishRetrying) {
             return Promise.resolve()
         }
         this.pqReplenishPromise ??= this.runPreKeyUploadExclusive(() =>
@@ -500,6 +605,7 @@ export class WaPassiveTasksCoordinator {
     }
 
     private async runPqReplenish(pqStore: WaPqPreKeyStore): Promise<void> {
+        const { signal } = this.pqRetryAbort
         try {
             if (!(await pqStore.getPqMigrated())) {
                 this.logger.debug('pq prekey replenish skipped: not migrated')
@@ -516,56 +622,100 @@ export class WaPassiveTasksCoordinator {
                 batchSize,
                 localKeyBundle.registrationInfo.identityKeyPair.privKey
             )
-            await this.addStoredPqPreKeys(pqStore, keys)
+            await pqStore.putKyberPreKeys(keys)
+            const outcome = await this.sendPqAdd(keys)
+            const settled = this.settlePqAdd(pqStore, keys, this.pqSetGeneration, outcome, signal)
+            if (outcome === 'accepted' || outcome === 'refused') {
+                await settled
+                return
+            }
+            this.pqReplenishRetrying = true
+            void settled
+                .catch((error) => {
+                    this.logger.warn('pq prekey replenish retry errored', {
+                        message: toError(error).message
+                    })
+                })
+                .finally(() => {
+                    this.pqReplenishRetrying = false
+                })
         } catch (error) {
             this.logger.warn('pq prekey replenish errored', { message: toError(error).message })
         }
     }
 
-    /** Stores `keys`, uploads them with an ADD, and rolls the store back when the server refuses. */
-    private async addStoredPqPreKeys(
-        pqStore: WaPqPreKeyStore,
-        keys: readonly KyberPreKeyRecord[]
-    ): Promise<boolean> {
-        await pqStore.putKyberPreKeys(keys)
-        try {
-            const accepted = await this.sendPqUpload(
-                'prekeys.add.pq',
-                buildKyberPreKeyAddIq(keys),
-                keys.length
-            )
-            if (!accepted) {
-                await this.removeKyberPreKeysQuietly(pqStore, keys)
-            }
-            return accepted
-        } catch (error) {
-            this.logger.warn('pq prekey add outcome unknown, keeping the stored keys', {
-                message: toError(error).message
-            })
-            return false
-        }
+    /** Whether the keys of `generation` are still the ones the server holds. */
+    private async isPqPoolCurrent(pqStore: WaPqPreKeyStore, generation: number): Promise<boolean> {
+        return generation === this.pqSetGeneration && (await pqStore.getPqMigrated())
     }
 
-    /** `true` on an accepted IQ, `false` on a refusal; a transport failure throws. */
-    private async sendPqUpload(context: string, node: BinaryNode, count: number): Promise<boolean> {
-        const response = await this.runtime.queryWithContext(
-            context,
-            node,
-            WA_DEFAULTS.IQ_TIMEOUT_MS,
-            { count },
-            this.mobilePrimary() ? { useSystemId: true } : undefined
-        )
-        if (response.attrs.type === WA_IQ_TYPES.RESULT) {
-            return true
+    private sendPqAdd(keys: readonly KyberPreKeyRecord[]): Promise<PqUploadOutcome> {
+        return this.sendPqUpload('prekeys.add.pq', buildKyberPreKeyAddIq(keys), keys.length)
+    }
+
+    /**
+     * Takes an ADD from its first outcome to a final one, sending the same keys again after each
+     * backoff, and resolves to whether the server accepted them. Stored keys are rolled back on a
+     * refusal unless an earlier attempt went unanswered, since the server may hold them.
+     */
+    private async settlePqAdd(
+        pqStore: WaPqPreKeyStore,
+        keys: readonly KyberPreKeyRecord[],
+        generation: number,
+        firstOutcome: PqUploadOutcome,
+        signal: AbortSignal
+    ): Promise<boolean> {
+        let outcome: PqUploadOutcome | null = firstOutcome
+        let mayBeOnServer = false
+        for (let attempt = 0; outcome === 'server_error' || outcome === 'unknown'; attempt += 1) {
+            mayBeOnServer ||= outcome === 'unknown'
+            if (!(await this.waitForPqRetry(attempt, signal))) {
+                return false
+            }
+            outcome = await this.runPreKeyUploadExclusive(async () =>
+                (await this.isPqPoolCurrent(pqStore, generation)) ? this.sendPqAdd(keys) : null
+            )
         }
-        const failure = parsePreKeyUploadFailure(response)
-        this.logger.warn('pq prekey upload refused', {
+        if (outcome === 'refused' && !mayBeOnServer) {
+            await this.removeKyberPreKeysQuietly(pqStore, keys)
+        }
+        return outcome === 'accepted'
+    }
+
+    private async sendPqUpload(
+        context: string,
+        node: BinaryNode,
+        count: number
+    ): Promise<PqUploadOutcome> {
+        let response: BinaryNode
+        try {
+            response = await this.runtime.queryWithContext(
+                context,
+                node,
+                WA_DEFAULTS.IQ_TIMEOUT_MS,
+                { count },
+                this.mobilePrimary() ? { useSystemId: true } : undefined
+            )
+        } catch (error) {
+            this.logger.warn('pq prekey upload outcome unknown, keeping the stored keys', {
+                context,
+                count,
+                message: toError(error).message
+            })
+            return 'unknown'
+        }
+        if (response.attrs.type === WA_IQ_TYPES.RESULT) {
+            return 'accepted'
+        }
+        const { errorCode, errorText } = parsePreKeyUploadFailure(response)
+        const refused = errorCode !== undefined && errorCode >= 400 && errorCode < 500
+        this.logger.warn(refused ? 'pq prekey upload refused' : 'pq prekey upload server error', {
             context,
             count,
-            errorCode: failure.errorCode,
-            errorText: failure.errorText
+            errorCode,
+            errorText
         })
-        return false
+        return refused ? 'refused' : 'server_error'
     }
 
     private async generateKyberPreKeys(
