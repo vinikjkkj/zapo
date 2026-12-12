@@ -396,14 +396,16 @@ test('a replacement reports changed chats and survives a throwing listener', asy
 
 test('reads wait for a replacement to finish', async () => {
     const contacts = new WaContactMemoryStore()
-    let rebuilding = false
+    let lookups = 0
+    let holdAt = 0
     let started: () => void = () => undefined
     const reached = new Promise<void>((resolve) => (started = resolve))
     let release: () => void = () => undefined
     const held = new Promise<void>((resolve) => (release = resolve))
     const lookup = contacts.getByJid.bind(contacts)
     contacts.getByJid = async (jid) => {
-        if (rebuilding) {
+        // The first lookup reads the old view. The second runs once it is emptied.
+        if (++lookups === holdAt) {
             started()
             await held
         }
@@ -423,7 +425,7 @@ test('reads wait for a replacement to finish', async () => {
         { contacts }
     )
     await chat.sync()
-    rebuilding = true
+    holdAt = lookups + 2
     const second = chat.sync()
     await reached
     const agents = chat.getAgents()
