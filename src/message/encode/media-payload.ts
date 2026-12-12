@@ -100,3 +100,91 @@ export function resolveMediaPayload(
     if (msg.messageHistoryBundle) return buildPayload('group-history', msg.messageHistoryBundle)
     return null
 }
+
+/**
+ * Plaintext (unencrypted) media metadata pulled out of a message, as carried
+ * by newsletter/channel posts: the blob sits on the media CDN exactly as
+ * uploaded, with no `mediaKey` and no encrypted twin. Binary fields are raw
+ * `Uint8Array`s exactly as the protobuf message carried them.
+ */
+export interface WaResolvedPlaintextMediaPayload {
+    /** Media kind: image, video, gif, audio, ptt, document, sticker, or ptv. */
+    readonly mediaType: MediaCryptoType
+    /** Server-relative path of the plaintext blob on the media CDN, when present. */
+    readonly directPath?: string
+    /** Absolute CDN URL of the plaintext blob, when present. */
+    readonly url?: string
+    /** SHA-256 of the plaintext file, when the message carried it. */
+    readonly fileSha256?: Uint8Array
+    /** Declared MIME type, when present. */
+    readonly mimetype?: string
+    /** Declared plaintext length in bytes, when present. */
+    readonly fileLength?: number
+}
+
+interface PlaintextMediaProtoFields extends DownloadableMediaProtoFields {
+    readonly url?: string | null
+}
+
+function buildPlaintextPayload(
+    mediaType: MediaCryptoType,
+    fields: PlaintextMediaProtoFields
+): WaResolvedPlaintextMediaPayload | null {
+    if (fields.mediaKey) {
+        return null
+    }
+    if (!fields.directPath && !fields.url) {
+        return null
+    }
+    const fileSha256 = fields.fileSha256 instanceof Uint8Array ? fields.fileSha256 : undefined
+    return {
+        mediaType,
+        directPath: fields.directPath ?? undefined,
+        url: fields.url ?? undefined,
+        fileSha256,
+        mimetype: fields.mimetype ?? undefined,
+        fileLength: fields.fileLength ? longToNumber(fields.fileLength) : undefined
+    }
+}
+
+/**
+ * Extracts the plaintext media metadata from a message, unwrapping envelopes
+ * first. This is the newsletter/channel counterpart of
+ * {@link resolveMediaPayload}: channel media is stored unencrypted, so the
+ * proto carries `url`/`directPath`/`fileSha256` and no `mediaKey`.
+ *
+ * Returns `null` when `message` is absent, carries no media, carries a
+ * `mediaKey` (encrypted media belongs to {@link resolveMediaPayload}), or
+ * lacks both `directPath` and `url`. Supported kinds mirror
+ * {@link resolveMediaPayload} minus the group-history bundle, which is always
+ * encrypted.
+ *
+ * @example
+ * ```ts
+ * const payload = resolvePlaintextMediaPayload(event.message)
+ * if (payload) {
+ *     // payload.directPath, payload.url, payload.fileSha256, ...
+ * }
+ * ```
+ */
+export function resolvePlaintextMediaPayload(
+    message: Proto.IMessage | null | undefined
+): WaResolvedPlaintextMediaPayload | null {
+    if (!message) return null
+    const msg = unwrapMessage(message)
+
+    if (msg.imageMessage) return buildPlaintextPayload('image', msg.imageMessage)
+    if (msg.videoMessage) {
+        return buildPlaintextPayload(
+            msg.videoMessage.gifPlayback ? 'gif' : 'video',
+            msg.videoMessage
+        )
+    }
+    if (msg.audioMessage) {
+        return buildPlaintextPayload(msg.audioMessage.ptt ? 'ptt' : 'audio', msg.audioMessage)
+    }
+    if (msg.documentMessage) return buildPlaintextPayload('document', msg.documentMessage)
+    if (msg.stickerMessage) return buildPlaintextPayload('sticker', msg.stickerMessage)
+    if (msg.ptvMessage) return buildPlaintextPayload('ptv', msg.ptvMessage)
+    return null
+}
