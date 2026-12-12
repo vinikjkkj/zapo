@@ -504,6 +504,13 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
                 ALTER TABLE auth_credentials ADD COLUMN server_static_pq_key BLOB;
             `)
         }
+    },
+    {
+        id: '0023_appstate_assignments',
+        domain: 'appState',
+        up: (db) => {
+            db.exec('ALTER TABLE appstate_collection_versions ADD COLUMN assignment_data TEXT;')
+        }
     }
 ]
 

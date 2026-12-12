@@ -113,6 +113,9 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
                             prefix.length
                         ) as AppStateCollectionName
                         collections[collection] = {
+                            ...(record.assignmentData
+                                ? { assignmentData: record.assignmentData }
+                                : {}),
                             version: Number(record.version),
                             hash: hashBytes,
                             indexValueMap: {}
@@ -438,6 +441,7 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
 
         return {
             initialized: true,
+            ...(data.assignmentData ? { assignmentData: data.assignmentData } : {}),
             version: Number(data.version),
             hash: hashBytes,
             indexValueMap
@@ -488,7 +492,8 @@ export class WaAppStateRedisStore extends BaseRedisStore implements WaAppStateSt
             const colHashKey = this.k('appstate:col', this.sessionId, update.collection, 'hash')
             const multi = this.redis.multi()
             multi.hset(colKey, {
-                version: String(update.version)
+                version: String(update.version),
+                assignmentData: update.assignmentData ?? ''
             })
             multi.set(colHashKey, toRedisBuffer(update.hash))
 

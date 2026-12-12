@@ -74,7 +74,7 @@ import {
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import type {
-    WaClientEventMap,
+    WaClientEventsWithAssignments as WaClientEventMap,
     WaClientOptions,
     WaIncomingDecryptedPayloadEvent,
     WaIncomingMessageEvent,
@@ -959,6 +959,12 @@ export function buildWaClientDependencies(input: {
         isConnected: () => connectionManager?.isConnected() ?? false,
         serverClock,
         emitSnapshotMutations: options.chatEvents?.emitSnapshotMutations === true,
+        assignments: sessionStore.appState.assignments,
+        loadAssignmentState: () => sessionStore.appState.getCollectionState('regular'),
+        contacts: sessionStore.contacts,
+        getAccount: getCurrentCredentials,
+        emitAgent: (event) => runtime.emitEvent('agent_update', event),
+        emitAssignment: (event) => runtime.emitEvent('chat_assignment_update', event),
         emitMutation: (event) => runtime.emitEvent('mutation', event),
         emitMutationSend: (event) => runtime.emitEvent('mutation_send', event),
         nctSaltSink: (salt) => trustedContactToken.handleNctSaltSync(salt),

@@ -4,6 +4,7 @@ import test from 'node:test'
 import { APP_STATE_EMPTY_LT_HASH } from '@appstate/constants'
 import { WaAppStateCrypto } from '@appstate/crypto/WaAppStateCrypto'
 import { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
+import type { WaAppStateSyncResult } from '@appstate/types'
 import { keyEpoch } from '@appstate/utils'
 import { createNoopLogger, type Logger } from '@infra/log/types'
 import { type Proto, proto } from '@proto'
@@ -629,4 +630,431 @@ test('appstate sync tolerates a poisoned snapshot MAC and persists partial state
     assert.equal(persisted.version, version)
     assert.equal(persisted.initialized, true)
     assert.equal(persisted.indexValueMap.size, 1)
+})
+
+test('regular bootstrap retains the authenticated agent snapshot across the assignment upload ACK', async () => {
+    const store = new WaAppStateMemoryStore()
+    const key = {
+        keyId: new Uint8Array(6).fill(1),
+        keyData: new Uint8Array(32).fill(2),
+        timestamp: 1
+    }
+    await store.upsertSyncKeys([key])
+    const crypto = new WaAppStateCrypto()
+    const operation = proto.SyncdMutation.SyncdOperation.SET
+    const index = JSON.stringify(['deviceAgent', 'a'])
+    const record = await crypto.encryptMutation({
+        ...key,
+        operation,
+        index,
+        value: { timestamp: 1, agentAction: { deviceId: 0 } },
+        version: 7
+    })
+    const hash = await crypto.ltHashAdd(APP_STATE_EMPTY_LT_HASH, [record.valueMac])
+    const snapshot = proto.SyncdSnapshot.encode({
+        version: { version: 1 },
+        keyId: { id: key.keyId },
+        records: [
+            {
+                index: { blob: record.indexMac },
+                value: { blob: record.valueBlob },
+                keyId: { id: key.keyId }
+            }
+        ],
+        mac: await crypto.generateSnapshotMac(key.keyData, hash, 1, 'regular')
+    }).finish()
+    const reference = proto.ExternalBlobReference.encode({ directPath: '/test/snapshot' }).finish()
+    let calls = 0
+    const client = new WaAppStateSyncClient({
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        logger: createNoopLogger(),
+        store,
+        query: async (node) => {
+            calls += 1
+            const sync = (node.content as readonly BinaryNode[])[0]
+            const collection = (sync.content as readonly BinaryNode[])[0]
+            if (calls === 2) {
+                const blob = (collection.content as readonly BinaryNode[])[0].content as Uint8Array
+                const patch = proto.SyncdPatch.decode(blob)
+                const change = patch.mutations?.[0]
+                assert.equal(change?.operation, operation)
+                const valueBlob = change?.record?.value?.blob
+                const indexMac = change?.record?.index?.blob
+                assert.ok(valueBlob && indexMac)
+                const decrypted = await crypto.decryptMutation({
+                    ...key,
+                    operation,
+                    indexMac,
+                    valueBlob
+                })
+                assert.equal(decrypted.index, JSON.stringify(['agentChatAssignment', 'chat@lid']))
+                assert.equal(decrypted.version, 7)
+                assert.equal(decrypted.value?.chatAssignment?.deviceAgentId, '')
+            }
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'collection',
+                                attrs: { name: 'regular', version: String(calls) },
+                                content:
+                                    calls === 1
+                                        ? [{ tag: 'snapshot', attrs: {}, content: reference }]
+                                        : []
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    })
+    const result = await client.sync({
+        collections: ['regular'],
+        pendingMutations: [
+            {
+                collection: 'regular',
+                operation: 'set',
+                index: JSON.stringify(['agentChatAssignment', 'chat@lid']),
+                value: { timestamp: 2, chatAssignment: { deviceAgentId: '' } },
+                timestamp: 2,
+                version: 7
+            }
+        ],
+        downloadExternalBlob: async () => snapshot
+    })
+    assert.equal(calls, 2)
+    assert.equal(result.collections[0].state, 'success')
+    assert.equal(result.collections[0].replaced, true)
+    assert.equal(result.collections[0].mutations?.[0].index, index)
+    assert.equal((await store.getCollectionState('regular')).version, 2)
+})
+
+test('an assignment queued during a read waits and uploads its own patch', async () => {
+    const store = new WaAppStateMemoryStore()
+    await store.upsertSyncKeys([
+        { keyId: new Uint8Array(6).fill(1), keyData: new Uint8Array(32).fill(2), timestamp: 1 }
+    ])
+    const uploads: boolean[] = []
+    const client = new WaAppStateSyncClient({
+        logger: createNoopLogger(),
+        store,
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        query: async (node) => {
+            const collection = (
+                (node.content as readonly BinaryNode[])[0].content as readonly BinaryNode[]
+            )[0]
+            const content = collection.content as readonly BinaryNode[] | undefined
+            uploads.push(content?.some((child) => child.tag === WA_NODE_TAGS.PATCH) ?? false)
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'collection',
+                                attrs: { name: 'regular', version: String(uploads.length - 1) }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    })
+    const read = client.sync({ collections: ['regular'] })
+    const write = client.sync({
+        collections: ['regular'],
+        pendingMutations: [
+            {
+                collection: 'regular',
+                operation: 'set',
+                index: JSON.stringify(['agentChatAssignment', 'chat@lid']),
+                value: { timestamp: 2, chatAssignment: { deviceAgentId: 'a' } },
+                timestamp: 2,
+                version: 7
+            }
+        ]
+    })
+    await Promise.all([read, write])
+    assert.deepEqual(uploads, [false, true])
+})
+
+test('recordless patch mutations are skipped before decoding', async () => {
+    const client = new WaAppStateSyncClient({
+        logger: createNoopLogger(),
+        store: new WaAppStateMemoryStore(),
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        query: async () => {
+            throw new Error('unexpected')
+        }
+    })
+    assert.deepEqual(
+        await client['decryptPatchMutations']('regular', { mutations: [{ operation: 0 }] }),
+        []
+    )
+})
+
+for (const failure of ['query', 'save', 'decode']) {
+    test(
+        'saved snapshot still reaches the consumer after a second page fails during ' + failure,
+        async () => {
+            const store = new WaAppStateMemoryStore()
+            const key = {
+                keyId: new Uint8Array(6).fill(1),
+                keyData: new Uint8Array(32).fill(2),
+                timestamp: 1
+            }
+            await store.upsertSyncKeys([key])
+            const crypto = new WaAppStateCrypto()
+            const operation = proto.SyncdMutation.SyncdOperation.SET
+            const index = JSON.stringify(['deviceAgent', 'a'])
+            const record = await crypto.encryptMutation({
+                ...key,
+                operation,
+                index,
+                value: { timestamp: 1, agentAction: { deviceId: 0 } },
+                version: 7
+            })
+            const hash = await crypto.ltHashAdd(APP_STATE_EMPTY_LT_HASH, [record.valueMac])
+            const snapshot = proto.SyncdSnapshot.encode({
+                version: { version: 1 },
+                keyId: { id: key.keyId },
+                records: [
+                    {
+                        index: { blob: record.indexMac },
+                        value: { blob: record.valueBlob },
+                        keyId: { id: key.keyId }
+                    }
+                ],
+                mac: await crypto.generateSnapshotMac(key.keyData, hash, 1, 'regular')
+            }).finish()
+            const reference = proto.ExternalBlobReference.encode({
+                directPath: '/test/snapshot'
+            }).finish()
+
+            let calls = 0
+            const persisted = store.setCollectionStates.bind(store)
+            store.setCollectionStates = async (updates) => {
+                if (calls > 1 && failure === 'save') throw new Error('save')
+                await persisted(updates)
+            }
+            const client = new WaAppStateSyncClient({
+                logger: createNoopLogger(),
+                store,
+                serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+                query: async () => {
+                    calls++
+                    if (calls > 1 && failure === 'query') throw new Error('query')
+                    return {
+                        tag: 'iq',
+                        attrs: { type: 'result' },
+                        content: [
+                            {
+                                tag: 'sync',
+                                attrs: {},
+                                content: [
+                                    {
+                                        tag: 'collection',
+                                        attrs: {
+                                            name: 'regular',
+                                            version: String(calls),
+                                            has_more_patches: String(calls === 1)
+                                        },
+                                        content: [
+                                            { tag: 'snapshot', attrs: {}, content: reference }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            })
+            let received: readonly string[] = []
+            const options = {
+                collections: ['regular'] as const,
+                downloadExternalBlob: async () =>
+                    calls > 1 && failure === 'decode' ? new Uint8Array([255]) : snapshot,
+                onPartialSync: async (result: WaAppStateSyncResult) => {
+                    received = result.collections[0].mutations?.map((m) => m.index) ?? []
+                }
+            }
+            if (failure === 'decode') {
+                const result = await client.sync(options)
+                received = result.collections[0].mutations?.map((m) => m.index) ?? []
+            } else await assert.rejects(client.sync(options), new RegExp(failure))
+            assert.equal((await store.getCollectionState('regular')).version, 1)
+            assert.deepEqual(received, [index])
+        }
+    )
+}
+
+test('a signed ordinary patch ignores a leading recordless REMOVE without shifting the SET', async () => {
+    const store = new WaAppStateMemoryStore()
+    const key = {
+        keyId: new Uint8Array(6).fill(2),
+        keyData: new Uint8Array(32).fill(3),
+        timestamp: 1
+    }
+    await store.upsertSyncKeys([key])
+    const crypto = new WaAppStateCrypto()
+    const index = JSON.stringify(['pin_v1', 'chat@lid'])
+    const record = await crypto.encryptMutation({
+        ...key,
+        operation: proto.SyncdMutation.SyncdOperation.SET,
+        index,
+        value: { timestamp: 1, pinAction: { pinned: true } },
+        version: 5
+    })
+    const hash = await crypto.ltHashAdd(APP_STATE_EMPTY_LT_HASH, [record.valueMac])
+    const collection = 'regular_low'
+    const snapshotMac = await crypto.generateSnapshotMac(key.keyData, hash, 1, collection)
+    const patchMac = await crypto.generatePatchMac(
+        key.keyData,
+        snapshotMac,
+        [record.valueMac],
+        1,
+        collection
+    )
+    const patch = proto.SyncdPatch.encode({
+        version: { version: 1 },
+        keyId: { id: key.keyId },
+        snapshotMac,
+        patchMac,
+        mutations: [
+            { operation: proto.SyncdMutation.SyncdOperation.REMOVE },
+            {
+                operation: proto.SyncdMutation.SyncdOperation.SET,
+                record: {
+                    keyId: { id: key.keyId },
+                    index: { blob: record.indexMac },
+                    value: { blob: record.valueBlob }
+                }
+            }
+        ]
+    }).finish()
+    let calls = 0
+    const client = new WaAppStateSyncClient({
+        logger: createNoopLogger(),
+        store,
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        query: async () => {
+            if (calls++) throw new Error('later page')
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'collection',
+                                attrs: { name: collection, version: '1', has_more_patches: 'true' },
+                                content: [
+                                    {
+                                        tag: 'patches',
+                                        attrs: {},
+                                        content: [{ tag: 'patch', attrs: {}, content: patch }]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    })
+    let saved: WaAppStateSyncResult | undefined
+    await assert.rejects(
+        client.sync({
+            collections: [collection],
+            onPartialSync: async (result) => {
+                saved = result
+            }
+        }),
+        /later page/
+    )
+    assert.equal((await store.getCollectionState(collection)).version, 1)
+    assert.equal(saved?.collections[0].mutations?.[0].operation, 'set')
+    assert.equal(saved?.collections[0].mutations?.[0].index, index)
+})
+
+test('assignment refresh requests a new snapshot and leaves the saved cursor on invalid MAC', async () => {
+    const store = new WaAppStateMemoryStore()
+    const key = {
+        keyId: new Uint8Array(6).fill(4),
+        keyData: new Uint8Array(32).fill(3),
+        timestamp: 1
+    }
+    await store.upsertSyncKeys([key])
+    await store.setCollectionStates([
+        {
+            collection: 'regular',
+            version: 5,
+            hash: APP_STATE_EMPTY_LT_HASH,
+            indexValueMap: new Map()
+        }
+    ])
+    let requests = 0
+    const client = new WaAppStateSyncClient({
+        logger: createNoopLogger(),
+        store,
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        query: async (node) => {
+            requests++
+            const sync = (node.content as readonly BinaryNode[])[0]
+            const request = (sync.content as readonly BinaryNode[])[0]
+            assert.equal(request.attrs.version, '0')
+            assert.equal(request.attrs.return_snapshot, 'true')
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: [
+                            {
+                                tag: 'collection',
+                                attrs: { name: 'regular', version: '6' },
+                                content: [
+                                    {
+                                        tag: 'snapshot',
+                                        attrs: {},
+                                        content: proto.ExternalBlobReference.encode({
+                                            directPath: '/test'
+                                        }).finish()
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    })
+    const bad = proto.SyncdSnapshot.encode({
+        keyId: { id: key.keyId },
+        version: { version: 6 },
+        records: [],
+        mac: new Uint8Array(32)
+    }).finish()
+    await assert.rejects(
+        client.sync({
+            collections: ['regular'],
+            refreshAssignments: true,
+            downloadExternalBlob: async () => bad
+        }),
+        /snapshot unavailable/
+    )
+    assert.equal(requests, 1)
+    assert.equal((await store.getCollectionState('regular')).version, 5)
 })

@@ -121,6 +121,30 @@ mutations, business profile, events catalog, store providers, the typed
 event map, and the architectural reasoning - read the guides at
 **[zapo.to](https://zapo.to/)**.
 
+## Business chat assignments
+
+WhatsApp must enable chat assignment for the Business account. After regular app state sync,
+use `await client.chat.getAgents()`, `await client.chat.getChatAssignment(chatJid)` and
+`await client.chat.getAssignedChats(agentId)`. The primary device uses the business display name.
+Soft-deleted agents remain in the list until removed.
+
+```ts
+client.on('agent_update', ({ agentId, agent }) => updateRoster(agentId, agent))
+client.on('chat_assignment_update', ({ chatJid, agentId }) => updateInbox(chatJid, agentId))
+await client.chat.assignChat(chatJid, agentId)
+await client.chat.unassignChat(chatJid)
+```
+
+An empty assignment is reported as `null`. An unknown agent stays pending until its record
+arrives. The contact store must know the PN and LID mapping for cross-address lookups.
+The built-in app-state providers save the bounded view with the regular cursor. Upgrade
+the provider together with core to restore assignments offline. Custom stores can persist
+the optional `assignmentData` field on collection updates and return it on reads.
+When a restored cursor lacks this field, concurrent lookups share one verified regular
+refresh on a connected linked device. The lookup rejects if verification is disabled,
+on mobile primary, or when a snapshot is unavailable. An unsuccessful refresh leaves
+the previous cursor in place. Snapshot events can remain disabled.
+
 ## Packages
 
 The core lives at the repo root (`zapo-js`). Optional packages live in

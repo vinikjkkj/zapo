@@ -33,6 +33,7 @@ import type {
 } from '@client/plugins/types'
 import type {
     WaClientEventMap,
+    WaClientEventsWithAssignments,
     WaClientOptions,
     WaIgnoreKey,
     WaIgnoreKeyPredicate,
@@ -207,6 +208,10 @@ class WaClientImpl extends EventEmitter {
 
     /** Strongly-typed `EventEmitter#on` over {@link WaClientEventMap}. */
     public on<K extends keyof WaClientEventMap>(event: K, listener: WaClientEventMap[K]): this
+    public on<K extends keyof WaClientEventsWithAssignments>(
+        event: K,
+        listener: WaClientEventsWithAssignments[K]
+    ): this
     public on(event: string | symbol, listener: (...args: unknown[]) => void): this
     public on(event: string | symbol, listener: (...args: unknown[]) => void): this {
         return super.on(event, listener)
@@ -214,6 +219,10 @@ class WaClientImpl extends EventEmitter {
 
     /** Strongly-typed `EventEmitter#once` over {@link WaClientEventMap}. */
     public once<K extends keyof WaClientEventMap>(event: K, listener: WaClientEventMap[K]): this
+    public once<K extends keyof WaClientEventsWithAssignments>(
+        event: K,
+        listener: WaClientEventsWithAssignments[K]
+    ): this
     public once(event: string | symbol, listener: (...args: unknown[]) => void): this
     public once(event: string | symbol, listener: (...args: unknown[]) => void): this {
         return super.once(event, listener)
@@ -221,6 +230,10 @@ class WaClientImpl extends EventEmitter {
 
     /** Strongly-typed `EventEmitter#off` over {@link WaClientEventMap}. */
     public off<K extends keyof WaClientEventMap>(event: K, listener: WaClientEventMap[K]): this
+    public off<K extends keyof WaClientEventsWithAssignments>(
+        event: K,
+        listener: WaClientEventsWithAssignments[K]
+    ): this
     public off(event: string | symbol, listener: (...args: unknown[]) => void): this
     public off(event: string | symbol, listener: (...args: unknown[]) => void): this {
         return super.off(event, listener)
@@ -230,6 +243,10 @@ class WaClientImpl extends EventEmitter {
     public emit<K extends keyof WaClientEventMap>(
         event: K,
         payload: Parameters<WaClientEventMap[K]>[0]
+    ): boolean
+    public emit<K extends keyof WaClientEventsWithAssignments>(
+        event: K,
+        payload: Parameters<WaClientEventsWithAssignments[K]>[0]
     ): boolean
     public emit(event: string | symbol, ...args: unknown[]): boolean
     public emit(event: string | symbol, ...args: unknown[]): boolean {
@@ -826,18 +843,39 @@ export interface WaClient<TPluginEvents = {}> extends WaClientImpl {
         event: K,
         listener: (WaClientEventMap & TPluginEvents)[K]
     ): this
+    on<K extends keyof (WaClientEventsWithAssignments & TPluginEvents)>(
+        event: K,
+        listener: (WaClientEventsWithAssignments & TPluginEvents)[K]
+    ): this
     once<K extends keyof (WaClientEventMap & TPluginEvents)>(
         event: K,
         listener: (WaClientEventMap & TPluginEvents)[K]
+    ): this
+    once<K extends keyof (WaClientEventsWithAssignments & TPluginEvents)>(
+        event: K,
+        listener: (WaClientEventsWithAssignments & TPluginEvents)[K]
     ): this
     off<K extends keyof (WaClientEventMap & TPluginEvents)>(
         event: K,
         listener: (WaClientEventMap & TPluginEvents)[K]
     ): this
+    off<K extends keyof (WaClientEventsWithAssignments & TPluginEvents)>(
+        event: K,
+        listener: (WaClientEventsWithAssignments & TPluginEvents)[K]
+    ): this
     emit<K extends keyof (WaClientEventMap & TPluginEvents)>(
         event: K,
         payload: Parameters<
             Extract<(WaClientEventMap & TPluginEvents)[K], (...args: never[]) => unknown>
+        >[0]
+    ): boolean
+    emit<K extends keyof (WaClientEventsWithAssignments & TPluginEvents)>(
+        event: K,
+        payload: Parameters<
+            Extract<
+                (WaClientEventsWithAssignments & TPluginEvents)[K],
+                (...args: never[]) => unknown
+            >
         >[0]
     ): boolean
 }

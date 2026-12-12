@@ -34,6 +34,8 @@ export type {
 export type {
     WaAppStateCollectionStateUpdate,
     WaAppStateCollectionStoreState,
+    WaChatAssignmentStore,
+    WaStoredAgent,
     WaAppStateStore
 } from '@store/contracts/appstate.store'
 export type { WaIdentityStore } from '@store/contracts/identity.store'

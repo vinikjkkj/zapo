@@ -320,10 +320,12 @@ describe('store-redis integration', { timeout: 60_000 }, () => {
         const collection = WA_APP_STATE_COLLECTIONS.REGULAR_LOW
         const hash = new Uint8Array([5, 6, 7])
         const indexValueMap = new Map<string, Uint8Array>([['aa11', new Uint8Array([4, 2])]])
+        const assignmentData = JSON.stringify({ agents: [], chats: [['peer@lid', '']] })
         await appState.setCollectionStates([
             {
                 collection,
                 version: 2,
+                assignmentData,
                 hash,
                 indexValueMap
             }
@@ -342,6 +344,13 @@ describe('store-redis integration', { timeout: 60_000 }, () => {
         assert.equal(states.length, 2)
         assert.equal(states[0].initialized, true)
         assert.equal(states[1].initialized, false)
+
+        assert.equal(state.assignmentData, assignmentData)
+        assert.equal(states[0].assignmentData, assignmentData)
+        assert.equal(
+            (await appState.exportData()).collections[collection]?.assignmentData,
+            assignmentData
+        )
 
         await appState.clear()
     })

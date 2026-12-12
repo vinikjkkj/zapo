@@ -19,10 +19,12 @@ import {
     type WaAppstateLegacyIndexArgs,
     type WaAppstateSchema
 } from '@appstate-spec'
+import { type ChatAssignmentOptions, ChatAssignments } from '@client/coordinators/chat-assignments'
 import { parseAppStateMutationEvent } from '@client/events/appstate-mutation'
 import type {
     WaAppStateMessageKey,
     WaAppStateMutationEvent,
+    WaBusinessAgent,
     WaClearChatOptions,
     WaDeleteChatOptions,
     WaDeleteMessageForMeOptions
@@ -290,8 +292,11 @@ function buildRemoveMutationFromSchema<S extends WaAppstateSchema>(input: {
     }
 }
 
-interface WaAppStateMutationCoordinatorOptions {
-    readonly logger: Logger
+interface WaAppStateMutationCoordinatorOptions extends ChatAssignmentOptions {
+    readonly loadAssignmentState?: () => Promise<{
+        readonly initialized: boolean
+        readonly assignmentData?: string
+    }>
     readonly messageStore: WaMessageStore
     readonly appStateSync: WaAppStateSyncClient
     readonly mediaTransfer: WaMediaTransferClient
@@ -355,6 +360,11 @@ export class WaAppStateMutationCoordinator {
     private readonly nctSaltSink?: (salt: Uint8Array | null) => Promise<void>
     private readonly contactSink?: (record: WaStoredContactRecord) => void
     private readonly pushNameSink?: (name: string) => void
+    private readonly assignments: ChatAssignments
+    private readonly loadAssignmentState?: WaAppStateMutationCoordinatorOptions['loadAssignmentState']
+    private assignmentLoad?: Promise<void>
+    private assignmentRefresh?: Promise<void>
+    private needsAssignmentSnapshot = false
     private readonly pendingMutations: Map<string, WaAppStateMutationInput>
     private flushPromise: Promise<void> | null
 
@@ -376,6 +386,8 @@ export class WaAppStateMutationCoordinator {
         this.nctSaltSink = options.nctSaltSink
         this.contactSink = options.contactSink
         this.pushNameSink = options.pushNameSink
+        this.assignments = new ChatAssignments(options)
+        this.loadAssignmentState = options.loadAssignmentState
         this.pendingMutations = new Map()
         this.flushPromise = null
     }
@@ -396,15 +408,59 @@ export class WaAppStateMutationCoordinator {
                   downloadExternalBlob: async (_collection, _kind, reference) =>
                       downloadExternalBlobReference(this.mediaTransfer, reference)
               }
-        const syncResult = await this.appStateSync.sync(syncOptions)
+        if (!options.collections || options.collections.includes('regular'))
+            await this.restoreAssignments()
+        let staged: ChatAssignments | undefined
+        let incomplete = this.needsAssignmentSnapshot
+        const syncResult = await this.appStateSync.sync({
+            ...syncOptions,
+            assignmentCheckpoint: async (page) => {
+                if (page.replaced) incomplete = false
+                if (incomplete) return undefined
+                staged ??= this.assignments.stage()
+                const pending =
+                    page.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS
+                        ? options.pendingMutations
+                        : undefined
+                await staged.applyBatch(
+                    [...(page.mutations ?? []), ...(pending ?? [])],
+                    false,
+                    page.replaced
+                )
+                return staged.serialize()
+            },
+            onPartialSync: async (saved) => {
+                await this.consumeSaved(saved)
+                await options.onPartialSync?.(saved)
+            }
+        })
         const blockedCollections = this.getBlockedCollections(syncResult)
         if (blockedCollections.length > 0) {
             this.logger.warn('app-state sync has blocked collections', {
                 blockedCollections: blockedCollections.join(',')
             })
         }
-        this.emitEventsFromSyncResult(syncResult)
+        await this.consumeSaved(syncResult, options.pendingMutations)
         return syncResult
+    }
+
+    private async consumeSaved(
+        syncResult: WaAppStateSyncResult,
+        pending?: readonly WaAppStateMutationInput[]
+    ): Promise<void> {
+        for (const result of syncResult.collections) {
+            if (result.collection !== WA_APPSTATE_SCHEMAS.ChatAssignment.collection) continue
+            if (result.replaced) this.needsAssignmentSnapshot = false
+            const acknowledged =
+                result.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS ? pending : undefined
+            const mutations = result.mutations ?? []
+            await this.assignments.applyBatch(
+                acknowledged?.length ? [...mutations, ...acknowledged] : mutations,
+                this.emitSnapshotMutations,
+                result.replaced
+            )
+        }
+        this.emitEventsFromSyncResult(syncResult)
     }
 
     /** Returns the names of collections reported as `BLOCKED` in `syncResult`. */
@@ -656,6 +712,77 @@ export class WaAppStateMutationCoordinator {
                 indexArgs: { chatJid: chatIndexJid },
                 value: { markChatAsReadAction: { read, messageRange } },
                 timestamp
+            })
+        ])
+    }
+
+    private async restoreAssignments(): Promise<void> {
+        if (!this.loadAssignmentState) return
+        this.assignmentLoad ??= this.loadAssignmentState()
+            .then((state) => {
+                if (state.assignmentData) this.assignments.restore(state.assignmentData)
+                else if (state.initialized) this.needsAssignmentSnapshot = true
+            })
+            .catch((error) => {
+                this.assignmentLoad = undefined
+                throw error
+            })
+        await this.assignmentLoad
+    }
+
+    private async ensureAssignments(): Promise<void> {
+        await this.restoreAssignments()
+        if (!this.needsAssignmentSnapshot) return
+        this.assignmentRefresh ??= this.sync({ collections: ['regular'], refreshAssignments: true })
+            .then(() => {
+                if (this.needsAssignmentSnapshot)
+                    throw new Error('regular assignment snapshot unavailable')
+            })
+            .finally(() => {
+                this.assignmentRefresh = undefined
+            })
+        await this.assignmentRefresh
+    }
+
+    /** Lists synced WhatsApp Business agents, including soft deletions. */
+    public async getAgents(): Promise<readonly WaBusinessAgent[]> {
+        await this.ensureAssignments()
+        return this.assignments.agents()
+    }
+
+    /** Resolves the synced WhatsApp Business agent by chat JID or known contact alias. */
+    public async getChatAssignment(chatJid: string): Promise<WaBusinessAgent | null> {
+        await this.ensureAssignments()
+        return this.assignments.agentFor(this.normalizeChatMutationJid(chatJid))
+    }
+
+    /** Lists synced WhatsApp Business chat JIDs for a known agent ID. */
+    public async getAssignedChats(agentId: string): Promise<readonly string[]> {
+        await this.ensureAssignments()
+        return this.assignments.chatsFor(agentId)
+    }
+
+    /**
+     * Assigns or reassigns a WhatsApp Business chat to an agent.
+     * @throws If the ID is empty or the app-state write fails.
+     */
+    public async assignChat(chatJid: string, agentId: string): Promise<void> {
+        if (!agentId) throw new Error('agent ID is required')
+        await this.setChatAssignment(chatJid, agentId)
+    }
+
+    /** Clears a WhatsApp Business assignment using an explicit empty ID. */
+    public async unassignChat(chatJid: string): Promise<void> {
+        await this.setChatAssignment(chatJid, '')
+    }
+
+    private async setChatAssignment(chatJid: string, deviceAgentId: string): Promise<void> {
+        await this.enqueueAndFlush([
+            buildSetMutationFromSchema({
+                schema: WA_APPSTATE_SCHEMAS.ChatAssignment,
+                indexArgs: { chatJid: this.normalizeChatMutationJid(chatJid) },
+                value: { chatAssignment: { deviceAgentId } },
+                timestamp: this.serverClock.nowMs()
             })
         ])
     }
