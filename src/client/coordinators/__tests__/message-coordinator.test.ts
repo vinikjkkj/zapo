@@ -58,6 +58,12 @@ function createCoordinator(
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
         getOwnJids: () => [],
+        sendNewsletterMessage: async () => {
+            throw new Error('sendNewsletterMessage not stubbed')
+        },
+        uploadNewsletterMedia: async () => {
+            throw new Error('uploadNewsletterMedia not stubbed')
+        },
         ...overrides
     })
 }
@@ -228,7 +234,13 @@ function createSyncSessionCoordinator(options: { readonly reissueFails?: boolean
         peerDataOperation: createFakePdo().requester,
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
-        getOwnJids: () => []
+        getOwnJids: () => [],
+        sendNewsletterMessage: async () => {
+            throw new Error('sendNewsletterMessage not stubbed')
+        },
+        uploadNewsletterMedia: async () => {
+            throw new Error('uploadNewsletterMedia not stubbed')
+        }
     })
     return { coordinator, dispatched, reissued }
 }

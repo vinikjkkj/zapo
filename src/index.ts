@@ -21,6 +21,10 @@ export type {
     WaShareGroupHistoryInput,
     WaShareGroupHistoryResult,
     WaSyncSignalSessionOptions,
+    WaLivePhotoImageInput,
+    WaLivePhotoVideoInput,
+    WaSendLivePhotoInput,
+    WaSendLivePhotoResult,
     WaUploadMediaOptions,
     WaUploadMediaType
 } from '@client/coordinators/WaMessageCoordinator'
@@ -197,6 +201,8 @@ export type {
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterUploadMediaInput,
+    WaNewsletterUploadMediaResult,
     WaNewsletterSimilarOptions,
     WaNewsletterUpdateInput,
     WaNewsletterViewReceiptInput,
@@ -235,6 +241,10 @@ export type { WaArgoWire, WaArgoWireField } from '@transport/node/mex/argo-wire'
 export { parseUsyncResultEnvelope } from '@transport/node/builders/usync'
 export type { WaUsyncProtocolError, WaUsyncResultEnvelope } from '@transport/node/builders/usync'
 export type {
+    WaGroupStatusAudience,
+    WaGroupStatusContent,
+    WaGroupStatusTextContent,
+    WaSendGroupStatusOptions,
     WaSendStatusInput,
     WaStatusCoordinator
 } from '@client/coordinators/WaStatusCoordinator'
@@ -278,10 +288,13 @@ export {
 } from '@message/encode/content'
 export { getContextInfo } from '@message/context-info'
 export { decodeGroupHistoryBundle, encodeGroupHistoryBundle } from '@message/kinds/group-history'
-export { resolveMediaPayload } from '@message/encode/media-payload'
+export { resolveMediaPayload, resolvePlaintextMediaPayload } from '@message/encode/media-payload'
 export { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
 export type { WaGroupHistoryBundleEncoding } from '@message/kinds/group-history'
-export type { WaResolvedMediaPayload } from '@message/encode/media-payload'
+export type {
+    WaResolvedMediaPayload,
+    WaResolvedPlaintextMediaPayload
+} from '@message/encode/media-payload'
 export type {
     WaMediaRetryRequest,
     WaMediaRetryResult,
