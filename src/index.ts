@@ -21,6 +21,10 @@ export type {
     WaShareGroupHistoryInput,
     WaShareGroupHistoryResult,
     WaSyncSignalSessionOptions,
+    WaLivePhotoImageInput,
+    WaLivePhotoVideoInput,
+    WaSendLivePhotoInput,
+    WaSendLivePhotoResult,
     WaUploadMediaOptions,
     WaUploadMediaType
 } from '@client/coordinators/WaMessageCoordinator'

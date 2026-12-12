@@ -868,7 +868,10 @@ export function buildWaClientDependencies(input: {
         getOwnJids: () => {
             const credentials = getCurrentCredentials()
             return [credentials?.meLid, credentials?.meJid]
-        }
+        },
+        sendNewsletterMessage: (newsletterJid, content, sendOptions) =>
+            newsletterCoordinator.send(newsletterJid, content, sendOptions),
+        uploadNewsletterMedia: (input) => newsletterCoordinator.uploadMedia(input)
     })
 
     const retryCoordinator = new WaRetryCoordinator({
