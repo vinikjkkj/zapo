@@ -83,6 +83,27 @@ test('initial presence of a new connection replaces the previous availability', 
     assert.equal(sent[2].attrs.type, 'unavailable')
 })
 
+test('pushName update after a failed send does not announce available', async () => {
+    let offline = false
+    const sent: BinaryNode[] = []
+    const coordinator = createPresenceCoordinator({
+        markOnlineOnConnect: false,
+        sendNode: async (node) => {
+            if (offline) throw new Error('noise session not ready')
+            sent.push(node)
+        },
+        getCurrentCredentials: () => ({ meDisplayName: 'Vinicius' }) as never,
+        resolvePrivacyTokenNode: async () => null
+    })
+
+    offline = true
+    await assert.rejects(coordinator.send('available'))
+    offline = false
+    await coordinator.sendPushNameUpdate()
+
+    assert.equal(sent[0].attrs.type, 'unavailable')
+})
+
 test('presence.sendChatstate forwards jid and chatstate options to the builder', async () => {
     const { coordinator, sent } = makeHarness()
     await coordinator.sendChatstate('5511999999999@s.whatsapp.net', { state: 'composing' })

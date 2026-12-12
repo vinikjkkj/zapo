@@ -38,7 +38,7 @@ export interface WaPresenceCoordinator {
     ) => Promise<void>
 }
 
-/** Own-presence operations the client runtime needs, kept out of the public surface. */
+/** Own-presence operations the client runtime needs, hidden from the public type. */
 export interface WaOwnPresenceCoordinator extends WaPresenceCoordinator {
     /** Announces the presence a new connection starts with, per `markOnlineOnConnect`. */
     readonly sendInitial: () => Promise<void>
@@ -70,7 +70,13 @@ export function createPresenceCoordinator(
         // Recorded before the await so a concurrent pushName update cannot re-announce stale state
         isAvailable = type !== WA_PRESENCE_TYPES.UNAVAILABLE
         const name = getCurrentCredentials()?.meDisplayName ?? undefined
-        await sendNode(buildPresenceNode({ type, name }))
+        try {
+            await sendNode(buildPresenceNode({ type, name }))
+        } catch (error) {
+            // Never re-announce as available after a send that did not go out
+            isAvailable = false
+            throw error
+        }
     }
 
     return {
