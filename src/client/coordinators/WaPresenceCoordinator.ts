@@ -1,5 +1,6 @@
 import type { WaAuthCredentials } from '@auth/types'
 import { isGroupJid } from '@protocol/jid'
+import { WA_PRESENCE_TYPES } from '@protocol/presence'
 import {
     buildChatstateNode,
     type BuildChatstateNodeInput
@@ -16,7 +17,10 @@ import type { BinaryNode } from '@transport/types'
  * Accessed via {@link WaClient.presence}.
  */
 export interface WaPresenceCoordinator {
-    /** Broadcasts the current account's `available`/`unavailable` presence. */
+    /**
+     * Broadcasts the current account's `available`/`unavailable` presence.
+     * Omitting `type` sends a bare `<presence>`, which the server treats as `available`.
+     */
     readonly send: (type?: 'available' | 'unavailable') => Promise<void>
     /** Sends a chatstate hint (typing/recording/paused/...) into a specific chat. */
     readonly sendChatstate: (
@@ -34,7 +38,16 @@ export interface WaPresenceCoordinator {
     ) => Promise<void>
 }
 
+/** Own-presence operations the client runtime needs, kept out of the public surface. */
+export interface WaOwnPresenceCoordinator extends WaPresenceCoordinator {
+    /** Announces the presence a new connection starts with, per `markOnlineOnConnect`. */
+    readonly sendInitial: () => Promise<void>
+    /** Re-broadcasts a changed pushName without changing the announced availability. */
+    readonly sendPushNameUpdate: () => Promise<void>
+}
+
 interface WaPresenceCoordinatorOptions {
+    readonly markOnlineOnConnect: boolean
     readonly sendNode: (node: BinaryNode) => Promise<void>
     readonly getCurrentCredentials: () => WaAuthCredentials | null
     /**
@@ -48,15 +61,23 @@ interface WaPresenceCoordinatorOptions {
 /** Builds a {@link WaPresenceCoordinator} from its node-send dependency. */
 export function createPresenceCoordinator(
     options: WaPresenceCoordinatorOptions
-): WaPresenceCoordinator {
-    const { sendNode, getCurrentCredentials, resolvePrivacyTokenNode } = options
+): WaOwnPresenceCoordinator {
+    const { markOnlineOnConnect, sendNode, getCurrentCredentials, resolvePrivacyTokenNode } =
+        options
+    let isAvailable = markOnlineOnConnect
+
+    const send = async (type?: 'available' | 'unavailable'): Promise<void> => {
+        // Recorded before the await so a concurrent pushName update cannot re-announce stale state
+        isAvailable = type !== WA_PRESENCE_TYPES.UNAVAILABLE
+        const name = getCurrentCredentials()?.meDisplayName ?? undefined
+        await sendNode(buildPresenceNode({ type, name }))
+    }
+
     return {
-        send: async (type) => {
-            const credentials = getCurrentCredentials()
-            await sendNode(
-                buildPresenceNode({ type, name: credentials?.meDisplayName ?? undefined })
-            )
-        },
+        send,
+        sendInitial: () => send(markOnlineOnConnect ? undefined : WA_PRESENCE_TYPES.UNAVAILABLE),
+        sendPushNameUpdate: () =>
+            send(isAvailable ? WA_PRESENCE_TYPES.AVAILABLE : WA_PRESENCE_TYPES.UNAVAILABLE),
         sendChatstate: async (jid, opts) => {
             await sendNode(buildChatstateNode({ jid, ...opts }))
         },

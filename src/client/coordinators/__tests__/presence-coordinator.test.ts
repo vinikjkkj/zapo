@@ -7,11 +7,13 @@ import type { BinaryNode } from '@transport/types'
 
 function makeHarness(
     credentials: Partial<WaAuthCredentials> | null = null,
-    privacyTokenNode: BinaryNode | null = null
+    privacyTokenNode: BinaryNode | null = null,
+    markOnlineOnConnect = false
 ) {
     const sent: BinaryNode[] = []
     const tokenRequests: string[] = []
     const coordinator = createPresenceCoordinator({
+        markOnlineOnConnect,
         sendNode: async (node) => {
             sent.push(node)
         },
@@ -42,6 +44,43 @@ test('presence.send omits name when credentials are absent', async () => {
     assert.equal(sent[0].tag, 'presence')
     assert.equal(sent[0].attrs.type, 'unavailable')
     assert.equal(sent[0].attrs.name, undefined)
+})
+
+test('initial presence follows markOnlineOnConnect', async () => {
+    const offline = makeHarness({ meDisplayName: 'Vinicius' })
+    const online = makeHarness({ meDisplayName: 'Vinicius' }, null, true)
+    await offline.coordinator.sendInitial()
+    await online.coordinator.sendInitial()
+    assert.deepEqual(offline.sent[0].attrs, { type: 'unavailable', name: 'Vinicius' })
+    assert.deepEqual(online.sent[0].attrs, { name: 'Vinicius' })
+})
+
+test('pushName update before any presence follows markOnlineOnConnect', async () => {
+    const offline = makeHarness({ meDisplayName: 'Vinicius' })
+    const online = makeHarness({ meDisplayName: 'Vinicius' }, null, true)
+    await offline.coordinator.sendPushNameUpdate()
+    await online.coordinator.sendPushNameUpdate()
+    assert.deepEqual(offline.sent[0].attrs, { type: 'unavailable', name: 'Vinicius' })
+    assert.deepEqual(online.sent[0].attrs, { type: 'available', name: 'Vinicius' })
+})
+
+test('pushName update keeps the last availability announced with send', async () => {
+    const { coordinator, sent } = makeHarness({ meDisplayName: 'Vinicius' })
+    const announced: (string | undefined)[] = []
+    for (const type of ['available', 'unavailable', undefined] as const) {
+        await coordinator.send(type)
+        await coordinator.sendPushNameUpdate()
+        announced.push(sent[sent.length - 1].attrs.type)
+    }
+    assert.deepEqual(announced, ['available', 'unavailable', 'available'])
+})
+
+test('initial presence of a new connection replaces the previous availability', async () => {
+    const { coordinator, sent } = makeHarness({ meDisplayName: 'Vinicius' })
+    await coordinator.send('available')
+    await coordinator.sendInitial()
+    await coordinator.sendPushNameUpdate()
+    assert.equal(sent[2].attrs.type, 'unavailable')
 })
 
 test('presence.sendChatstate forwards jid and chatstate options to the builder', async () => {
