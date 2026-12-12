@@ -11,12 +11,22 @@ import { randomIntAsync, sha256 } from '@crypto/core'
 import type { Logger } from '@infra/log/types'
 import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
-import { resolveMediaPayload } from '@message/encode/media-payload'
+import {
+    resolveMediaPayload,
+    resolvePlaintextMediaPayload,
+    type WaResolvedPlaintextMediaPayload
+} from '@message/encode/media-payload'
 import type { WaSendMediaMessage } from '@message/types'
 import type { Proto } from '@proto'
 import { toProxyAgent } from '@transport/proxy'
 import type { WaProxyTransport } from '@transport/types'
-import { bytesToBase64UrlSafe, TEXT_DECODER, toBytesView, toChunkBytes } from '@util/bytes'
+import {
+    bytesToBase64UrlSafe,
+    TEXT_DECODER,
+    toBytesView,
+    toChunkBytes,
+    uint8TimingSafeEqual
+} from '@util/bytes'
 import { toError } from '@util/primitives'
 
 export interface ProcessedMediaFields {
@@ -596,10 +606,11 @@ export interface WaDownloadMediaMessageOptions extends WaDownloadMediaOptions {
 }
 
 /**
- * Streams and decrypts the media attached to a message without a connected
- * `WaClient`. Resolves the encrypted payload (directPath, mediaKey, file
- * hashes) from `source`, fetches the ciphertext from the WhatsApp media CDN,
- * and decrypts it on the fly.
+ * Streams the media attached to a message without a connected `WaClient`.
+ * Encrypted chat media is resolved (directPath, mediaKey, file hashes),
+ * fetched from the WhatsApp media CDN, and decrypted on the fly. Plaintext
+ * newsletter/channel media (no `mediaKey`) is fetched as-is and verified
+ * against the message's `fileSha256` when present.
  *
  * The media keys come from the (already decrypted) message itself, so this is
  * for re-downloading media you have persisted - not for fetching media you
@@ -636,11 +647,15 @@ export async function downloadMediaMessage(
     options: WaDownloadMediaMessageOptions = {}
 ): Promise<Readable> {
     const message: Proto.IMessage | null | undefined = 'rawNode' in source ? source.message : source
+    const transfer = options.transfer ?? new WaMediaTransferClient()
     const payload = resolveMediaPayload(message)
     if (!payload) {
-        throw new Error('message has no downloadable media')
+        const plaintextPayload = resolvePlaintextMediaPayload(message)
+        if (!plaintextPayload) {
+            throw new Error('message has no downloadable media')
+        }
+        return downloadPlaintextMedia(transfer, plaintextPayload, options)
     }
-    const transfer = options.transfer ?? new WaMediaTransferClient()
     const { plaintext } = await transfer.downloadAndDecryptStream({
         directPath: payload.directPath,
         mediaType: payload.mediaType,
@@ -653,4 +668,63 @@ export async function downloadMediaMessage(
         maxBytes: options.maxBytes
     })
     return plaintext
+}
+
+/**
+ * Fetches a plaintext (newsletter/channel) media blob and verifies it against
+ * the message's `fileSha256` as bytes are consumed, mirroring the encrypted
+ * path's verify-while-streaming contract: aborting mid-read leaves the caller
+ * with unverified bytes, and a mismatch destroys the stream with an error
+ * instead of silently delivering a corrupted file.
+ */
+async function downloadPlaintextMedia(
+    transfer: WaMediaTransferClient,
+    payload: WaResolvedPlaintextMediaPayload,
+    options: WaDownloadMediaMessageOptions
+): Promise<Readable> {
+    const response = await transfer.downloadStream({
+        url: payload.url,
+        directPath: payload.directPath,
+        agent: toProxyAgent(options.proxy),
+        timeoutMs: options.timeoutMs,
+        signal: options.signal,
+        maxBytes: options.maxBytes
+    })
+    if (!response.ok) {
+        response.body?.destroy()
+        throw new Error(`download failed with status ${response.status} for ${response.url}`)
+    }
+    if (!response.body) {
+        throw new Error(`download response body is empty for ${response.url}`)
+    }
+    const expectedSha256 = payload.fileSha256
+    if (!expectedSha256 && options.maxBytes === undefined) {
+        return response.body
+    }
+    const hash = expectedSha256 ? createHash('sha256') : null
+    let byteLength = 0
+    const verify = new Transform({
+        transform(chunk, _enc, cb) {
+            const bytes = chunk instanceof Uint8Array ? chunk : toChunkBytes(chunk)
+            byteLength += bytes.byteLength
+            if (options.maxBytes !== undefined && byteLength > options.maxBytes) {
+                cb(new Error(`media download exceeded maxBytes (${options.maxBytes})`))
+                return
+            }
+            hash?.update(bytes)
+            cb(null, bytes)
+        },
+        flush(cb) {
+            if (
+                hash &&
+                expectedSha256 &&
+                !uint8TimingSafeEqual(toBytesView(hash.digest()), expectedSha256)
+            ) {
+                cb(new Error('media download sha256 mismatch'))
+                return
+            }
+            cb()
+        }
+    })
+    return response.body.pipe(verify)
 }
