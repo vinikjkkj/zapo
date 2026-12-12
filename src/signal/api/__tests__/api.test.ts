@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { sha1 } from '@crypto'
+import { sha1, sha256 } from '@crypto'
 import { createNoopLogger } from '@infra/log/types'
 import { WA_IQ_TYPES, WA_NODE_TAGS } from '@protocol/constants'
 import { parseSignalAddressFromJid } from '@protocol/jid'
@@ -11,7 +11,8 @@ import {
     SIGNAL_KEY_DATA_LENGTH,
     SIGNAL_KEY_ID_LENGTH,
     SIGNAL_REGISTRATION_ID_LENGTH,
-    SIGNAL_SIGNATURE_LENGTH
+    SIGNAL_SIGNATURE_LENGTH,
+    signalPqUploadRetryDelayMs
 } from '@signal/api/constants'
 import { SignalDeviceSyncApi, type SignalLidSyncResult } from '@signal/api/SignalDeviceSyncApi'
 import { SignalDigestSyncApi } from '@signal/api/SignalDigestSyncApi'
@@ -459,6 +460,108 @@ test('signal digest api validates key bundle hash and maps digest mismatch reaso
     assert.equal(mismatch.valid, false)
     assert.equal(mismatch.shouldReupload, true)
     assert.equal(mismatch.reason, 'registration_mismatch')
+})
+
+test('signal digest api validates the sha-256 digest that covers the kyber keys', async () => {
+    const signalStore = new WaSignalMemoryStore()
+    const preKeyStore = new WaPreKeyMemoryStore()
+    const registration = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(3, registration.identityKeyPair.privKey)
+    const preKey = await generatePreKeyPair(10)
+    // the digest only hashes public keys, so no ML-KEM support is needed here
+    const kyber = (keyId: number, lastResort = false) => ({
+        keyId,
+        keyPair: { pubKey: makeBytes(1568, keyId), privKey: makeBytes(64, keyId) },
+        signature: makeBytes(64, keyId + 100),
+        lastResort
+    })
+    const lastResort = kyber(40, true)
+    const [first, second] = [kyber(20), kyber(21)]
+    await signalStore.setRegistrationInfo(registration)
+    await signalStore.setSignedPreKey(signedPreKey)
+    await preKeyStore.putPreKey(preKey)
+    await preKeyStore.putKyberPreKeys([lastResort, first, second])
+
+    const classic = [
+        registration.identityKeyPair.pubKey,
+        signedPreKey.keyPair.pubKey,
+        signedPreKey.signature,
+        preKey.keyPair.pubKey
+    ]
+    const node = (tag: string, content: BinaryNode['content']): BinaryNode => ({
+        tag,
+        attrs: {},
+        content
+    })
+    const idNode = (keyId: number) => node(WA_NODE_TAGS.ID, intToBytes(SIGNAL_KEY_ID_LENGTH, keyId))
+    const validate = (hash: Uint8Array, pqIds: readonly number[], withLastResort = true) =>
+        new SignalDigestSyncApi({
+            logger: createNoopLogger(),
+            signalStore,
+            preKeyStore,
+            query: async () =>
+                iqResult([
+                    node(WA_NODE_TAGS.DIGEST, [
+                        node(
+                            WA_NODE_TAGS.REGISTRATION,
+                            intToBytes(SIGNAL_REGISTRATION_ID_LENGTH, registration.registrationId)
+                        ),
+                        node(WA_NODE_TAGS.TYPE, SIGNAL_KEY_BUNDLE_TYPE_BYTES),
+                        node(WA_NODE_TAGS.IDENTITY, registration.identityKeyPair.pubKey),
+                        node(WA_NODE_TAGS.SKEY, [
+                            idNode(signedPreKey.keyId),
+                            node(WA_NODE_TAGS.VALUE, signedPreKey.keyPair.pubKey),
+                            node(WA_NODE_TAGS.SIGNATURE, signedPreKey.signature)
+                        ]),
+                        node(WA_NODE_TAGS.LIST, [idNode(preKey.keyId)]),
+                        ...(withLastResort
+                            ? [node(WA_NODE_TAGS.PQ_LAST_RESORT_KEY, [idNode(lastResort.keyId)])]
+                            : []),
+                        node(WA_NODE_TAGS.PQ_LIST, pqIds.map(idNode)),
+                        node(WA_NODE_TAGS.HASH, hash)
+                    ])
+                ])
+        }).validateLocalKeyBundle()
+
+    const pqHash = sha256(
+        concatBytes([
+            ...classic,
+            lastResort.keyPair.pubKey,
+            lastResort.signature,
+            first.keyPair.pubKey,
+            second.keyPair.pubKey
+        ])
+    )
+    // the server may list the one-time keys in any order
+    for (const ids of [
+        [20, 21],
+        [21, 20]
+    ]) {
+        assert.equal((await validate(pqHash, ids)).reason, 'ok')
+    }
+    assert.equal((await validate(sha256(concatBytes(classic)), [], false)).reason, 'ok')
+    assert.equal((await validate(sha1(concatBytes(classic)), [20, 21])).reason, 'ok')
+
+    const mismatch = await validate(pqHash, [20])
+    assert.equal(mismatch.reason, 'hash_mismatch')
+    assert.equal(mismatch.shouldReupload, true)
+
+    const missing = await validate(pqHash, [20, 22])
+    assert.equal(missing.reason, 'missing_local_prekey')
+    assert.equal(missing.shouldReupload, true)
+
+    await assert.rejects(() => validate(pqHash.subarray(0, 24), [20, 21]), /invalid length 24/)
+})
+
+test('signal pq upload backoff follows the capped fibonacci schedule', () => {
+    const schedule = [10, 10, 11, 12, 14, 17]
+    for (let attempt = 0; attempt < schedule.length; attempt += 1) {
+        const delayMs = signalPqUploadRetryDelayMs(attempt)
+        assert.ok(delayMs >= schedule[attempt] * 1_000, `attempt ${attempt}: ${delayMs}`)
+        assert.ok(delayMs <= schedule[attempt] * 1_100, `attempt ${attempt}: ${delayMs}`)
+    }
+    const capped = signalPqUploadRetryDelayMs(1_000_000)
+    assert.ok(capped >= 620_000 && capped <= 682_000)
 })
 
 test('signal digest api accepts prefetched local key bundle context', async () => {

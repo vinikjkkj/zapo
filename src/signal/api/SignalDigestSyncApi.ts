@@ -1,17 +1,19 @@
-import { sha1 } from '@crypto'
+import { sha1, sha256 } from '@crypto'
 import { toRawPubKey } from '@crypto/core/keys'
 import type { Logger } from '@infra/log/types'
 import { WA_DEFAULTS, WA_IQ_TYPES, WA_NODE_TAGS, WA_XMLNS } from '@protocol/constants'
 import { decodeExactLength, parseUint } from '@signal/api/codec'
 import {
+    SIGNAL_DIGEST_HASH_LENGTH,
     SIGNAL_KEY_BUNDLE_TYPE_BYTES,
     SIGNAL_KEY_BUNDLE_TYPE_LENGTH,
     SIGNAL_KEY_DATA_LENGTH,
     SIGNAL_KEY_ID_LENGTH,
+    SIGNAL_PQ_DIGEST_HASH_LENGTH,
     SIGNAL_REGISTRATION_ID_LENGTH,
     SIGNAL_SIGNATURE_LENGTH
 } from '@signal/api/constants'
-import type { RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
+import type { KyberPreKeyRecord, RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
 import type { WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaSignalStore } from '@store/contracts/signal.store'
 import {
@@ -42,6 +44,9 @@ interface ParsedDigestPayload {
         readonly signature: Uint8Array
     }
     readonly preKeyIds: readonly number[]
+    readonly kyberPreKeyIds: readonly number[]
+    readonly kyberLastResortKeyId: number | null
+    /** 20 bytes for the classic digest, 32 bytes when it covers the post-quantum keys. */
     readonly hash: Uint8Array
 }
 
@@ -227,7 +232,17 @@ export class SignalDigestSyncApi {
             bytesToHash.push(toRawPubKey(preKey.keyPair.pubKey))
         }
 
-        const localHash = sha1(bytesToHash).subarray(0, digest.hash.byteLength)
+        const coversPqKeys = digest.hash.byteLength === SIGNAL_PQ_DIGEST_HASH_LENGTH
+        if (coversPqKeys && !(await this.appendKyberKeys(bytesToHash, digest))) {
+            return {
+                valid: false,
+                shouldReupload: true,
+                reason: 'missing_local_prekey',
+                preKeyCount: digest.preKeyIds.length
+            }
+        }
+
+        const localHash = coversPqKeys ? sha256(bytesToHash) : sha1(bytesToHash)
         if (!uint8Equal(localHash, digest.hash)) {
             return {
                 valid: false,
@@ -243,6 +258,41 @@ export class SignalDigestSyncApi {
             reason: 'ok',
             preKeyCount: digest.preKeyIds.length
         }
+    }
+
+    /**
+     * Appends what the SHA-256 digest covers after the classic keys: the
+     * last-resort key with its signature, then the one-time keys by ascending
+     * id. Returns `false` when the server lists a key the store does not hold.
+     */
+    private async appendKyberKeys(
+        bytesToHash: Uint8Array[],
+        digest: ParsedDigestPayload
+    ): Promise<boolean> {
+        const { kyberLastResortKeyId } = digest
+        const oneTimeIds = [...digest.kyberPreKeyIds].sort((left, right) => left - right)
+        const [lastResort, oneTimeKeys] = await Promise.all([
+            kyberLastResortKeyId === null ? null : this.getKyberPreKey(kyberLastResortKeyId),
+            Promise.all(oneTimeIds.map((keyId) => this.getKyberPreKey(keyId)))
+        ])
+        if (kyberLastResortKeyId !== null) {
+            if (!lastResort) {
+                return false
+            }
+            bytesToHash.push(lastResort.keyPair.pubKey, lastResort.signature)
+        }
+        for (let index = 0; index < oneTimeKeys.length; index += 1) {
+            const record = oneTimeKeys[index]
+            if (!record) {
+                return false
+            }
+            bytesToHash.push(record.keyPair.pubKey)
+        }
+        return true
+    }
+
+    private async getKyberPreKey(keyId: number): Promise<KyberPreKeyRecord | null> {
+        return (await this.preKeyStore.getKyberPreKeyById?.(keyId)) ?? null
     }
 
     private parseDigestPayload(node: BinaryNode): ParsedDigestPayload {
@@ -313,20 +363,25 @@ export class SignalDigestSyncApi {
             'signal digest skey.signature',
             SIGNAL_SIGNATURE_LENGTH
         )
-        const listChildren = getNodeChildren(listNode)
-        const preKeyIds = new Array<number>(listChildren.length)
-        for (let index = 0; index < listChildren.length; index += 1) {
-            const child = listChildren[index]
-            preKeyIds[index] = parseUint(
-                decodeExactLength(
-                    child.content,
-                    `signal digest list[${index}]`,
-                    SIGNAL_KEY_ID_LENGTH
-                ),
-                `signal digest list[${index}]`
-            )
-        }
+        const preKeyIds = this.parseKeyIdList(listNode, 'signal digest list')
+        const pqListNode = findNodeChild(digestNode, WA_NODE_TAGS.PQ_LIST)
+        const kyberPreKeyIds = pqListNode
+            ? this.parseKeyIdList(pqListNode, 'signal digest pq_list')
+            : []
+        const pqLastResortNode = findNodeChild(digestNode, WA_NODE_TAGS.PQ_LAST_RESORT_KEY)
+        const pqLastResortIdNode = pqLastResortNode
+            ? findNodeChild(pqLastResortNode, WA_NODE_TAGS.ID)
+            : undefined
+        const kyberLastResortKeyId = pqLastResortIdNode
+            ? this.parseKeyId(pqLastResortIdNode, 'signal digest pq_last_resort_key.id')
+            : null
         const hash = decodeNodeContentBase64OrBytes(hashNode.content, 'signal digest hash')
+        if (
+            hash.byteLength !== SIGNAL_DIGEST_HASH_LENGTH &&
+            hash.byteLength !== SIGNAL_PQ_DIGEST_HASH_LENGTH
+        ) {
+            throw new Error(`signal digest hash has invalid length ${hash.byteLength}`)
+        }
 
         return {
             registrationId,
@@ -338,7 +393,22 @@ export class SignalDigestSyncApi {
                 signature: signedKeySignature
             },
             preKeyIds,
+            kyberPreKeyIds,
+            kyberLastResortKeyId,
             hash
         }
+    }
+
+    private parseKeyIdList(listNode: BinaryNode, field: string): readonly number[] {
+        const children = getNodeChildren(listNode)
+        const ids = new Array<number>(children.length)
+        for (let index = 0; index < children.length; index += 1) {
+            ids[index] = this.parseKeyId(children[index], `${field}[${index}]`)
+        }
+        return ids
+    }
+
+    private parseKeyId(node: BinaryNode, field: string): number {
+        return parseUint(decodeExactLength(node.content, field, SIGNAL_KEY_ID_LENGTH), field)
     }
 }
