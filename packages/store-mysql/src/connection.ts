@@ -429,6 +429,11 @@ const MIGRATIONS: readonly Migration[] = [
             ALTER TABLE \`__PREFIX__auth_credentials\`
                 ADD COLUMN server_static_pq_key LONGBLOB
         `
+    },
+    {
+        name: '0024_appstate_assignments',
+        domain: 'appState',
+        sql: 'ALTER TABLE `__PREFIX__appstate_collection_versions` ADD COLUMN assignment_data LONGTEXT'
     }
 ]
 

@@ -44,7 +44,7 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
             [this.options.sessionId]
         )
         const versionRows = db.all<Readonly<Record<string, unknown>>>(
-            `SELECT collection, version, hash
+            `SELECT collection, version, hash, assignment_data
              FROM appstate_collection_versions
              WHERE session_id = ?`,
             [this.options.sessionId]
@@ -176,7 +176,7 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
     ): Promise<WaAppStateCollectionStoreState> {
         const db = await this.getConnection()
         const versionRow = db.get<Readonly<Record<string, unknown>>>(
-            `SELECT version, hash
+            `SELECT version, hash, assignment_data
              FROM appstate_collection_versions
              WHERE session_id = ? AND collection = ?`,
             [this.options.sessionId, collection]
@@ -207,6 +207,9 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
 
         return {
             initialized: true,
+            ...(typeof versionRow.assignment_data === 'string'
+                ? { assignmentData: versionRow.assignment_data }
+                : {}),
             version: asNumber(versionRow.version, 'appstate_collection_versions.version'),
             hash: asBytes(versionRow.hash, 'appstate_collection_versions.hash'),
             indexValueMap
@@ -224,7 +227,7 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
         const placeholders = repeatSqlToken('?', uniqueCollections.length, ', ')
         const params: unknown[] = [this.options.sessionId, ...uniqueCollections]
         const versionRows = db.all<Readonly<Record<string, unknown>>>(
-            `SELECT collection, version, hash
+            `SELECT collection, version, hash, assignment_data
              FROM appstate_collection_versions
              WHERE session_id = ? AND collection IN (${placeholders})`,
             params
@@ -238,7 +241,7 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
 
         const versionsByCollection = new Map<
             AppStateCollectionName,
-            { readonly version: number; readonly hash: Uint8Array }
+            { readonly version: number; readonly hash: Uint8Array; assignmentData?: string }
         >()
         for (const row of versionRows) {
             const collection = asString(
@@ -246,6 +249,9 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
                 'appstate_collection_versions.collection'
             ) as AppStateCollectionName
             versionsByCollection.set(collection, {
+                ...(typeof row.assignment_data === 'string'
+                    ? { assignmentData: row.assignment_data }
+                    : {}),
                 version: asNumber(row.version, 'appstate_collection_versions.version'),
                 hash: asBytes(row.hash, 'appstate_collection_versions.hash')
             })
@@ -275,6 +281,7 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
             states[index] = version
                 ? {
                       initialized: true,
+                      ...(version.assignmentData ? { assignmentData: version.assignmentData } : {}),
                       version: version.version,
                       hash: version.hash,
                       indexValueMap: indexValueMaps.get(collection) ?? new Map()
@@ -302,12 +309,19 @@ export class WaAppStateSqliteStore extends BaseSqliteStore implements WaAppState
                         session_id,
                         collection,
                         version,
-                        hash
-                    ) VALUES (?, ?, ?, ?)
+                        hash,
+                        assignment_data
+                    ) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, collection) DO UPDATE SET
                         version=excluded.version,
-                        hash=excluded.hash`,
-                    [this.options.sessionId, update.collection, update.version, update.hash]
+                        hash=excluded.hash, assignment_data=excluded.assignment_data`,
+                    [
+                        this.options.sessionId,
+                        update.collection,
+                        update.version,
+                        update.hash,
+                        update.assignmentData ?? null
+                    ]
                 )
 
                 this.applyIndexValueDiff(db, update)

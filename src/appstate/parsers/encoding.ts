@@ -75,6 +75,9 @@ export function decodeAppStateCollections(
             'appstate_collection_versions.collection'
         ) as AppStateCollectionName
         collections[collection] = {
+            ...(typeof row.assignment_data === 'string'
+                ? { assignmentData: row.assignment_data }
+                : {}),
             version: asNumber(row.version, 'appstate_collection_versions.version'),
             hash: asBytes(row.hash, 'appstate_collection_versions.hash'),
             indexValueMap: valueMapByCollection.get(collection) ?? {}

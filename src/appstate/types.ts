@@ -15,6 +15,8 @@ export interface WaAppStateSyncKey {
 }
 
 export interface WaAppStateCollectionVersion {
+    /** Serialized Business view for the same regular cursor, absent on legacy stores. */
+    readonly assignmentData?: string
     readonly version: number
     readonly hash: Uint8Array
     readonly indexValueMap: Readonly<Record<string, Uint8Array>>
@@ -56,6 +58,10 @@ export interface WaAppStateMutation {
 }
 
 export interface WaAppStateCollectionSyncResult {
+    /** This result starts with an accepted snapshot, possibly empty. */
+    readonly replaced?: boolean
+    /** Pending mutations were held back for a snapshot, so the server has not accepted them. */
+    readonly uploadDeferred?: boolean
     readonly collection: AppStateCollectionName
     readonly state: AppStateCollectionState
     readonly version?: number
@@ -72,6 +78,14 @@ export interface WaAppStateMissingKeysEvent {
 }
 
 export interface WaAppStateSyncOptions {
+    /** Request a verified replacement for a legacy regular cursor without modifying it first. */
+    readonly refreshAssignments?: boolean
+    /** Stage a matching Business checkpoint before committing each regular page. */
+    readonly assignmentCheckpoint?: (
+        page: WaAppStateCollectionSyncResult
+    ) => Promise<string | undefined>
+    /** Receives already persisted pages when a later round throws. */
+    readonly onPartialSync?: (result: WaAppStateSyncResult) => Promise<void>
     readonly collections?: readonly AppStateCollectionName[]
     readonly pendingMutations?: readonly WaAppStateMutationInput[]
     readonly downloadExternalBlob?: (

@@ -1425,6 +1425,28 @@ export interface WaGroupHistoryBundleEvent {
     readonly historyReceivers: readonly string[]
 }
 
+/** WhatsApp Business agent as displayed for this linked device. */
+export interface WaBusinessAgent {
+    readonly id: string
+    readonly name: string
+    /** The primary device is 0. Missing device IDs are -1. */
+    readonly deviceId: number
+    readonly deleted: boolean
+    readonly currentDevice: boolean
+}
+
+/** A removed roster entry has a null agent. Soft-deleted entries retain their data. */
+export interface WaAgentUpdate {
+    readonly agentId: string
+    readonly agent: WaBusinessAgent | null
+}
+
+/** A null agent ID clears the assignment. Reassignment replaces the previous ID. */
+export interface WaChatAssignmentUpdate {
+    readonly chatJid: string
+    readonly agentId: string | null
+}
+
 export type WaAppStateMutationSource = 'snapshot' | 'patch' | 'local'
 
 type MutationEventBase = {
@@ -1798,4 +1820,12 @@ export interface WaPrivacyTokenUpdateEvent {
     readonly type: string
     /** Live `'notification'` vs. backfill via `'history_sync'`. */
     readonly source: 'notification' | 'history_sync'
+}
+
+/** Includes Business events while preserving the original required event map. */
+export interface WaClientEventsWithAssignments extends WaClientEventMap {
+    /** WhatsApp Business roster upsert or removal. */
+    readonly agent_update: (event: WaAgentUpdate) => void
+    /** WhatsApp Business chat assigned, reassigned or unassigned. */
+    readonly chat_assignment_update: (event: WaChatAssignmentUpdate) => void
 }
