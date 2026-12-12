@@ -417,9 +417,10 @@ export class WaAppStateMutationCoordinator {
             assignmentCheckpoint: async (page) => {
                 if (page.replaced) incomplete = false
                 if (incomplete) return undefined
+                await this.assignments.settled()
                 staged ??= this.assignments.stage()
                 const pending =
-                    page.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS
+                    page.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !page.uploadDeferred
                         ? options.pendingMutations
                         : undefined
                 await staged.applyBatch(
@@ -430,7 +431,7 @@ export class WaAppStateMutationCoordinator {
                 return staged.serialize()
             },
             onPartialSync: async (saved) => {
-                await this.consumeSaved(saved)
+                await this.consumeSaved(saved, options.pendingMutations)
                 await options.onPartialSync?.(saved)
             }
         })
@@ -452,7 +453,9 @@ export class WaAppStateMutationCoordinator {
             if (result.collection !== WA_APPSTATE_SCHEMAS.ChatAssignment.collection) continue
             if (result.replaced) this.needsAssignmentSnapshot = false
             const acknowledged =
-                result.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS ? pending : undefined
+                result.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !result.uploadDeferred
+                    ? pending
+                    : undefined
             const mutations = result.mutations ?? []
             await this.assignments.applyBatch(
                 acknowledged?.length ? [...mutations, ...acknowledged] : mutations,
@@ -747,18 +750,21 @@ export class WaAppStateMutationCoordinator {
     /** Lists synced WhatsApp Business agents, including soft deletions. */
     public async getAgents(): Promise<readonly WaBusinessAgent[]> {
         await this.ensureAssignments()
+        await this.assignments.settled()
         return this.assignments.agents()
     }
 
     /** Resolves the synced WhatsApp Business agent by chat JID or known contact alias. */
     public async getChatAssignment(chatJid: string): Promise<WaBusinessAgent | null> {
         await this.ensureAssignments()
+        await this.assignments.settled()
         return this.assignments.agentFor(this.normalizeChatMutationJid(chatJid))
     }
 
     /** Lists synced WhatsApp Business chat JIDs for a known agent ID. */
     public async getAssignedChats(agentId: string): Promise<readonly string[]> {
         await this.ensureAssignments()
+        await this.assignments.settled()
         return this.assignments.chatsFor(agentId)
     }
 

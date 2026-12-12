@@ -883,7 +883,7 @@ export class WaAppStateSyncClient {
                 version: payload.version,
                 appliedMutations: appliedMutations.length
             })
-            return this.createCollectionOutcome(
+            const outcome = this.createCollectionOutcome(
                 collection,
                 resolvedState,
                 payload.version,
@@ -893,6 +893,9 @@ export class WaAppStateSyncClient {
                 null,
                 replaced
             )
+            return skippedUploadCollections.has(collection)
+                ? { ...outcome, result: { ...outcome.result, uploadDeferred: true } }
+                : outcome
         } catch (error) {
             if (error instanceof WaAppStateMissingKeyError) {
                 collectionLogger.debug('app-state blocked by missing key', {

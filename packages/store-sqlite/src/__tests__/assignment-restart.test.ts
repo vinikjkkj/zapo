@@ -14,13 +14,15 @@ import { WaAppStateMemoryStore, type WaAppStateStore } from 'zapo-js/store'
 
 import { WaAppStateSqliteStore } from '../appstate.store'
 
+import { TEST_SQLITE_DRIVER } from './_helpers'
+
 test('regular sync restores the roster and chat after closing and reopening SQLite', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'zapo-assignment-'))
     const open = () =>
         new WaAppStateSqliteStore({
             path: join(dir, 'state.sqlite'),
             sessionId: 'test',
-            driver: 'node'
+            driver: TEST_SQLITE_DRIVER
         })
     let store = open()
     let requests = 0

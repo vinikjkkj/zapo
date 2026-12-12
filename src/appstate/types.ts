@@ -60,6 +60,8 @@ export interface WaAppStateMutation {
 export interface WaAppStateCollectionSyncResult {
     /** This result starts with an accepted snapshot, possibly empty. */
     readonly replaced?: boolean
+    /** Pending mutations were held back for a snapshot, so the server has not accepted them. */
+    readonly uploadDeferred?: boolean
     readonly collection: AppStateCollectionName
     readonly state: AppStateCollectionState
     readonly version?: number

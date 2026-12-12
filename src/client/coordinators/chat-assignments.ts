@@ -25,6 +25,7 @@ export interface ChatAssignmentOptions {
 /** Applies authenticated regular mutations to the session's Business view. */
 export class ChatAssignments {
     private readonly store: WaChatAssignmentStore
+    private applying: Promise<void> = Promise.resolve()
 
     public constructor(private readonly options: ChatAssignmentOptions) {
         this.store = options.assignments ?? new WaChatAssignmentMemoryStore()
@@ -49,7 +50,9 @@ export class ChatAssignments {
     public stage(): ChatAssignments {
         const copy = new ChatAssignments({
             logger: this.options.logger,
-            contacts: this.options.contacts
+            contacts: this.options.contacts,
+            // The provider sets its own limit, which the saved view must not undercut.
+            assignments: new WaChatAssignmentMemoryStore(Number.MAX_SAFE_INTEGER)
         })
         copy.restore(this.serialize())
         return copy
@@ -120,10 +123,32 @@ export class ChatAssignments {
         return chats
     }
 
-    public async applyBatch(
+    /** Waits for batches in progress, so reads never see a half-rebuilt view. */
+    public settled(): Promise<void> {
+        return this.applying
+    }
+
+    public applyBatch(
         mutations: readonly (WaAppStateMutation | WaAppStateMutationInput)[],
         emitSnapshots: boolean,
         replaced = false
+    ): Promise<void> {
+        const run = this.applying.then(() => this.applyNow(mutations, emitSnapshots, replaced))
+        this.applying = run.catch(() => undefined)
+        return run
+    }
+
+    private logFailure(error: unknown): void {
+        // The sync already advanced. A failing consumer must not cause an upload retry.
+        this.options.logger.warn('chat assignment update failed', {
+            errorType: error instanceof Error ? error.name : 'unknown'
+        })
+    }
+
+    private async applyNow(
+        mutations: readonly (WaAppStateMutation | WaAppStateMutationInput)[],
+        emitSnapshots: boolean,
+        replaced: boolean
     ): Promise<void> {
         const previous = replaced
             ? { agents: new Set(this.store.agents.keys()), chats: await this.resolvedChats() }
@@ -144,20 +169,30 @@ export class ChatAssignments {
                     previous
                 )
             } catch (error) {
-                // The sync already advanced. A failing consumer must not cause an upload retry.
-                this.options.logger.warn('chat assignment update failed', {
-                    errorType: error instanceof Error ? error.name : 'unknown'
-                })
+                this.logFailure(error)
             }
         }
         if (previous) {
             for (const agentId of previous.agents) {
-                if (!this.store.agents.has(agentId))
+                if (this.store.agents.has(agentId)) continue
+                try {
                     this.options.emitAgent?.({ agentId, agent: null })
+                } catch (error) {
+                    this.logFailure(error)
+                }
             }
             const current = await this.resolvedChats()
-            for (const chatJid of previous.chats.keys()) {
-                if (!current.has(chatJid)) this.options.emitAssignment?.({ chatJid, agentId: null })
+            for (const [chatJid, old] of previous.chats) {
+                const id = current.get(chatJid)
+                if (id === old) continue
+                try {
+                    this.options.emitAssignment?.({
+                        chatJid,
+                        agentId: id && this.store.agents.has(id) ? id : null
+                    })
+                } catch (error) {
+                    this.logFailure(error)
+                }
             }
         }
     }
@@ -204,8 +239,10 @@ export class ChatAssignments {
             if (notify) {
                 this.options.emitAgent?.({ agentId: key, agent: this.display(agent) })
                 if (first && this.options.emitAssignment) {
-                    for (const chatJid of await this.chatsFor(key))
+                    for (const chatJid of await this.chatsFor(key)) {
+                        missing?.chats.delete(chatJid)
                         this.options.emitAssignment({ chatJid, agentId: key })
+                    }
                 }
             }
             return
@@ -225,7 +262,7 @@ export class ChatAssignments {
         if (alias) this.store.setAssignment(alias, null)
         this.store.setAssignment(chatJid, agentId ?? '')
         if (notify && previous !== agentId && (!agentId || this.store.agents.has(agentId))) {
-            if (!agentId) missing?.chats.delete(chatJid)
+            missing?.chats.delete(chatJid)
             this.options.emitAssignment?.({ chatJid, agentId })
         }
     }

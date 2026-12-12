@@ -312,3 +312,141 @@ test('legacy regular cursor refreshes once across concurrent assignment reads', 
     await chat.getAgents()
     assert.equal(calls, 1)
 })
+
+function coordinator(
+    sync: (options: WaAppStateSyncOptions) => Promise<unknown>,
+    extra: Partial<ConstructorParameters<typeof WaAppStateMutationCoordinator>[0]> = {}
+) {
+    return new WaAppStateMutationCoordinator({
+        logger: createNoopLogger(),
+        messageStore: new WaMessageMemoryStore(),
+        mediaTransfer: {} as WaMediaTransferClient,
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        isConnected: () => true,
+        appStateSync: { sync } as unknown as WaAppStateSyncClient,
+        ...extra
+    })
+}
+
+test('a held-back upload stays out of the checkpoint and the view', async () => {
+    const checkpoints: (string | undefined)[] = []
+    const chat = coordinator(async (options) => {
+        if (!options.pendingMutations?.length)
+            return {
+                collections: [{ collection: 'regular', state: 'success', mutations: [roster] }]
+            }
+        const page = {
+            collection: 'regular',
+            state: 'success',
+            replaced: true,
+            uploadDeferred: true,
+            mutations: [roster]
+        } as const
+        checkpoints.push(await options.assignmentCheckpoint?.(page))
+        await options.onPartialSync?.({ collections: [page] })
+        throw new Error('offline')
+    })
+    await chat.sync()
+    await assert.rejects(chat.assignChat(lid, 'a'), /offline/)
+    assert.deepEqual(JSON.parse(checkpoints[0] ?? '').chats, [])
+    assert.equal(await chat.getChatAssignment(lid), null)
+})
+
+test('an accepted write is delivered when a later page fails', async () => {
+    const chat = coordinator(async (options) => {
+        await options.onPartialSync?.({
+            collections: [{ collection: 'regular', state: 'success', mutations: [roster] }]
+        })
+        throw new Error('offline')
+    })
+    await assert.rejects(chat.assignChat(lid, 'a'), /offline/)
+    assert.equal((await chat.getChatAssignment(lid))?.id, 'a')
+})
+
+test('a replacement reports changed chats and survives a throwing listener', async () => {
+    const changes: WaChatAssignmentUpdate[] = []
+    const second = mutation(['deviceAgent', 'b'], { agentAction: {} })
+    const snapshot = (entry: WaAppStateMutation): WaAppStateMutation => ({
+        ...entry,
+        source: 'snapshot'
+    })
+    const pages = [
+        { mutations: [roster, second, assign('one@lid', 'a'), assign('two@lid', 'a')] },
+        { replaced: true, mutations: [snapshot(second), snapshot(assign('one@lid', 'b'))] }
+    ]
+    const chat = coordinator(
+        async () => ({
+            collections: [{ collection: 'regular', state: 'success', ...pages.shift() }]
+        }),
+        {
+            emitAgent: (event) => {
+                if (!event.agent) throw new Error('listener')
+            },
+            emitAssignment: (event) => changes.push(event)
+        }
+    )
+    await chat.sync()
+    changes.length = 0
+    await chat.sync()
+    assert.deepEqual(changes, [
+        { chatJid: 'one@lid', agentId: 'b' },
+        { chatJid: 'two@lid', agentId: null }
+    ])
+})
+
+test('reads wait for a replacement to finish', async () => {
+    const contacts = new WaContactMemoryStore()
+    let rebuilding = false
+    let started: () => void = () => undefined
+    const reached = new Promise<void>((resolve) => (started = resolve))
+    let release: () => void = () => undefined
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const lookup = contacts.getByJid.bind(contacts)
+    contacts.getByJid = async (jid) => {
+        if (rebuilding) {
+            started()
+            await held
+        }
+        return lookup(jid)
+    }
+    const chat = coordinator(
+        async () => ({
+            collections: [
+                {
+                    collection: 'regular',
+                    state: 'success',
+                    replaced: true,
+                    mutations: [assign(lid, 'a'), roster]
+                }
+            ]
+        }),
+        { contacts }
+    )
+    await chat.sync()
+    rebuilding = true
+    const second = chat.sync()
+    await reached
+    const agents = chat.getAgents()
+    // Long enough for an unguarded read to return the emptied view.
+    await new Promise((resolve) => setImmediate(resolve))
+    release()
+    await second
+    assert.equal((await agents).length, 1)
+})
+
+test('the checkpoint keeps chats beyond the default view limit', async () => {
+    const provider = new WaAppStateMemoryStore(undefined, { maxCollectionEntries: 60_000 })
+    for (let index = 0; index < 50_001; index++)
+        provider.assignments.setAssignment(`${index}@lid`, 'a')
+    let saved = ''
+    const chat = coordinator(
+        async (options) => {
+            const page = { collection: 'regular', state: 'success', mutations: [roster] } as const
+            saved = (await options.assignmentCheckpoint?.(page)) ?? ''
+            return { collections: [page] }
+        },
+        { assignments: provider.assignments }
+    )
+    await chat.sync()
+    assert.equal(JSON.parse(saved).chats.length, 50_001)
+})

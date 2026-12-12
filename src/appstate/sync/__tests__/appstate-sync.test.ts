@@ -664,6 +664,7 @@ test('regular bootstrap retains the authenticated agent snapshot across the assi
         mac: await crypto.generateSnapshotMac(key.keyData, hash, 1, 'regular')
     }).finish()
     const reference = proto.ExternalBlobReference.encode({ directPath: '/test/snapshot' }).finish()
+    const deferred: boolean[] = []
     let calls = 0
     const client = new WaAppStateSyncClient({
         serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
@@ -725,9 +726,15 @@ test('regular bootstrap retains the authenticated agent snapshot across the assi
                 version: 7
             }
         ],
+        assignmentCheckpoint: async (page) => {
+            deferred.push(page.uploadDeferred === true)
+            return undefined
+        },
         downloadExternalBlob: async () => snapshot
     })
     assert.equal(calls, 2)
+    assert.deepEqual(deferred, [true, false])
+    assert.equal(result.collections[0].uploadDeferred, undefined)
     assert.equal(result.collections[0].state, 'success')
     assert.equal(result.collections[0].replaced, true)
     assert.equal(result.collections[0].mutations?.[0].index, index)
