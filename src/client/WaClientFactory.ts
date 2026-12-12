@@ -987,7 +987,9 @@ export function buildWaClientDependencies(input: {
         appStateMutations,
         buildMessageContent: async (content) =>
             buildMediaMessageContent(mediaMessageBuildOptions, content),
-        publishStatusMessage: (input) => messageDispatch.publishStatusMessage(input)
+        publishStatusMessage: (input) => messageDispatch.publishStatusMessage(input),
+        sendMessage: (to, content, sendOptions) =>
+            messageDispatch.sendMessage(to, content, sendOptions ?? {})
     })
 
     const broadcastListCoordinator = createBroadcastListCoordinator({

@@ -1,6 +1,10 @@
+import type { Readable } from 'node:stream'
+
+import { downloadMediaMessage } from '@client/media'
 import {
     type BuildNewsletterContentOptions,
     buildNewsletterMessageContent,
+    uploadNewsletterMedia,
     type WaNewsletterBuiltContent
 } from '@client/newsletter/content'
 import { ensureTosAccepted, runMex, type WaNewsletterMexDeps } from '@client/newsletter/mex'
@@ -10,9 +14,12 @@ import type {
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterUploadMediaInput,
+    WaNewsletterUploadMediaResult,
     WaNewsletterViewReceiptInput,
     WaNewsletterVotePollInput
 } from '@client/newsletter/types'
+import type { WaDownloadMediaOptions, WaIncomingMessageEvent } from '@client/types'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
 import type { WaSendContextInfo } from '@message/context-info'
@@ -22,6 +29,7 @@ import type {
     WaMessageUploadInfo,
     WaSendMessageContent
 } from '@message/types'
+import type { Proto } from '@proto'
 import { WA_NEWSLETTER_MUTE_TYPES, WA_NEWSLETTER_MUTE_VALUES } from '@protocol/newsletter'
 import { WA_NEWSLETTER_NOTIFICATION_TAGS } from '@protocol/notification'
 import {
@@ -99,6 +107,29 @@ export interface WaNewsletterMessagingOps {
     readonly unfollow: (newsletterJid: string) => Promise<void>
     /** Mutes or unmutes the newsletter (per {@link WaNewsletterMuteInput}). */
     readonly mute: (input: WaNewsletterMuteInput) => Promise<void>
+    /**
+     * Uploads standalone plaintext media to the newsletter CDN paths and
+     * returns the reusable descriptor, without publishing a message. Channel
+     * media is stored unencrypted, so the result carries no media key: spread
+     * `url`/`directPath`/`fileSha256`/`fileLength` onto a proto message and
+     * publish it with {@link WaNewsletterMessagingOps.send}, passing `handle`
+     * as the `media_id` additional attribute when the stanza must reference
+     * the upload. Needs a connected session (the host token comes from a
+     * `media_conn` IQ).
+     */
+    readonly uploadMedia: (
+        input: WaNewsletterUploadMediaInput
+    ) => Promise<WaNewsletterUploadMediaResult>
+    /**
+     * Downloads the plaintext media attached to a newsletter message and
+     * returns a `Readable` stream, verified against the message's
+     * `fileSha256` as bytes are consumed. Caller owns the stream. Throws when
+     * the message carries no downloadable media.
+     */
+    readonly downloadMedia: (
+        source: WaIncomingMessageEvent | Proto.IMessage,
+        options?: WaDownloadMediaOptions
+    ) => Promise<Readable>
 }
 
 async function buildContent(
@@ -337,6 +368,26 @@ export function createMessagingOps(deps: WaNewsletterMessagingDeps): WaNewslette
                     value
                 }
             })
+        },
+        uploadMedia: async (input) => {
+            if (!deps.mediaTransfer || !deps.getMediaConn) {
+                throw new Error(
+                    'newsletter uploadMedia requires mediaTransfer and getMediaConn dependencies'
+                )
+            }
+            const mediaConn = await deps.getMediaConn()
+            return uploadNewsletterMedia(
+                { mediaTransfer: deps.mediaTransfer, logger: deps.logger },
+                {
+                    mediaKind: input.type,
+                    media: input.media,
+                    mimetype: input.mimetype,
+                    mediaConn
+                }
+            )
+        },
+        downloadMedia: async (source, options) => {
+            return downloadMediaMessage(source, { ...options, transfer: deps.mediaTransfer })
         }
     }
 }
