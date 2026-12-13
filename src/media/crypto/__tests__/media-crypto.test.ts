@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { access, stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 
@@ -261,6 +262,42 @@ test('encryptReadable success leaves no fallback error listener on the output', 
         plaintext
     )
     encrypted.resume()
-    await metadata
+    assert.equal(await outcomeWithin(metadata), 'resolved')
     assert.equal(encrypted.listenerCount('error'), 0)
+})
+
+test('encryptToFile resolves after the file closes with the encrypted size', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    const plaintext = Readable.from([new Uint8Array(1024).fill(1)])
+    const result = await WaMediaCrypto.encryptToFile('image', mediaKey, plaintext)
+    try {
+        assert.equal(result.fileSize, WaMediaCrypto.encryptedLength(1024))
+        assert.equal((await stat(result.filePath)).size, result.fileSize)
+    } finally {
+        await WaMediaCrypto.cleanupEncryptedFile(result.filePath)
+    }
+    await assert.rejects(() => access(result.filePath))
+})
+
+test('encryptToFile rejects when the temporary file cannot be opened', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    const previousTmpdir = process.env.TMPDIR
+    process.env.TMPDIR = '/nonexistent-zapo-enc-dir'
+    try {
+        await assert.rejects(
+            () =>
+                WaMediaCrypto.encryptToFile(
+                    'image',
+                    mediaKey,
+                    Readable.from([new Uint8Array(1024).fill(1)])
+                ),
+            /ENOENT/
+        )
+    } finally {
+        if (previousTmpdir === undefined) {
+            delete process.env.TMPDIR
+        } else {
+            process.env.TMPDIR = previousTmpdir
+        }
+    }
 })
