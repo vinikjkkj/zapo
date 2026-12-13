@@ -249,4 +249,33 @@ test('resolvePlaintextMediaPayload rejects non-WhatsApp media urls', () => {
             ?.fileLength,
         0
     )
+    for (const directPath of [
+        'ftp://mmg.whatsapp.net/x',
+        '//mmg.whatsapp.net/x',
+        ' https://evil.example/x',
+        'ht\ttps://evil.example/x',
+        'data:text/plain,x',
+        'javascript:alert(1)'
+    ]) {
+        assert.equal(
+            resolvePlaintextMediaPayload({ imageMessage: { directPath } }),
+            null,
+            directPath
+        )
+    }
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { directPath: ' https://MMG.WHATSAPP.NET/x' }
+        })?.directPath,
+        'https://mmg.whatsapp.net/x'
+    )
+    const urlSurviving = resolvePlaintextMediaPayload({
+        imageMessage: {
+            directPath: 'ftp://mmg.whatsapp.net/x',
+            url: 'https://mmg.whatsapp.net/ok'
+        }
+    })
+    assert.notEqual(urlSurviving, null)
+    assert.equal(urlSurviving?.directPath, undefined)
+    assert.equal(urlSurviving?.url, 'https://mmg.whatsapp.net/ok')
 })

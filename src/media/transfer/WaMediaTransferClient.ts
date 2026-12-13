@@ -207,6 +207,11 @@ export class WaMediaTransferClient {
         })
         const mediaKey = request.mediaKey ?? (await WaMediaCrypto.generateMediaKey())
         const prepared = await this.prepareEncryptedUpload(request, mediaKey)
+        const bodyStream = prepared.body instanceof Uint8Array ? undefined : prepared.body
+        const onBodyError = (error: Error): void => {
+            void prepared.cleanup(error)
+        }
+        bodyStream?.once('error', onBodyError)
 
         let transfer: StreamTransferResponse
         try {
@@ -224,8 +229,12 @@ export class WaMediaTransferClient {
                 contentType: request.contentType
             })
         } catch (error) {
+            bodyStream?.removeListener('error', onBodyError)
             await prepared.cleanup(toError(error))
             throw error
+        }
+        if (bodyStream?.errored) {
+            void prepared.cleanup(bodyStream.errored)
         }
 
         let metadata: Awaited<typeof prepared.metadata>
@@ -245,6 +254,7 @@ export class WaMediaTransferClient {
             throw error
         } finally {
             transfer.body?.removeListener('close', onTransferClose)
+            bodyStream?.removeListener('error', onBodyError)
         }
         this.logger?.info('media encrypted upload completed', {
             status: transfer.status
@@ -332,10 +342,32 @@ export class WaMediaTransferClient {
         const transport = parsed.protocol === 'https:' ? https : http
         return new Promise<InternalTransferResponse>((resolve, reject) => {
             let settled = false
-            const destroyUploadBody = (error: Error) => {
+            let request: http.ClientRequest | undefined
+            let onBodyError: ((error: Error) => void) | undefined
+            const destroyUploadBody = (error: Error, endRequest = false) => {
                 const body = init.body
-                if (body && !(body instanceof Uint8Array) && !body.destroyed) {
+                if (
+                    body &&
+                    !(body instanceof Uint8Array) &&
+                    !body.destroyed &&
+                    !body.readableEnded
+                ) {
+                    // Detach from the request before destroying the producer:
+                    // its error must not destroy the request, or an early
+                    // server response body becomes unreadable.
+                    if (request) {
+                        body.unpipe(request)
+                    }
+                    if (onBodyError) {
+                        body.off('error', onBodyError)
+                    }
+                    if (body.listenerCount('error') === 0) {
+                        body.once('error', () => undefined)
+                    }
                     body.destroy(error)
+                }
+                if (endRequest && request && !request.destroyed && !request.writableEnded) {
+                    request.end()
                 }
             }
             const req = transport.request(
@@ -350,13 +382,15 @@ export class WaMediaTransferClient {
                     settled = true
                     if (!req.writableEnded) {
                         destroyUploadBody(
-                            new Error('upload response received before body finished')
+                            new Error('upload response received before body finished'),
+                            true
                         )
                     }
                     res.once('close', () => {
                         if (!req.writableEnded) {
                             destroyUploadBody(
-                                new Error('upload response closed before body finished')
+                                new Error('upload response closed before body finished'),
+                                true
                             )
                         }
                     })
@@ -382,6 +416,7 @@ export class WaMediaTransferClient {
                     })
                 }
             )
+            request = req
             req.on('error', (error) => {
                 const normalized = toError(error)
                 destroyUploadBody(normalized)
@@ -408,7 +443,8 @@ export class WaMediaTransferClient {
             if (body instanceof Uint8Array) {
                 req.end(body)
             } else if (body) {
-                body.on('error', (err) => req.destroy(toError(err)))
+                onBodyError = (err) => req.destroy(toError(err))
+                body.on('error', onBodyError)
                 body.pipe(req)
             } else {
                 req.end()
@@ -495,6 +531,12 @@ export class WaMediaTransferClient {
                     : undefined,
             metadata: prepared.metadata,
             cleanup: async (error) => {
+                // Destroy both ends: the pump may be blocked writing to the
+                // encrypted output or reading a stalled plaintext source, and
+                // metadata only settles once one of those waits breaks.
+                if (!(request.plaintext instanceof Uint8Array) && !request.plaintext.destroyed) {
+                    request.plaintext.destroy(error)
+                }
                 prepared.encrypted.destroy(error)
                 await prepared.metadata.catch(() => undefined)
             }
