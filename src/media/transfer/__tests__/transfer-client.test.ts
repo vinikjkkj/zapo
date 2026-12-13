@@ -21,18 +21,22 @@ async function withServer(
     }
 }
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const delay = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms)
+        timer.unref()
+    })
 
 test('download timeout bounds time to headers, not the body stream', async () => {
     await withServer(
         (_req, res) => {
             res.writeHead(200, { 'content-type': 'application/octet-stream' })
             res.write('first')
-            setTimeout(() => res.end('second'), 150)
+            setTimeout(() => res.end('second'), 600)
         },
         async (baseUrl) => {
             const client = new WaMediaTransferClient()
-            const bytes = await client.downloadBytes({ url: `${baseUrl}/slow`, timeoutMs: 50 })
+            const bytes = await client.downloadBytes({ url: `${baseUrl}/slow`, timeoutMs: 200 })
             assert.equal(new TextDecoder().decode(bytes), 'firstsecond')
         }
     )
@@ -55,16 +59,23 @@ test('external abort still cancels a download body after headers', async () => {
             assert.equal(response.status, 200)
             const reading = client.readResponseBytes(response)
             controller.abort(new Error('caller cancelled'))
-            await assert.rejects(reading)
+            const outcome = await Promise.race([
+                reading.then(
+                    () => 'resolved',
+                    () => 'rejected'
+                ),
+                delay(2_000).then(() => 'hung')
+            ])
+            assert.equal(outcome, 'rejected')
         }
     )
 })
 
-test('early upload response close destroys the upload body', async () => {
+test('early upload response destroys the upload body and stays readable', async () => {
     await withServer(
         (_req, res) => {
             res.writeHead(413)
-            res.end('too large', () => res.destroy())
+            res.end('too large')
         },
         async (baseUrl) => {
             const client = new WaMediaTransferClient()
@@ -84,7 +95,8 @@ test('early upload response close destroys the upload body', async () => {
                 delay(2_000).then(() => new Error('body was not destroyed'))
             ])
             assert.notEqual(error.message, 'body was not destroyed')
-            response.body?.destroy()
+            const responseBytes = await client.readResponseBytes(response)
+            assert.equal(new TextDecoder().decode(responseBytes), 'too large')
         }
     )
 })
@@ -116,8 +128,47 @@ test('uploadEncrypted settles when the server closes early', async () => {
                     ),
                 delay(3_000).then(() => 'hung')
             ])
-            assert.notEqual(outcome, 'hung')
+            assert.equal(outcome, 'rejected')
             plaintext.destroy()
+        }
+    )
+})
+
+test('uploadEncrypted settles when the plaintext source stalls', async () => {
+    await withServer(
+        (_req, res) => {
+            res.writeHead(500)
+            res.end('nope')
+        },
+        async (baseUrl) => {
+            const client = new WaMediaTransferClient()
+            let pushed = false
+            const plaintext = new Readable({
+                read() {
+                    // One chunk so the request reaches the server, then the
+                    // source stalls and never ends.
+                    if (!pushed) {
+                        pushed = true
+                        this.push(new Uint8Array(64 * 1024).fill(1))
+                    }
+                }
+            })
+            const outcome = await Promise.race([
+                client
+                    .uploadEncrypted({
+                        url: `${baseUrl}/upload`,
+                        mediaType: 'image',
+                        plaintext,
+                        timeoutMs: 5_000
+                    })
+                    .then(
+                        () => 'resolved',
+                        () => 'rejected'
+                    ),
+                delay(3_000).then(() => 'hung')
+            ])
+            assert.equal(outcome, 'rejected')
+            assert.equal(plaintext.destroyed, true)
         }
     )
 })
