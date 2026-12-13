@@ -782,6 +782,20 @@ export class WaMessageCoordinator {
             jpegThumbnail: input.image.jpegThumbnail
         }
         if (isNewsletterJid(recipientJid)) {
+            // Channels have no view-once or disappearing messages; reject
+            // before uploading so neither half is published without them.
+            const unsupported: string[] = []
+            if (options.viewOnce) unsupported.push('viewOnce')
+            if (options.expirationSeconds) unsupported.push('expirationSeconds')
+            if (options.ephemeralSettingTimestamp !== undefined) {
+                unsupported.push('ephemeralSettingTimestamp')
+            }
+            if (options.disappearingModeTrigger !== undefined) {
+                unsupported.push('disappearingModeTrigger')
+            }
+            if (unsupported.length > 0) {
+                throw new Error(`newsletter sends do not support: ${unsupported.join(', ')}`)
+            }
             const upload = await this.uploadNewsletterMedia({
                 type: 'video',
                 media: input.video.media,

@@ -220,18 +220,17 @@ test('sendLivePhoto passes viewOnce and expiration to the motion video only', as
     })
 })
 
-test('sendLivePhoto passes viewOnce and expiration to a newsletter motion video', async () => {
+test('sendLivePhoto rejects viewOnce and expiration for newsletters before uploading', async () => {
     const harness = createHarness()
 
-    await harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT, {
-        id: 'still-id',
-        viewOnce: true,
-        expirationSeconds: 86_400
-    })
-
-    assert.deepEqual(harness.chatSends[1].options, {
-        viewOnce: true,
-        expirationSeconds: 86_400,
-        additionalAttributes: { media_id: 'HANDLE-1' }
-    })
+    await assert.rejects(
+        harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT, {
+            id: 'still-id',
+            viewOnce: true,
+            expirationSeconds: 86_400
+        }),
+        /newsletter sends do not support: viewOnce, expirationSeconds/
+    )
+    assert.equal(harness.newsletterUploads.length, 0)
+    assert.equal(harness.chatSends.length, 0)
 })
