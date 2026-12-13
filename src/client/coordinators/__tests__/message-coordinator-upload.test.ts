@@ -84,9 +84,6 @@ function createUploadCoordinator(mediaUploadOptions: WaMediaMessageOptions): WaM
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
         getOwnJids: () => [],
-        sendNewsletterMessage: async () => {
-            throw new Error('sendNewsletterMessage not stubbed')
-        },
         uploadNewsletterMedia: async () => {
             throw new Error('uploadNewsletterMedia not stubbed')
         }

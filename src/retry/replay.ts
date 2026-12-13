@@ -338,6 +338,9 @@ export class WaRetryReplayService {
         if (isStatus) {
             metaAttrs.status_setting = payload.statusSetting ?? 'contacts'
         }
+        if (payload.isGroupStatus) {
+            metaAttrs.is_group_status = 'true'
+        }
         if (isHostedDeviceJid(requesterJid)) {
             metaAttrs.sender_intent = 'hosted'
         }

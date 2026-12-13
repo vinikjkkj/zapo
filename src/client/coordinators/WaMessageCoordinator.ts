@@ -18,8 +18,6 @@ import {
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import type {
-    WaNewsletterSendOptions,
-    WaNewsletterSendResult,
     WaNewsletterUploadMediaInput,
     WaNewsletterUploadMediaResult
 } from '@client/newsletter/types'
@@ -104,12 +102,6 @@ export interface WaMessageCoordinatorDeps {
      * stored with the parent.
      */
     readonly getOwnJids: () => readonly (string | undefined)[]
-    /** Publishes to a newsletter; backs the channel path of {@link WaMessageCoordinator.sendLivePhoto}. */
-    readonly sendNewsletterMessage: (
-        newsletterJid: string,
-        content: WaSendMessageContent,
-        options?: WaNewsletterSendOptions
-    ) => Promise<WaNewsletterSendResult>
     /** Plaintext newsletter upload; backs the channel path of {@link WaMessageCoordinator.sendLivePhoto}. */
     readonly uploadNewsletterMedia: (
         input: WaNewsletterUploadMediaInput
@@ -369,7 +361,6 @@ export class WaMessageCoordinator {
     private readonly isGroupHistorySendEnabled: () => boolean
     private readonly getAbPropNumber: (name: WaAbPropName) => number
     private readonly getOwnJids: () => readonly (string | undefined)[]
-    private readonly sendNewsletterMessage: WaMessageCoordinatorDeps['sendNewsletterMessage']
     private readonly uploadNewsletterMedia: WaMessageCoordinatorDeps['uploadNewsletterMedia']
 
     public constructor(deps: WaMessageCoordinatorDeps) {
@@ -387,7 +378,6 @@ export class WaMessageCoordinator {
         this.isGroupHistorySendEnabled = deps.isGroupHistorySendEnabled
         this.getAbPropNumber = deps.getAbPropNumber
         this.getOwnJids = deps.getOwnJids
-        this.sendNewsletterMessage = deps.sendNewsletterMessage
         this.uploadNewsletterMedia = deps.uploadNewsletterMedia
     }
 
@@ -771,15 +761,19 @@ export class WaMessageCoordinator {
             jpegThumbnail: input.image.jpegThumbnail
         }
         if (isNewsletterJid(recipientJid)) {
-            const image = await this.sendNewsletterMessage(recipientJid, imageContent, {
-                stanzaId: options.id
-            })
             const upload = await this.uploadNewsletterMedia({
                 type: 'video',
                 media: input.video.media,
                 mimetype: input.video.mimetype
             })
-            const video = await this.sendNewsletterMessage(
+            if (!upload.handle) {
+                throw new Error(
+                    'newsletter live photo upload returned no media handle; ' +
+                        'the motion video cannot be published without media_id'
+                )
+            }
+            const image = await this.send(recipientJid, imageContent, options)
+            const video = await this.send(
                 recipientJid,
                 {
                     videoMessage: {
@@ -806,7 +800,7 @@ export class WaMessageCoordinator {
                         }
                     }
                 },
-                upload.handle ? { additionalAttributes: { media_id: upload.handle } } : undefined
+                { additionalAttributes: { media_id: upload.handle } }
             )
             return { image, video }
         }
@@ -816,7 +810,9 @@ export class WaMessageCoordinator {
             id: image.id,
             fromMe: true,
             ...(isGroupJid(recipientJid)
-                ? { participant: this.getOwnJids().find((jid) => jid !== undefined) }
+                ? {
+                      participant: this.getOwnJids().find((jid) => jid?.endsWith('@lid'))
+                  }
                 : {})
         }
         const video = await this.send(recipientJid, {

@@ -55,6 +55,10 @@ export interface WaRetryPlaintextReplayPayload {
     // status@broadcast routing metadata to echo on retry; preserves the
     // original audience (contacts / allowlist / denylist / close_friends).
     readonly statusSetting?: string
+    // group status routing marker to echo on retry; without it the resent
+    // stanza loses <meta is_group_status="true"/> and renders as a plain
+    // group message.
+    readonly isGroupStatus?: boolean
 }
 
 export interface WaRetryEncryptedReplayPayload {

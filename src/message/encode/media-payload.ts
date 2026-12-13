@@ -59,7 +59,10 @@ function buildPayload(
         fileSha256,
         fileEncSha256,
         mimetype: fields.mimetype ?? undefined,
-        fileLength: fields.fileLength ? longToNumber(fields.fileLength) : undefined
+        fileLength:
+            fields.fileLength === null || fields.fileLength === undefined
+                ? undefined
+                : longToNumber(fields.fileLength)
     }
 }
 
@@ -126,6 +129,15 @@ interface PlaintextMediaProtoFields extends DownloadableMediaProtoFields {
     readonly url?: string | null
 }
 
+function isWhatsAppMediaUrl(value: string): boolean {
+    try {
+        const parsed = new URL(value)
+        return parsed.protocol === 'https:' && parsed.hostname.endsWith('.whatsapp.net')
+    } catch {
+        return false
+    }
+}
+
 function buildPlaintextPayload(
     mediaType: MediaCryptoType,
     fields: PlaintextMediaProtoFields
@@ -133,17 +145,26 @@ function buildPlaintextPayload(
     if (fields.mediaKey) {
         return null
     }
-    if (!fields.directPath && !fields.url) {
+    const url = fields.url && isWhatsAppMediaUrl(fields.url) ? fields.url : undefined
+    const directPath =
+        fields.directPath &&
+        (!/^https?:\/\//i.test(fields.directPath) || isWhatsAppMediaUrl(fields.directPath))
+            ? fields.directPath
+            : undefined
+    if (!directPath && !url) {
         return null
     }
     const fileSha256 = fields.fileSha256 instanceof Uint8Array ? fields.fileSha256 : undefined
     return {
         mediaType,
-        directPath: fields.directPath ?? undefined,
-        url: fields.url ?? undefined,
+        directPath,
+        url,
         fileSha256,
         mimetype: fields.mimetype ?? undefined,
-        fileLength: fields.fileLength ? longToNumber(fields.fileLength) : undefined
+        fileLength:
+            fields.fileLength === null || fields.fileLength === undefined
+                ? undefined
+                : longToNumber(fields.fileLength)
     }
 }
 
@@ -155,7 +176,9 @@ function buildPlaintextPayload(
  *
  * Returns `null` when `message` is absent, carries no media, carries a
  * `mediaKey` (encrypted media belongs to {@link resolveMediaPayload}), or
- * lacks both `directPath` and `url`. Supported kinds mirror
+ * lacks both `directPath` and `url`, or carries only a `url` that is not an
+ * https WhatsApp media host (message-carried URLs are never fetched blindly).
+ * Supported kinds mirror
  * {@link resolveMediaPayload} minus the group-history bundle, which is always
  * encrypted.
  *

@@ -18,13 +18,14 @@ interface SendCall {
 interface LivePhotoHarness {
     readonly coordinator: WaMessageCoordinator
     readonly chatSends: SendCall[]
-    readonly newsletterSends: SendCall[]
     readonly newsletterUploads: { type: string; mimetype: string }[]
 }
 
-function createHarness(ownJids: readonly (string | undefined)[] = []): LivePhotoHarness {
+function createHarness(
+    ownJids: readonly (string | undefined)[] = [],
+    uploadHandle: string | null = 'HANDLE-1'
+): LivePhotoHarness {
     const chatSends: SendCall[] = []
-    const newsletterSends: SendCall[] = []
     const newsletterUploads: { type: string; mimetype: string }[] = []
     const deps = {
         messageDispatch: {
@@ -46,20 +47,12 @@ function createHarness(ownJids: readonly (string | undefined)[] = []): LivePhoto
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
         getOwnJids: () => ownJids,
-        sendNewsletterMessage: async (
-            to: string,
-            content: WaSendMessageContent,
-            options?: unknown
-        ) => {
-            newsletterSends.push({ to, content, options })
-            return { id: `news-${newsletterSends.length}` }
-        },
         uploadNewsletterMedia: async (input: { type: string; mimetype: string }) => {
             newsletterUploads.push({ type: input.type, mimetype: input.mimetype })
             return {
                 url: 'https://mmg.whatsapp.net/v/motion',
                 directPath: '/v/motion',
-                handle: 'HANDLE-1',
+                handle: uploadHandle ?? undefined,
                 fileSha256: new Uint8Array([1, 2, 3]),
                 fileLength: 999,
                 mediaId: '42'
@@ -69,7 +62,6 @@ function createHarness(ownJids: readonly (string | undefined)[] = []): LivePhoto
     return {
         coordinator: new WaMessageCoordinator(deps),
         chatSends,
-        newsletterSends,
         newsletterUploads
     }
 }
@@ -99,7 +91,6 @@ test('sendLivePhoto sends still then associated motion video in a 1:1 chat', asy
     assert.equal(result.image.id, 'chat-1')
     assert.equal(result.video.id, 'chat-2')
     assert.equal(harness.chatSends.length, 2)
-    assert.equal(harness.newsletterSends.length, 0)
 
     const still = harness.chatSends[0].content as { type: string; caption?: string }
     assert.equal(still.type, 'image')
@@ -145,16 +136,16 @@ test('sendLivePhoto publishes plaintext halves to a newsletter with the media ha
 
     const result = await harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT)
 
-    assert.equal(result.image.id, 'news-1')
-    assert.equal(result.video.id, 'news-2')
-    assert.equal(harness.chatSends.length, 0)
+    assert.equal(result.image.id, 'chat-1')
+    assert.equal(result.video.id, 'chat-2')
+    assert.equal(harness.chatSends.length, 2)
     assert.deepEqual(harness.newsletterUploads, [{ type: 'video', mimetype: 'video/mp4' }])
 
-    const still = harness.newsletterSends[0].content as { type: string; caption?: string }
+    const still = harness.chatSends[0].content as { type: string; caption?: string }
     assert.equal(still.type, 'image')
     assert.equal(still.caption, 'hi')
 
-    const motion = harness.newsletterSends[1].content as Proto.IMessage
+    const motion = harness.chatSends[1].content as Proto.IMessage
     assert.equal(motion.videoMessage?.url, 'https://mmg.whatsapp.net/v/motion')
     assert.equal(motion.videoMessage?.directPath, '/v/motion')
     assert.equal(motion.videoMessage?.fileLength, 999)
@@ -166,10 +157,10 @@ test('sendLivePhoto publishes plaintext halves to a newsletter with the media ha
     )
     assert.deepEqual(association?.parentMessageKey, {
         remoteJid: '120363000000000000@newsletter',
-        id: 'news-1',
+        id: 'chat-1',
         fromMe: true
     })
-    assert.deepEqual(harness.newsletterSends[1].options, {
+    assert.deepEqual(harness.chatSends[1].options, {
         additionalAttributes: { media_id: 'HANDLE-1' }
     })
 })
@@ -186,4 +177,28 @@ test('sendLivePhoto honors an explicit presentation offset', async () => {
         motionPhotoPresentationOffsetMs?: number
     }
     assert.equal(motion.motionPhotoPresentationOffsetMs, 1500)
+})
+
+test('sendLivePhoto refuses a newsletter motion upload without a media handle', async () => {
+    const harness = createHarness([], null)
+
+    await assert.rejects(
+        () => harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT),
+        /no media handle/
+    )
+    assert.equal(harness.chatSends.length, 0)
+})
+
+test('sendLivePhoto omits the group participant when no own LID is known', async () => {
+    const harness = createHarness([undefined, '5511000000000@s.whatsapp.net'])
+
+    await harness.coordinator.sendLivePhoto('120363000000000000@g.us', INPUT)
+
+    const motion = harness.chatSends[1].content as {
+        messageContextInfo?: Proto.IMessageContextInfo
+    }
+    assert.equal(
+        motion.messageContextInfo?.messageAssociation?.parentMessageKey?.participant,
+        undefined
+    )
 })

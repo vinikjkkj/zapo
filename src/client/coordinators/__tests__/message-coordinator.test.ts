@@ -58,9 +58,6 @@ function createCoordinator(
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
         getOwnJids: () => [],
-        sendNewsletterMessage: async () => {
-            throw new Error('sendNewsletterMessage not stubbed')
-        },
         uploadNewsletterMedia: async () => {
             throw new Error('uploadNewsletterMedia not stubbed')
         },
@@ -235,9 +232,6 @@ function createSyncSessionCoordinator(options: { readonly reissueFails?: boolean
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
         getOwnJids: () => [],
-        sendNewsletterMessage: async () => {
-            throw new Error('sendNewsletterMessage not stubbed')
-        },
         uploadNewsletterMedia: async () => {
             throw new Error('uploadNewsletterMedia not stubbed')
         }

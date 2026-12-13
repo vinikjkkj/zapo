@@ -179,6 +179,10 @@ export interface WaGroupHistoryAudience {
  * Members a group-history bundle is addressed to. Empty for every other
  * message, which is what keeps the restricted fanout scoped to bundles.
  */
+function isGroupStatusMessage(message: Proto.IMessage): boolean {
+    return Boolean(message.groupStatusMessage || message.groupStatusMessageV2)
+}
+
 function resolveGroupHistoryReceivers(message: Proto.IMessage): readonly string[] {
     const metadata = unwrapMessage(message).messageHistoryBundle?.messageHistoryMetadata
     return metadata?.historyReceivers ?? []
@@ -1227,7 +1231,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: groupJid,
             type,
-            plaintext
+            plaintext,
+            ...(isGroupStatusMessage(envelope.message) ? { isGroupStatus: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {
@@ -1424,7 +1429,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: groupJid,
             type,
-            plaintext
+            plaintext,
+            ...(isGroupStatusMessage(envelope.message) ? { isGroupStatus: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {
