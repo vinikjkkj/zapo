@@ -140,6 +140,30 @@ test('newsletter guard rejects unsupported fields smuggled through contextInfo.r
         () => assertNewsletterSendCompatible({ raw: { stanzaId: 'quoted-id' } }, {}),
         /contextInfo\.raw\.stanzaId/
     )
+    assert.throws(
+        () =>
+            assertNewsletterSendCompatible(
+                { raw: { disappearingMode: { initiatorDeviceJid: '123:4@s.whatsapp.net' } } },
+                {}
+            ),
+        /contextInfo\.raw\.disappearingMode/
+    )
+    assert.throws(
+        () =>
+            assertNewsletterSendCompatible(
+                { raw: { disappearingMode: { initiatedByMe: true } } },
+                {}
+            ),
+        /contextInfo\.raw\.disappearingMode/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { groupSubject: '' } }, {}),
+        /contextInfo\.raw group invite reply/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { parentGroupJid: '' } }, {}),
+        /contextInfo\.raw group invite reply/
+    )
     assert.doesNotThrow(() =>
         assertNewsletterSendCompatible({ raw: { expiration: 0, disappearingMode: {} } }, {})
     )

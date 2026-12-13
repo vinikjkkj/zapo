@@ -2194,7 +2194,10 @@ export function assertNewsletterSendCompatible(
             if (raw.stanzaId) unsupported.push('contextInfo.raw.stanzaId (quote)')
             if (raw.mentionedJid?.length) unsupported.push('contextInfo.raw.mentionedJid')
             if (raw.isSpoiler === true) unsupported.push('contextInfo.raw.isSpoiler')
-            if (raw.groupSubject || raw.parentGroupJid) {
+            if (
+                (raw.groupSubject !== undefined && raw.groupSubject !== null) ||
+                (raw.parentGroupJid !== undefined && raw.parentGroupJid !== null)
+            ) {
                 unsupported.push('contextInfo.raw group invite reply (groupSubject/parentGroupJid)')
             }
             if (raw.expiration) unsupported.push('contextInfo.raw.expiration')
@@ -2209,7 +2212,11 @@ export function assertNewsletterSendCompatible(
                 ((raw.disappearingMode.initiator !== undefined &&
                     raw.disappearingMode.initiator !== null) ||
                     (raw.disappearingMode.trigger !== undefined &&
-                        raw.disappearingMode.trigger !== null))
+                        raw.disappearingMode.trigger !== null) ||
+                    (raw.disappearingMode.initiatorDeviceJid !== undefined &&
+                        raw.disappearingMode.initiatorDeviceJid !== null) ||
+                    (raw.disappearingMode.initiatedByMe !== undefined &&
+                        raw.disappearingMode.initiatedByMe !== null))
             ) {
                 unsupported.push('contextInfo.raw.disappearingMode')
             }
