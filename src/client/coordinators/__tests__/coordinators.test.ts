@@ -278,6 +278,41 @@ test('message dispatch emits message_send with the outbound proto and destinatio
     assert.ok(events[0]?.message)
 })
 
+test('message dispatch sends text as view-once only when options.viewOnce is set', async () => {
+    const events: WaOutgoingMessageEvent[] = []
+    const coordinator = createMessageDispatchCoordinator(new WaGroupMetadataMemoryStore(), {
+        meJid: '5511000000000@s.whatsapp.net',
+        emitMessageSend: (event) => events.push(event),
+        buildMessageContent: async (content) => ({
+            message:
+                typeof content === 'string'
+                    ? { conversation: content }
+                    : { extendedTextMessage: { text: (content as { text: string }).text } }
+        })
+    })
+    const to = '5511999999999@s.whatsapp.net'
+    const text = { type: 'text', text: 'once' } as const
+    // The mocked signal/crypto deps reject after the event fires, as in the test above.
+    await coordinator.sendMessage(to, text, { viewOnce: true }).catch(() => undefined)
+    await coordinator.sendMessage(to, 'once', { viewOnce: true }).catch(() => undefined)
+    await coordinator.sendMessage(to, text, {}).catch(() => undefined)
+    await coordinator
+        .sendMessage(to, text, { viewOnce: true, mentions: ['5511888888888@lid'] })
+        .catch(() => undefined)
+
+    assert.equal(events.length, 4)
+    assert.equal(events[0]?.message.extendedTextMessage?.text, 'once')
+    assert.equal(events[0]?.message.extendedTextMessage?.viewOnce, true)
+    assert.equal(events[1]?.message.conversation, undefined)
+    assert.equal(events[1]?.message.extendedTextMessage?.text, 'once')
+    assert.equal(events[1]?.message.extendedTextMessage?.viewOnce, true)
+    assert.equal(events[2]?.message.extendedTextMessage?.viewOnce, undefined)
+    assert.equal(events[3]?.message.extendedTextMessage?.viewOnce, true)
+    assert.deepEqual(events[3]?.message.extendedTextMessage?.contextInfo?.mentionedJid, [
+        '5511888888888@lid'
+    ])
+})
+
 test('message dispatch keeps a user messageAssociation next to the injected secret and icdc', async () => {
     const messageAssociation: Proto.IMessageAssociation = {
         associationType: proto.MessageAssociation.AssociationType.MEDIA_ALBUM,

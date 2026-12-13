@@ -462,7 +462,11 @@ export interface WaSendMessageOptions extends WaMessagePublishOptions {
     readonly disableDirectEphemeralAutoInject?: boolean
     /** Raw child nodes appended to the `<message>` stanza. Escape hatch for protocol features the typed API doesn't cover. */
     readonly customNodes?: readonly BinaryNode[]
-    /** Wrap the outgoing message as view-once. Only valid for image/video/audio content. */
+    /**
+     * Send the message as view-once. Supported for image, video, ptv, audio and
+     * text content (a plain string or `{ type: 'text' }`, sent with
+     * `extendedTextMessage.viewOnce`). Ignored for every other content type.
+     */
     readonly viewOnce?: boolean
     /**
      * Edit a previously-sent message: the `content` argument becomes the new payload
