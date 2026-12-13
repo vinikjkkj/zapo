@@ -113,7 +113,11 @@ export function resolveMediaPayload(
 export interface WaResolvedPlaintextMediaPayload {
     /** Media kind: image, video, gif, audio, ptt, document, sticker, or ptv. */
     readonly mediaType: MediaCryptoType
-    /** Server-relative path of the plaintext blob on the media CDN, when present. */
+    /**
+     * Server-relative path of the plaintext blob on the media CDN, when
+     * present. May instead be an absolute https WhatsApp media URL (stored in
+     * canonical form) when the message carried one in `directPath`.
+     */
     readonly directPath?: string
     /** Absolute CDN URL of the plaintext blob, when present. */
     readonly url?: string
@@ -129,12 +133,14 @@ interface PlaintextMediaProtoFields extends DownloadableMediaProtoFields {
     readonly url?: string | null
 }
 
-function isWhatsAppMediaUrl(value: string): boolean {
+function canonicalWhatsAppMediaUrl(value: string): string | undefined {
     try {
         const parsed = new URL(value)
         return parsed.protocol === 'https:' && parsed.hostname.endsWith('.whatsapp.net')
+            ? parsed.href
+            : undefined
     } catch {
-        return false
+        return undefined
     }
 }
 
@@ -145,12 +151,12 @@ function buildPlaintextPayload(
     if (fields.mediaKey) {
         return null
     }
-    const url = fields.url && isWhatsAppMediaUrl(fields.url) ? fields.url : undefined
-    const directPath =
-        fields.directPath &&
-        (!/^https?:\/\//i.test(fields.directPath) || isWhatsAppMediaUrl(fields.directPath))
-            ? fields.directPath
-            : undefined
+    const url = fields.url ? canonicalWhatsAppMediaUrl(fields.url) : undefined
+    const directPath = !fields.directPath
+        ? undefined
+        : /^https?:\/\//i.test(fields.directPath)
+          ? canonicalWhatsAppMediaUrl(fields.directPath)
+          : fields.directPath
     if (!directPath && !url) {
         return null
     }
@@ -176,8 +182,10 @@ function buildPlaintextPayload(
  *
  * Returns `null` when `message` is absent, carries no media, carries a
  * `mediaKey` (encrypted media belongs to {@link resolveMediaPayload}), or
- * lacks both `directPath` and `url`, or carries only a `url` that is not an
- * https WhatsApp media host (message-carried URLs are never fetched blindly).
+ * lacks both `directPath` and `url`, or carries only absolute URLs that are
+ * not https WhatsApp media hosts (message-carried URLs are never fetched
+ * blindly). Validated absolute URLs are stored in canonical form; relative
+ * `directPath` values pass through unchanged.
  * Supported kinds mirror
  * {@link resolveMediaPayload} minus the group-history bundle, which is always
  * encrypted.
