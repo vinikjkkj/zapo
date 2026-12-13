@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { hkdf } from '@crypto/core/hkdf'
@@ -161,4 +162,64 @@ test('media retry crypto rejects a wrong-sized media key or iv', async () => {
             stanzaId: STANZA_ID
         })
     )
+})
+
+test('encryptReadable metadata settles when the output is destroyed without an error', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                // Larger than the output buffer so the pump blocks on drain.
+                this.push(new Uint8Array(1024 * 1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy()
+    const outcome = await Promise.race([
+        metadata.then(
+            () => 'resolved',
+            () => 'rejected'
+        ),
+        new Promise((resolve) => setTimeout(() => resolve('hung'), 2_000))
+    ])
+    assert.equal(outcome, 'rejected')
+    assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable metadata settles when the output closes during a stalled read', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                this.push(new Uint8Array(1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    encrypted.resume()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy()
+    const outcome = await Promise.race([
+        metadata.then(
+            () => 'resolved',
+            () => 'rejected'
+        ),
+        new Promise((resolve) => setTimeout(() => resolve('hung'), 2_000))
+    ])
+    assert.equal(outcome, 'rejected')
+    assert.equal(plaintext.destroyed, true)
 })

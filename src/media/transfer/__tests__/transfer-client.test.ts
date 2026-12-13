@@ -172,3 +172,55 @@ test('uploadEncrypted settles when the plaintext source stalls', async () => {
         }
     )
 })
+
+test('uploadEncrypted request failure rejects without an unhandled body error', async () => {
+    await withServer(
+        (req) => {
+            req.socket.destroy()
+        },
+        async (baseUrl) => {
+            const client = new WaMediaTransferClient()
+            const plaintext = new Readable({
+                read() {
+                    this.push(new Uint8Array(64 * 1024).fill(1))
+                }
+            })
+            const outcome = await Promise.race([
+                client
+                    .uploadEncrypted({
+                        url: `${baseUrl}/upload`,
+                        mediaType: 'image',
+                        plaintext,
+                        timeoutMs: 5_000
+                    })
+                    .then(
+                        () => 'resolved',
+                        () => 'rejected'
+                    ),
+                delay(3_000).then(() => 'hung')
+            ])
+            assert.equal(outcome, 'rejected')
+            assert.equal(plaintext.destroyed, true)
+        }
+    )
+})
+
+test('genuine upload source failure still propagates to the request', async () => {
+    await withServer(
+        () => {
+            // Never respond; only the source failure can settle the upload.
+        },
+        async (baseUrl) => {
+            const client = new WaMediaTransferClient()
+            const body = new PassThrough()
+            body.write(new Uint8Array(1024))
+            const upload = client.uploadStream({
+                url: `${baseUrl}/upload`,
+                body,
+                timeoutMs: 5_000
+            })
+            body.destroy(new Error('source exploded'))
+            await assert.rejects(upload, /source exploded/)
+        }
+    )
+})

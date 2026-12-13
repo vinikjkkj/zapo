@@ -374,6 +374,19 @@ async function pumpEncryption(
     hmac.update(keys.iv)
     sidecar?.push(keys.iv)
 
+    // If the consumer destroys the output (with or without an error) while
+    // the pump is blocked reading a stalled source, break that read so the
+    // metadata promise settles instead of waiting for a future chunk.
+    const onOutputGone = (error?: Error): void => {
+        if (!output.writableEnded && !plaintext.destroyed) {
+            plaintext.destroy(error ?? new Error('encryption output closed before it finished'))
+        }
+    }
+    const onOutputError = (error: Error): void => onOutputGone(error)
+    const onOutputClose = (): void => onOutputGone()
+    output.once('error', onOutputError)
+    output.once('close', onOutputClose)
+
     const consumeCiphertext = async (raw: Buffer): Promise<void> => {
         if (raw.byteLength === 0) return
         const bytes = toBytesView(raw)
@@ -425,6 +438,14 @@ async function pumpEncryption(
         const normalized = toError(error)
         output.destroy(normalized)
         throw normalized
+    } finally {
+        if (!output.closed && output.listenerCount('error') <= 1) {
+            // A destroy(error) may still be pending emission; never leave
+            // the output without an error listener.
+            output.once('error', () => undefined)
+        }
+        output.off('error', onOutputError)
+        output.off('close', onOutputClose)
     }
 }
 
@@ -432,27 +453,55 @@ async function writeChunkToWritable(stream: Writable, chunk: Uint8Array): Promis
     if (chunk.byteLength === 0) {
         return
     }
+    if (stream.destroyed || stream.writableEnded) {
+        throw stream.errored ?? new Error('cannot write to a destroyed stream')
+    }
     if (stream.write(chunk)) {
         return
     }
     await new Promise<void>((resolve, reject) => {
-        const onDrain = (): void => {
-            stream.off('error', onError)
-            resolve()
-        }
-        const onError = (err: Error): void => {
+        const settle = (error?: Error): void => {
             stream.off('drain', onDrain)
-            reject(err)
+            stream.off('error', onError)
+            stream.off('close', onClose)
+            if (error) {
+                reject(error)
+            } else {
+                resolve()
+            }
         }
+        const onDrain = (): void => settle()
+        const onError = (err: Error): void => settle(err)
+        // destroy() without an error emits only 'close'; the pending write
+        // must still settle instead of waiting for a drain that never comes.
+        const onClose = (): void =>
+            settle(stream.errored ?? new Error('stream closed while a write was pending'))
         stream.once('drain', onDrain)
         stream.once('error', onError)
+        stream.once('close', onClose)
     })
 }
 
 async function endWritable(stream: Writable): Promise<void> {
+    if (stream.destroyed) {
+        throw stream.errored ?? new Error('cannot end a destroyed stream')
+    }
     return new Promise((resolve, reject) => {
-        stream.on('error', reject)
-        stream.end(() => resolve())
+        const settle = (error?: Error): void => {
+            stream.off('error', onError)
+            stream.off('close', onClose)
+            if (error) {
+                reject(error)
+            } else {
+                resolve()
+            }
+        }
+        const onError = (err: Error): void => settle(err)
+        const onClose = (): void =>
+            settle(stream.errored ?? new Error('stream closed before it finished'))
+        stream.once('error', onError)
+        stream.once('close', onClose)
+        stream.end(() => settle())
     })
 }
 
