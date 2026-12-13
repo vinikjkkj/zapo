@@ -215,6 +215,15 @@ export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {
         const media = message[field]
         if (media) return { ...message, [field]: { ...media, viewOnce: true } }
     }
+    for (const field of ['groupStatusMessage', 'groupStatusMessageV2'] as const) {
+        const envelope = message[field]
+        if (envelope?.message) {
+            const inner = wrapAsViewOnce(envelope.message)
+            if (inner !== envelope.message) {
+                return { ...message, [field]: { ...envelope, message: inner } }
+            }
+        }
+    }
     return message
 }
 

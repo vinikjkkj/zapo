@@ -222,6 +222,11 @@ test('view-once helpers wrap supported media and reject incompatible payloads', 
     assert.deepEqual(passthrough, { conversation: 'hi' })
     const wrappedRaw = { ephemeralMessage: { message: { imageMessage: {} } } }
     assert.equal(wrapAsViewOnce(wrappedRaw), wrappedRaw)
+
+    const groupStatus = wrapAsViewOnce({
+        groupStatusMessageV2: { message: { imageMessage: { url: 'g' } } }
+    })
+    assert.equal(groupStatus.groupStatusMessageV2?.message?.imageMessage?.viewOnce, true)
 })
 
 test('resolveButtonAddonKind classifies list/interactive incl. documentWithCaption wrap', () => {

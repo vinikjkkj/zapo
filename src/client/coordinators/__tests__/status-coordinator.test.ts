@@ -151,6 +151,7 @@ interface GroupStatusSendCall {
     readonly to: string
     readonly content: Proto.IMessage
     readonly customNodes?: readonly { tag: string; attrs: Record<string, string> }[]
+    readonly disableGroupEphemeralAutoInject?: boolean
 }
 
 function createGroupStatusCoordinator(
@@ -168,7 +169,8 @@ function createGroupStatusCoordinator(
             sends.push({
                 to,
                 content: content as Proto.IMessage,
-                customNodes: options?.customNodes
+                customNodes: options?.customNodes,
+                disableGroupEphemeralAutoInject: options?.disableGroupEphemeralAutoInject
             })
             return fakePublishResult('group-status-1')
         }
@@ -203,6 +205,7 @@ test('sendGroupStatus wraps styled text with isGroupStatus and the meta stanza n
     assert.equal(inner?.extendedTextMessage?.contextInfo?.isGroupStatus, true)
     assert.equal(inner?.extendedTextMessage?.contextInfo?.statusAudienceMetadata, undefined)
     assert.deepEqual(sends[0].customNodes, [{ tag: 'meta', attrs: { is_group_status: 'true' } }])
+    assert.equal(sends[0].disableGroupEphemeralAutoInject, true)
 })
 
 test('sendGroupStatus stamps custom-list audience metadata on media content', async () => {
@@ -294,6 +297,15 @@ test('sendGroupStatus rejects non-group jids and incomplete custom lists', async
                 '120363000000000000@g.us',
                 { type: 'text', text: 'x' },
                 { audience: { type: 'custom-list', name: '', emoji: '🏠' } }
+            ),
+        /requires a name and an emoji/
+    )
+    await assert.rejects(
+        () =>
+            coordinator.sendGroupStatus(
+                '120363000000000000@g.us',
+                { type: 'text', text: 'x' },
+                { audience: { type: 'custom-list', name: '   ', emoji: '🏠' } }
             ),
         /requires a name and an emoji/
     )

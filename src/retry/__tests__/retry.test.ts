@@ -471,6 +471,52 @@ test('retry replay service emits status@broadcast retry with meta and no address
     assert.equal(node.content[1].attrs.count, '1')
 })
 
+test('retry replay service echoes the group status meta marker', async () => {
+    const sendNodeCalls: BinaryNode[] = []
+    const service = new WaRetryReplayService({
+        logger: createLogger(),
+        messageClient: {
+            sendEncrypted: async () => undefined,
+            sendMessageNode: async (node: BinaryNode) => {
+                sendNodeCalls.push(node)
+            }
+        } as unknown as WaMessageClient,
+        signalProtocol: {
+            encryptMessage: async () => ({
+                type: 'msg' as const,
+                ciphertext: new Uint8Array([1, 2, 3])
+            })
+        } as unknown as SignalProtocol,
+        getCurrentCredentials: () => null,
+        sessionResolver: NOOP_SESSION_RESOLVER
+    })
+
+    const now = Date.now()
+    const outbound: WaRetryOutboundMessageRecord = {
+        messageId: 'm-group-status-1',
+        toJid: '120363000000000000@g.us',
+        replayMode: 'plaintext',
+        replayPayload: {
+            mode: 'plaintext',
+            to: '120363000000000000@g.us',
+            type: 'text',
+            plaintext: new Uint8Array([1, 2, 3, 4]),
+            isGroupStatus: true
+        },
+        state: 'pending',
+        updatedAtMs: now,
+        expiresAtMs: now + 60_000
+    }
+    const result = await service.resendOutboundMessage(outbound, '5511:43@lid', 1)
+    assert.equal(result, 'resent')
+    assert.equal(sendNodeCalls.length, 1)
+    const node = sendNodeCalls[0]
+    assert.ok(Array.isArray(node.content))
+    assert.equal(node.content[0].tag, 'meta')
+    assert.equal(node.content[0].attrs.is_group_status, 'true')
+    assert.equal(node.content[0].attrs.status_setting, undefined)
+})
+
 test('retry replay service handles encrypted mode eligibility', async () => {
     const sendEncryptedCalls: Array<Record<string, unknown>> = []
     const service = new WaRetryReplayService({

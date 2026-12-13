@@ -93,7 +93,7 @@ function buildAudienceMetadata(
             audienceType: proto.ContextInfo.StatusAudienceMetadata.AudienceType.CLOSE_FRIENDS
         }
     }
-    if (!audience.name || !audience.emoji) {
+    if (!audience.name.trim() || !audience.emoji.trim()) {
         throw new Error('custom-list group status audience requires a name and an emoji')
     }
     return {
@@ -237,6 +237,7 @@ export function createStatusCoordinator(options: WaStatusCoordinatorOptions): Wa
                 { groupStatusMessageV2: { message: inner } },
                 {
                     ...sendOptions?.options,
+                    disableGroupEphemeralAutoInject: true,
                     customNodes: [metaNode, ...(sendOptions?.options?.customNodes ?? [])]
                 }
             )
