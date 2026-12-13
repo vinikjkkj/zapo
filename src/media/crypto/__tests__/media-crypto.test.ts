@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { access, stat } from 'node:fs/promises'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { hkdf } from '@crypto/core/hkdf'
@@ -11,6 +13,24 @@ import {
 import { WaMediaCrypto } from '@media/crypto/WaMediaCrypto'
 import { proto, type Proto } from '@proto'
 import { bytesToHex, TEXT_ENCODER } from '@util/bytes'
+
+async function outcomeWithin(promise: Promise<unknown>): Promise<string> {
+    let timer: NodeJS.Timeout | undefined
+    try {
+        return await Promise.race([
+            promise.then(
+                () => 'resolved',
+                () => 'rejected'
+            ),
+            new Promise<string>((resolve) => {
+                timer = setTimeout(() => resolve('hung'), 2_000)
+                timer.unref()
+            })
+        ])
+    } finally {
+        clearTimeout(timer)
+    }
+}
 
 test('media crypto encrypt/decrypt bytes round-trip and hash validation', async () => {
     const mediaKey = await WaMediaCrypto.generateMediaKey()
@@ -161,4 +181,130 @@ test('media retry crypto rejects a wrong-sized media key or iv', async () => {
             stanzaId: STANZA_ID
         })
     )
+})
+
+test('encryptReadable metadata settles when the output is destroyed without an error', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                // Larger than the output buffer so the pump blocks on drain.
+                this.push(new Uint8Array(1024 * 1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy()
+    const outcome = await outcomeWithin(metadata)
+    assert.equal(outcome, 'rejected')
+    assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable metadata settles when the output closes during a stalled read', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                this.push(new Uint8Array(1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    encrypted.resume()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy()
+    const outcome = await outcomeWithin(metadata)
+    assert.equal(outcome, 'rejected')
+    assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable metadata settles when the output is destroyed with an error', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                this.push(new Uint8Array(1024 * 1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy(new Error('consumer gone'))
+    assert.equal(await outcomeWithin(metadata), 'rejected')
+    assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable success leaves no fallback error listener on the output', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    const plaintext = Readable.from([new Uint8Array(1024).fill(1)])
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    encrypted.resume()
+    assert.equal(await outcomeWithin(metadata), 'resolved')
+    assert.equal(encrypted.listenerCount('error'), 0)
+})
+
+test('encryptToFile resolves after the file closes with the encrypted size', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    const plaintext = Readable.from([new Uint8Array(1024).fill(1)])
+    const result = await WaMediaCrypto.encryptToFile('image', mediaKey, plaintext)
+    try {
+        assert.equal(result.fileSize, WaMediaCrypto.encryptedLength(1024))
+        assert.equal((await stat(result.filePath)).size, result.fileSize)
+    } finally {
+        await WaMediaCrypto.cleanupEncryptedFile(result.filePath)
+    }
+    await assert.rejects(() => access(result.filePath))
+})
+
+test('encryptToFile rejects when the temporary file cannot be opened', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    // os.tmpdir() reads TMPDIR on POSIX and TEMP/TMP on Windows.
+    const tempVars = ['TMPDIR', 'TEMP', 'TMP'] as const
+    const previous = tempVars.map((name) => process.env[name])
+    for (const name of tempVars) {
+        process.env[name] = '/nonexistent-zapo-enc-dir'
+    }
+    try {
+        await assert.rejects(
+            () =>
+                WaMediaCrypto.encryptToFile(
+                    'image',
+                    mediaKey,
+                    Readable.from([new Uint8Array(1024).fill(1)])
+                ),
+            /ENOENT/
+        )
+    } finally {
+        tempVars.forEach((name, index) => {
+            const value = previous[index]
+            if (value === undefined) {
+                delete process.env[name]
+            } else {
+                process.env[name] = value
+            }
+        })
+    }
 })

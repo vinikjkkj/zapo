@@ -868,7 +868,8 @@ export function buildWaClientDependencies(input: {
         getOwnJids: () => {
             const credentials = getCurrentCredentials()
             return [credentials?.meLid, credentials?.meJid]
-        }
+        },
+        uploadNewsletterMedia: (input) => newsletterCoordinator.uploadMedia(input)
     })
 
     const retryCoordinator = new WaRetryCoordinator({
@@ -987,7 +988,9 @@ export function buildWaClientDependencies(input: {
         appStateMutations,
         buildMessageContent: async (content) =>
             buildMediaMessageContent(mediaMessageBuildOptions, content),
-        publishStatusMessage: (input) => messageDispatch.publishStatusMessage(input)
+        publishStatusMessage: (input) => messageDispatch.publishStatusMessage(input),
+        sendMessage: (to, content, sendOptions) =>
+            messageDispatch.sendMessage(to, content, sendOptions ?? {})
     })
 
     const broadcastListCoordinator = createBroadcastListCoordinator({

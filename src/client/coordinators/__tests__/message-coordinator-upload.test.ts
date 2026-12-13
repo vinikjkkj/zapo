@@ -83,7 +83,10 @@ function createUploadCoordinator(mediaUploadOptions: WaMediaMessageOptions): WaM
         peerDataOperation: {} as never,
         isGroupHistorySendEnabled: () => true,
         getAbPropNumber: () => 100,
-        getOwnJids: () => []
+        getOwnJids: () => [],
+        uploadNewsletterMedia: async () => {
+            throw new Error('uploadNewsletterMedia not stubbed')
+        }
     })
 }
 

@@ -18,6 +18,10 @@ import {
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import type {
+    WaNewsletterUploadMediaInput,
+    WaNewsletterUploadMediaResult
+} from '@client/newsletter/types'
+import type {
     WaDownloadMediaOptions,
     WaIncomingAddonEvent,
     WaIncomingMessageEvent,
@@ -56,7 +60,7 @@ import type {
 } from '@message/types'
 import type { WaMexOperationResponses } from '@mex'
 import { proto, type Proto } from '@proto'
-import { applyDeviceToJid, isGroupJid, normalizeRecipientJid } from '@protocol/jid'
+import { applyDeviceToJid, isGroupJid, isNewsletterJid, normalizeRecipientJid } from '@protocol/jid'
 import type { WaMessageSecretStore } from '@store/contracts/message-secret.store'
 import type { WaMessageStore } from '@store/contracts/message.store'
 import { runMexQuery, type WaMexQuerySocket } from '@transport/node/mex/client'
@@ -98,6 +102,10 @@ export interface WaMessageCoordinatorDeps {
      * stored with the parent.
      */
     readonly getOwnJids: () => readonly (string | undefined)[]
+    /** Plaintext newsletter upload; backs the channel path of {@link WaMessageCoordinator.sendLivePhoto}. */
+    readonly uploadNewsletterMedia: (
+        input: WaNewsletterUploadMediaInput
+    ) => Promise<WaNewsletterUploadMediaResult>
 }
 
 /** MIME type the group-history bundle is uploaded and advertised under. */
@@ -274,6 +282,43 @@ export interface WaMediaUploadResult extends UploadResult {
     readonly mimetype?: string
 }
 
+/** Still image half of a live photo; the caption belongs here. */
+export interface WaLivePhotoImageInput {
+    readonly media: WaUploadMediaSource
+    readonly mimetype: string
+    readonly caption?: string
+    readonly width?: number
+    readonly height?: number
+    readonly jpegThumbnail?: Uint8Array
+}
+
+/** Motion video half of a live photo. */
+export interface WaLivePhotoVideoInput {
+    readonly media: WaUploadMediaSource
+    readonly mimetype: string
+    readonly seconds?: number
+    readonly width?: number
+    readonly height?: number
+    readonly jpegThumbnail?: Uint8Array
+    /**
+     * Offset of the still frame inside the motion video, in milliseconds.
+     * Defaults to 0 (the first frame is the still).
+     */
+    readonly motionPhotoPresentationOffsetMs?: number
+}
+
+/** Input for {@link WaMessageCoordinator.sendLivePhoto}. */
+export interface WaSendLivePhotoInput {
+    readonly image: WaLivePhotoImageInput
+    readonly video: WaLivePhotoVideoInput
+}
+
+/** Publish results of both halves of a live photo, still first. */
+export interface WaSendLivePhotoResult {
+    readonly image: WaMessagePublishResult
+    readonly video: WaMessagePublishResult
+}
+
 const SIDECAR_UPLOAD_TYPES: ReadonlySet<WaUploadMediaType> = new Set([
     'video',
     'ptv',
@@ -316,6 +361,7 @@ export class WaMessageCoordinator {
     private readonly isGroupHistorySendEnabled: () => boolean
     private readonly getAbPropNumber: (name: WaAbPropName) => number
     private readonly getOwnJids: () => readonly (string | undefined)[]
+    private readonly uploadNewsletterMedia: WaMessageCoordinatorDeps['uploadNewsletterMedia']
 
     public constructor(deps: WaMessageCoordinatorDeps) {
         this.messageDispatch = deps.messageDispatch
@@ -332,6 +378,7 @@ export class WaMessageCoordinator {
         this.isGroupHistorySendEnabled = deps.isGroupHistorySendEnabled
         this.getAbPropNumber = deps.getAbPropNumber
         this.getOwnJids = deps.getOwnJids
+        this.uploadNewsletterMedia = deps.uploadNewsletterMedia
     }
 
     /**
@@ -677,6 +724,153 @@ export class WaMessageCoordinator {
         options: WaSendMessageOptions = {}
     ): Promise<WaMessagePublishResult> {
         return this.messageDispatch.sendMessage(to, content, options)
+    }
+
+    /**
+     * Sends a live photo (motion photo): the still image first, then the
+     * motion video bound to it with a `MOTION_PHOTO` message association, so
+     * receiving clients render one press-and-hold photo instead of two
+     * messages. Works in 1:1 chats, groups, and newsletters/channels; the
+     * caption belongs on the still.
+     *
+     * The two halves are two publishes: if the video half fails, the still is
+     * already delivered as a plain photo and the error propagates - retrying
+     * the whole call would post the still twice.
+     *
+     * @example
+     * ```ts
+     * await client.message.sendLivePhoto(jid, {
+     *     image: { media: stillBytes, mimetype: 'image/jpeg', caption: 'hi' },
+     *     video: { media: motionBytes, mimetype: 'video/mp4', seconds: 3 }
+     * })
+     * ```
+     */
+    public async sendLivePhoto(
+        to: string,
+        input: WaSendLivePhotoInput,
+        options: WaSendMessageOptions = {}
+    ): Promise<WaSendLivePhotoResult> {
+        const recipientJid = normalizeRecipientJid(to)
+        // The motion video is the same post as the still, so it carries the
+        // same view-once / disappearing settings. Message-specific options
+        // (id, editKey, quote, forward, mentions, ...) stay on the still.
+        const videoOptions: WaSendMessageOptions = {
+            ...(options.viewOnce !== undefined ? { viewOnce: options.viewOnce } : {}),
+            ...(options.expirationSeconds !== undefined
+                ? { expirationSeconds: options.expirationSeconds }
+                : {}),
+            ...(options.ephemeralSettingTimestamp !== undefined
+                ? { ephemeralSettingTimestamp: options.ephemeralSettingTimestamp }
+                : {}),
+            ...(options.disappearingModeTrigger !== undefined
+                ? { disappearingModeTrigger: options.disappearingModeTrigger }
+                : {}),
+            ...(options.disableGroupEphemeralAutoInject !== undefined
+                ? { disableGroupEphemeralAutoInject: options.disableGroupEphemeralAutoInject }
+                : {}),
+            ...(options.disableDirectEphemeralAutoInject !== undefined
+                ? { disableDirectEphemeralAutoInject: options.disableDirectEphemeralAutoInject }
+                : {})
+        }
+        const imageContent = {
+            type: 'image' as const,
+            media: input.image.media,
+            mimetype: input.image.mimetype,
+            caption: input.image.caption,
+            width: input.image.width,
+            height: input.image.height,
+            jpegThumbnail: input.image.jpegThumbnail
+        }
+        if (isNewsletterJid(recipientJid)) {
+            // Channels have no view-once or disappearing messages; reject
+            // before uploading so neither half is published without them.
+            const unsupported: string[] = []
+            if (options.viewOnce) unsupported.push('viewOnce')
+            if (options.expirationSeconds) unsupported.push('expirationSeconds')
+            if (options.ephemeralSettingTimestamp !== undefined) {
+                unsupported.push('ephemeralSettingTimestamp')
+            }
+            if (options.disappearingModeTrigger !== undefined) {
+                unsupported.push('disappearingModeTrigger')
+            }
+            if (unsupported.length > 0) {
+                throw new Error(`newsletter sends do not support: ${unsupported.join(', ')}`)
+            }
+            const upload = await this.uploadNewsletterMedia({
+                type: 'video',
+                media: input.video.media,
+                mimetype: input.video.mimetype
+            })
+            if (!upload.handle) {
+                throw new Error(
+                    'newsletter live photo upload returned no media handle; ' +
+                        'the motion video cannot be published without media_id'
+                )
+            }
+            const image = await this.send(recipientJid, imageContent, options)
+            const video = await this.send(
+                recipientJid,
+                {
+                    videoMessage: {
+                        url: upload.url,
+                        directPath: upload.directPath,
+                        fileSha256: upload.fileSha256,
+                        fileLength: upload.fileLength,
+                        mimetype: input.video.mimetype,
+                        seconds: input.video.seconds,
+                        width: input.video.width,
+                        height: input.video.height,
+                        jpegThumbnail: input.video.jpegThumbnail,
+                        motionPhotoPresentationOffsetMs:
+                            input.video.motionPhotoPresentationOffsetMs ?? 0
+                    },
+                    messageContextInfo: {
+                        messageAssociation: {
+                            associationType: proto.MessageAssociation.AssociationType.MOTION_PHOTO,
+                            parentMessageKey: {
+                                remoteJid: recipientJid,
+                                id: image.id,
+                                fromMe: true
+                            }
+                        }
+                    }
+                },
+                { ...videoOptions, additionalAttributes: { media_id: upload.handle } }
+            )
+            return { image, video }
+        }
+        const image = await this.send(recipientJid, imageContent, options)
+        const parentMessageKey: Proto.IMessageKey = {
+            remoteJid: recipientJid,
+            id: image.id,
+            fromMe: true,
+            ...(isGroupJid(recipientJid)
+                ? {
+                      participant: this.getOwnJids().find((jid) => jid?.endsWith('@lid'))
+                  }
+                : {})
+        }
+        const video = await this.send(
+            recipientJid,
+            {
+                type: 'video',
+                media: input.video.media,
+                mimetype: input.video.mimetype,
+                seconds: input.video.seconds,
+                width: input.video.width,
+                height: input.video.height,
+                jpegThumbnail: input.video.jpegThumbnail,
+                motionPhotoPresentationOffsetMs: input.video.motionPhotoPresentationOffsetMs ?? 0,
+                messageContextInfo: {
+                    messageAssociation: {
+                        associationType: proto.MessageAssociation.AssociationType.MOTION_PHOTO,
+                        parentMessageKey
+                    }
+                }
+            },
+            videoOptions
+        )
+        return { image, video }
     }
 
     /**
