@@ -726,5 +726,10 @@ async function downloadPlaintextMedia(
             cb()
         }
     })
-    return response.body.pipe(verify)
+    const source = response.body
+    source.once('error', (error) => verify.destroy(error))
+    verify.once('close', () => {
+        if (!source.destroyed) source.destroy()
+    })
+    return source.pipe(verify)
 }

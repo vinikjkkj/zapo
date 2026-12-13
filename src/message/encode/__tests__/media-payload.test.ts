@@ -203,9 +203,32 @@ test('resolvePlaintextMediaPayload distinguishes kinds and unwraps envelopes', (
         })?.mediaType,
         'sticker'
     )
+    const ptv = resolvePlaintextMediaPayload({
+        ptvMessage: { url: 'https://mmg.whatsapp.net/ptv' }
+    })
+    assert.equal(ptv?.mediaType, 'ptv')
+    assert.equal(ptv?.url, 'https://mmg.whatsapp.net/ptv')
+    assert.equal(ptv?.directPath, undefined)
+})
+
+test('resolvePlaintextMediaPayload rejects non-WhatsApp media urls', () => {
     assert.equal(
-        resolvePlaintextMediaPayload({ ptvMessage: { url: 'https://mmg.whatsapp.net/ptv' } })
-            ?.directPath,
+        resolvePlaintextMediaPayload({ imageMessage: { url: 'https://169.254.169.254/latest' } }),
+        null
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { url: 'http://mmg.whatsapp.net/x' } }),
+        null
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { url: 'https://evil.example/x', directPath: '/ok' }
+        })?.url,
         undefined
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { directPath: '/x', fileLength: 0 } })
+            ?.fileLength,
+        0
     )
 })

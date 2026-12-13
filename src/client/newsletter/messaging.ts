@@ -122,9 +122,11 @@ export interface WaNewsletterMessagingOps {
     ) => Promise<WaNewsletterUploadMediaResult>
     /**
      * Downloads the plaintext media attached to a newsletter message and
-     * returns a `Readable` stream, verified against the message's
-     * `fileSha256` as bytes are consumed. Caller owns the stream. Throws when
-     * the message carries no downloadable media.
+     * returns a `Readable` stream. When the message carries a `fileSha256`,
+     * bytes are verified against it as they are consumed and a mismatch
+     * destroys the stream; without one, bytes are delivered unverified.
+     * Caller owns the stream. Throws when the message carries no downloadable
+     * media.
      */
     readonly downloadMedia: (
         source: WaIncomingMessageEvent | Proto.IMessage,
