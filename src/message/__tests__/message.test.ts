@@ -60,7 +60,7 @@ import {
     isNegativeAckNode,
     isRetryableNegativeAck
 } from '@message/primitives/ack'
-import { proto } from '@proto'
+import { proto, type Proto } from '@proto'
 import type { BinaryNode } from '@transport/types'
 
 test('ack helpers classify receipt and retryability correctly', () => {
@@ -194,12 +194,15 @@ test('content helpers detect media payload and resolve message type', () => {
     )
 })
 
-test('view-once helpers wrap supported media and reject incompatible payloads', () => {
+test('view-once helpers wrap supported media and text and reject incompatible payloads', () => {
     assert.equal(supportsViewOnce({ imageMessage: {} }), true)
     assert.equal(supportsViewOnce({ videoMessage: {} }), true)
     assert.equal(supportsViewOnce({ audioMessage: {} }), true)
     assert.equal(supportsViewOnce({ ptvMessage: {} }), true)
-    assert.equal(supportsViewOnce({ conversation: 'hi' }), false)
+    assert.equal(supportsViewOnce({ conversation: 'hi' }), true)
+    assert.equal(supportsViewOnce({ extendedTextMessage: { text: 'hi' } }), true)
+    assert.equal(supportsViewOnce({ pollCreationMessage: {} }), false)
+    assert.equal(supportsViewOnce({}), false)
     assert.equal(supportsViewOnce({ ephemeralMessage: { message: { videoMessage: {} } } }), false)
 
     const wrapped = wrapAsViewOnce({ imageMessage: { url: 'x' } })
@@ -218,8 +221,30 @@ test('view-once helpers wrap supported media and reject incompatible payloads', 
     const legacy = { viewOnceMessageV2: { message: { imageMessage: { url: 'x' } } } }
     assert.equal(wrapAsViewOnce(legacy), legacy)
 
-    const passthrough = wrapAsViewOnce({ conversation: 'hi' })
-    assert.deepEqual(passthrough, { conversation: 'hi' })
+    const wrappedText = wrapAsViewOnce({ extendedTextMessage: { text: 'hi', matchedText: 'm' } })
+    assert.deepEqual(wrappedText, {
+        extendedTextMessage: { text: 'hi', matchedText: 'm', viewOnce: true }
+    })
+
+    const contextInfo = { mentionedJid: ['5511999999999@s.whatsapp.net'] }
+    const textInput: Proto.IMessage = { extendedTextMessage: { text: 'hi', contextInfo } }
+    const wrappedWithCtx = wrapAsViewOnce(textInput)
+    assert.equal(wrappedWithCtx.extendedTextMessage?.contextInfo, contextInfo)
+    assert.equal(wrappedWithCtx.extendedTextMessage?.viewOnce, true)
+    assert.equal(textInput.extendedTextMessage?.viewOnce, undefined)
+
+    const wrappedConversation = wrapAsViewOnce({
+        conversation: 'hi',
+        messageContextInfo: { messageSecret: new Uint8Array(32) }
+    })
+    assert.equal(wrappedConversation.conversation, undefined)
+    assert.equal('conversation' in wrappedConversation, false)
+    assert.equal(wrappedConversation.extendedTextMessage?.text, 'hi')
+    assert.equal(wrappedConversation.extendedTextMessage?.viewOnce, true)
+    assert.equal(wrappedConversation.messageContextInfo?.messageSecret?.length, 32)
+
+    const poll = { pollCreationMessage: { name: 'p' } }
+    assert.equal(wrapAsViewOnce(poll), poll)
     const wrappedRaw = { ephemeralMessage: { message: { imageMessage: {} } } }
     assert.equal(wrapAsViewOnce(wrappedRaw), wrappedRaw)
 })

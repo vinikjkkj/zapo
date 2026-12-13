@@ -203,10 +203,25 @@ const VIEW_ONCE_MEDIA_FIELDS = [
     'audioMessage'
 ] as const
 
+/**
+ * Whether the body can be sent as view-once: image, video, ptv and audio carry
+ * their own `viewOnce` flag, and text carries `extendedTextMessage.viewOnce`.
+ * A plain `conversation` string also counts, since {@link wrapAsViewOnce}
+ * upgrades it to an `extendedTextMessage` (the string field has no flag).
+ */
 export function supportsViewOnce(message: Proto.IMessage): boolean {
-    return VIEW_ONCE_MEDIA_FIELDS.some((field) => message[field])
+    return (
+        VIEW_ONCE_MEDIA_FIELDS.some((field) => message[field]) ||
+        !!message.extendedTextMessage ||
+        typeof message.conversation === 'string'
+    )
 }
 
+/**
+ * Marks the body as view-once. Media gets `viewOnce` on its own submessage; text
+ * gets `extendedTextMessage.viewOnce`, upgrading a `conversation` string first.
+ * Already-wrapped (`viewOnceMessage*`) and unsupported bodies are returned as-is.
+ */
 export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {
     if (message.viewOnceMessage || message.viewOnceMessageV2) {
         return message
@@ -215,7 +230,23 @@ export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {
         const media = message[field]
         if (media) return { ...message, [field]: { ...media, viewOnce: true } }
     }
+    const text = message.extendedTextMessage
+    if (text) {
+        return { ...message, extendedTextMessage: { ...text, viewOnce: true } }
+    }
+    if (typeof message.conversation === 'string') {
+        const { conversation, ...rest } = message
+        return { ...rest, extendedTextMessage: { text: conversation, viewOnce: true } }
+    }
     return message
+}
+
+/** The view-once flag set on a body by {@link wrapAsViewOnce}. */
+function hasViewOnceFlag(msg: Proto.IMessage): boolean {
+    return (
+        VIEW_ONCE_MEDIA_FIELDS.some((field) => msg[field]?.viewOnce) ||
+        !!msg.extendedTextMessage?.viewOnce
+    )
 }
 
 /** Inner message of a single envelope layer, or `null` when `msg` is not wrapped. */
@@ -576,11 +607,7 @@ function resolveMetaAttrsFrom(
         eventType = WA_EVENT_META_TYPES.EDIT
     }
 
-    if (
-        message.viewOnceMessage ||
-        message.viewOnceMessageV2 ||
-        VIEW_ONCE_MEDIA_FIELDS.some((field) => msg[field]?.viewOnce)
-    ) {
+    if (message.viewOnceMessage || message.viewOnceMessageV2 || hasViewOnceFlag(msg)) {
         viewOnce = 'true'
     }
 

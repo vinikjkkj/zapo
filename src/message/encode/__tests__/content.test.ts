@@ -267,6 +267,21 @@ test('resolveMetaAttrs returns attrs for polls events and view-once', () => {
     assert.deepEqual(resolveMetaAttrs({ viewOnceMessage: { message: {} } }), { view_once: 'true' })
 })
 
+test('resolveMetaAttrs flags view-once text and ignores a plain or false-flagged text', () => {
+    assert.deepEqual(resolveMetaAttrs({ extendedTextMessage: { text: 'hi', viewOnce: true } }), {
+        view_once: 'true'
+    })
+    assert.deepEqual(
+        resolveMetaAttrs({
+            ephemeralMessage: { message: { extendedTextMessage: { text: 'hi', viewOnce: true } } }
+        }),
+        { view_once: 'true' }
+    )
+    assert.equal(resolveMetaAttrs({ extendedTextMessage: { text: 'hi' } }), null)
+    assert.equal(resolveMetaAttrs({ extendedTextMessage: { text: 'hi', viewOnce: false } }), null)
+    assert.equal(resolveMetaAttrs({ conversation: 'hi' }), null)
+})
+
 test('device-sent wrapping preserves context and unwrap restores nested payload', () => {
     const wrapped = wrapDeviceSentMessage(
         {
@@ -319,6 +334,7 @@ test('resolveOutboundMessageAttrs matches the individual resolvers', () => {
         { pinInChatMessage: { key: { id: '1' } } },
         { ephemeralMessage: { message: { conversation: 'efemera' } } },
         { viewOnceMessage: { message: { imageMessage: { url: 'x' } } } },
+        { extendedTextMessage: { text: 'once', viewOnce: true } },
         { ephemeralMessage: { message: { viewOnceMessageV2: { message: { videoMessage: {} } } } } },
         { deviceSentMessage: { message: { extendedTextMessage: { text: 'ds' } } } },
         { groupStatusMessageV2: { message: { imageMessage: { url: 'x' } } } },
