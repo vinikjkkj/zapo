@@ -436,14 +436,15 @@ async function pumpEncryption(
         }
     } catch (error) {
         const normalized = toError(error)
+        // Install the fallback before destroying: destroy(error) marks the
+        // stream closed immediately, but the 'error' event is emitted on a
+        // later tick and must never be left without a listener.
+        if (output.listenerCount('error') <= 1) {
+            output.once('error', () => undefined)
+        }
         output.destroy(normalized)
         throw normalized
     } finally {
-        if (!output.closed && output.listenerCount('error') <= 1) {
-            // A destroy(error) may still be pending emission; never leave
-            // the output without an error listener.
-            output.once('error', () => undefined)
-        }
         output.off('error', onOutputError)
         output.off('close', onOutputClose)
     }
@@ -501,7 +502,14 @@ async function endWritable(stream: Writable): Promise<void> {
             settle(stream.errored ?? new Error('stream closed before it finished'))
         stream.once('error', onError)
         stream.once('close', onClose)
-        stream.end(() => settle())
+        stream.end((error?: Error | null) => {
+            if (error && stream.listenerCount('error') <= 1) {
+                // The matching 'error' event may still be pending emission
+                // after settle() detaches onError; never leave it unhandled.
+                stream.once('error', () => undefined)
+            }
+            settle(error ?? undefined)
+        })
     })
 }
 

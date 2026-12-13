@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+    assertNewsletterSendCompatible,
     isGroupStatusMessage,
     resolveOutboundStanzaShape
 } from '@client/coordinators/WaMessageDispatchCoordinator'
@@ -97,4 +98,24 @@ test('isGroupStatusMessage recognizes an edit of a group status post', () => {
         }
     }
     assert.equal(isGroupStatusMessage(plainEdit), false)
+})
+
+test('newsletter sends reject viewOnce and disappearing options instead of dropping them', () => {
+    assert.throws(() => assertNewsletterSendCompatible(null, { viewOnce: true }), /viewOnce/)
+    assert.throws(
+        () => assertNewsletterSendCompatible(null, { expirationSeconds: 86_400 }),
+        /expirationSeconds/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ expirationSeconds: 86_400 }, {}),
+        /contextInfo\.expirationSeconds/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible(null, { ephemeralSettingTimestamp: 1 }),
+        /ephemeralSettingTimestamp/
+    )
+    assert.doesNotThrow(() => assertNewsletterSendCompatible(null, {}))
+    assert.doesNotThrow(() =>
+        assertNewsletterSendCompatible({ expirationSeconds: 0 }, { expirationSeconds: 0 })
+    )
 })

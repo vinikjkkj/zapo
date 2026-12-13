@@ -233,6 +233,11 @@ export class WaMediaTransferClient {
             // attached until it completes so the pending destroy(error)
             // event always has a listener and cannot crash the process.
             await prepared.cleanup(toError(error))
+            if (bodyStream && bodyStream.listenerCount('error') <= 1) {
+                // destroy(error) emits 'error' on a later tick, possibly
+                // after cleanup resolved; never leave it without a listener.
+                bodyStream.once('error', () => undefined)
+            }
             bodyStream?.removeListener('error', onBodyError)
             throw error
         }
@@ -257,7 +262,11 @@ export class WaMediaTransferClient {
             throw error
         } finally {
             transfer.body?.removeListener('close', onTransferClose)
-            if (bodyStream && !bodyStream.closed && bodyStream.listenerCount('error') <= 1) {
+            if (
+                bodyStream &&
+                (bodyStream.errored || bodyStream.destroyed) &&
+                bodyStream.listenerCount('error') <= 1
+            ) {
                 // A destroy(error) may still be pending emission; never leave
                 // the stream without an error listener.
                 bodyStream.once('error', () => undefined)

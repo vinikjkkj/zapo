@@ -515,7 +515,7 @@ export class WaMessageDispatchCoordinator {
                 forward: options.forward,
                 mentions: options.mentions
             })
-            assertNewsletterContextInfoCompatible(newsletterCtx)
+            assertNewsletterSendCompatible(newsletterCtx, options)
             const sendOptions = await this.withResolvedMessageId(options)
             return this.deps.sendNewsletterMessage(
                 recipientJid,
@@ -2131,14 +2131,42 @@ function pickContentContextInfo(content: WaSendMessageContent): WaSendContextInf
     return undefined
 }
 
-function assertNewsletterContextInfoCompatible(ctx: WaSendContextInfo | null): void {
-    if (!ctx) return
+/**
+ * Rejects send options a channel publish cannot carry. Newsletters have no
+ * view-once or disappearing messages, and the plaintext dispatch forwards
+ * only id/contextInfo/additionalAttributes, so accepting these flags would
+ * silently drop them. An explicit zero expiration is a no-op and passes.
+ */
+export function assertNewsletterSendCompatible(
+    ctx: WaSendContextInfo | null,
+    options: WaSendMessageOptions
+): void {
     const unsupported: string[] = []
-    if (ctx.quotedMessageId !== undefined) unsupported.push('quote')
-    if (ctx.mentionedJids?.length) unsupported.push('mentions')
-    if (ctx.isSpoiler === true) unsupported.push('isSpoiler')
-    if (ctx.groupSubject !== undefined || ctx.parentGroupJid !== undefined) {
-        unsupported.push('group invite reply (groupSubject/parentGroupJid)')
+    if (options.viewOnce) unsupported.push('viewOnce')
+    if (options.expirationSeconds) unsupported.push('expirationSeconds')
+    if (options.ephemeralSettingTimestamp !== undefined) {
+        unsupported.push('ephemeralSettingTimestamp')
+    }
+    if (options.disappearingModeTrigger !== undefined) {
+        unsupported.push('disappearingModeTrigger')
+    }
+    if (ctx) {
+        if (ctx.quotedMessageId !== undefined) unsupported.push('quote')
+        if (ctx.mentionedJids?.length) unsupported.push('mentions')
+        if (ctx.isSpoiler === true) unsupported.push('isSpoiler')
+        if (ctx.groupSubject !== undefined || ctx.parentGroupJid !== undefined) {
+            unsupported.push('group invite reply (groupSubject/parentGroupJid)')
+        }
+        if (ctx.expirationSeconds) unsupported.push('contextInfo.expirationSeconds')
+        if (ctx.ephemeralSettingTimestamp !== undefined) {
+            unsupported.push('contextInfo.ephemeralSettingTimestamp')
+        }
+        if (
+            ctx.disappearingModeInitiator !== undefined ||
+            ctx.disappearingModeTrigger !== undefined
+        ) {
+            unsupported.push('contextInfo.disappearingMode')
+        }
     }
     if (unsupported.length > 0) {
         throw new Error(`newsletter sends do not support: ${unsupported.join(', ')}`)

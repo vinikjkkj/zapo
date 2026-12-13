@@ -13,6 +13,24 @@ import { WaMediaCrypto } from '@media/crypto/WaMediaCrypto'
 import { proto, type Proto } from '@proto'
 import { bytesToHex, TEXT_ENCODER } from '@util/bytes'
 
+async function outcomeWithin(promise: Promise<unknown>): Promise<string> {
+    let timer: NodeJS.Timeout | undefined
+    try {
+        return await Promise.race([
+            promise.then(
+                () => 'resolved',
+                () => 'rejected'
+            ),
+            new Promise<string>((resolve) => {
+                timer = setTimeout(() => resolve('hung'), 2_000)
+                timer.unref()
+            })
+        ])
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
 test('media crypto encrypt/decrypt bytes round-trip and hash validation', async () => {
     const mediaKey = await WaMediaCrypto.generateMediaKey()
     const plaintext = new Uint8Array([1, 2, 3, 4, 5, 6])
@@ -183,13 +201,7 @@ test('encryptReadable metadata settles when the output is destroyed without an e
     )
     await new Promise((resolve) => setTimeout(resolve, 50))
     encrypted.destroy()
-    const outcome = await Promise.race([
-        metadata.then(
-            () => 'resolved',
-            () => 'rejected'
-        ),
-        new Promise((resolve) => setTimeout(() => resolve('hung'), 2_000))
-    ])
+    const outcome = await outcomeWithin(metadata)
     assert.equal(outcome, 'rejected')
     assert.equal(plaintext.destroyed, true)
 })
@@ -213,13 +225,42 @@ test('encryptReadable metadata settles when the output closes during a stalled r
     encrypted.resume()
     await new Promise((resolve) => setTimeout(resolve, 50))
     encrypted.destroy()
-    const outcome = await Promise.race([
-        metadata.then(
-            () => 'resolved',
-            () => 'rejected'
-        ),
-        new Promise((resolve) => setTimeout(() => resolve('hung'), 2_000))
-    ])
+    const outcome = await outcomeWithin(metadata)
     assert.equal(outcome, 'rejected')
     assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable metadata settles when the output is destroyed with an error', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    let pushed = false
+    const plaintext = new Readable({
+        read() {
+            if (!pushed) {
+                pushed = true
+                this.push(new Uint8Array(1024 * 1024).fill(1))
+            }
+        }
+    })
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    encrypted.destroy(new Error('consumer gone'))
+    assert.equal(await outcomeWithin(metadata), 'rejected')
+    assert.equal(plaintext.destroyed, true)
+})
+
+test('encryptReadable success leaves no fallback error listener on the output', async () => {
+    const mediaKey = await WaMediaCrypto.generateMediaKey()
+    const plaintext = Readable.from([new Uint8Array(1024).fill(1)])
+    const { encrypted, metadata } = await WaMediaCrypto.encryptReadable(
+        'image',
+        mediaKey,
+        plaintext
+    )
+    encrypted.resume()
+    await metadata
+    assert.equal(encrypted.listenerCount('error'), 0)
 })
