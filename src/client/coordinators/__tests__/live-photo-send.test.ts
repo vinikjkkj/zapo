@@ -234,3 +234,22 @@ test('sendLivePhoto rejects viewOnce and expiration for newsletters before uploa
     assert.equal(harness.newsletterUploads.length, 0)
     assert.equal(harness.chatSends.length, 0)
 })
+
+test('sendLivePhoto rejects ephemeral and disappearing options for newsletters before uploading', async () => {
+    const harness = createHarness()
+
+    await assert.rejects(
+        harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT, {
+            ephemeralSettingTimestamp: 1_700_000_000
+        }),
+        /newsletter sends do not support: ephemeralSettingTimestamp/
+    )
+    await assert.rejects(
+        harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT, {
+            disappearingModeTrigger: proto.DisappearingMode.Trigger.CHAT_SETTING
+        }),
+        /newsletter sends do not support: disappearingModeTrigger/
+    )
+    assert.equal(harness.newsletterUploads.length, 0)
+    assert.equal(harness.chatSends.length, 0)
+})

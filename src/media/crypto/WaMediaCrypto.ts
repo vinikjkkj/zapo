@@ -295,6 +295,19 @@ export class WaMediaCrypto {
             `zapo-enc-${Date.now()}-${Math.random().toString(36).slice(2)}`
         )
         const output = createWriteStream(filePath)
+        // The pump settles on 'finish', but a WriteStream can still fail
+        // while closing (flush/close errors surface after 'finish'). Own the
+        // stream until 'close': keep an error handler attached the whole
+        // time, await closure, and propagate any close error instead of
+        // leaving it unhandled or stat-ing a file that failed to flush.
+        let outputError: Error | undefined
+        const onOutputError = (error: Error): void => {
+            outputError ??= error
+        }
+        output.on('error', onOutputError)
+        const closed = new Promise<void>((resolve) => {
+            output.once('close', () => resolve())
+        })
         try {
             const metadata = await pumpEncryption(
                 plaintext,
@@ -304,11 +317,23 @@ export class WaMediaCrypto {
                 options?.firstFrameLength,
                 options?.expectedFileSize
             )
+            await closed
+            if (outputError) {
+                throw outputError
+            }
             const fileSize = (await stat(filePath)).size
             return { filePath, fileSize, ...metadata }
         } catch (error) {
+            // The pump destroys the output on failure; destroy again so a
+            // failure before the pump took ownership cannot leave the file
+            // open, then wait for it to actually close before unlinking so
+            // removal cannot race it.
+            output.destroy()
+            await closed
             await unlink(filePath).catch(() => undefined)
             throw error
+        } finally {
+            output.off('error', onOutputError)
         }
     }
 
@@ -436,15 +461,22 @@ async function pumpEncryption(
         }
     } catch (error) {
         const normalized = toError(error)
-        // Install the fallback before destroying: destroy(error) marks the
-        // stream closed immediately, but the 'error' event is emitted on a
-        // later tick and must never be left without a listener.
+        // Install the fallback before destroying: destroy(error) sets
+        // `destroyed` synchronously, but the 'error' event is emitted on a
+        // later tick (`closed` only flips once 'close' fires) and must never
+        // be left without a listener.
         if (output.listenerCount('error') <= 1) {
             output.once('error', () => undefined)
         }
         output.destroy(normalized)
         throw normalized
     } finally {
+        // On success no fallback listener is left behind on purpose: the
+        // output has finished, so ownership passes to the caller.
+        // encryptReadable's consumer owns the readable side (and any error
+        // it raises after finish), while encryptToFile keeps its own error
+        // handler on the file stream until 'close'. Only the failure path
+        // above installs a fallback, for the destroy(error) it triggers.
         output.off('error', onOutputError)
         output.off('close', onOutputClose)
     }

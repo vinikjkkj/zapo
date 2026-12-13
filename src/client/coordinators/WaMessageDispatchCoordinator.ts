@@ -508,13 +508,32 @@ export class WaMessageDispatchCoordinator {
             if (!this.deps.sendNewsletterMessage) {
                 throw new Error('newsletter sendMessage requires sendNewsletterMessage dependency')
             }
-            const newsletterCtx = resolveSendContextInfo({
+            let newsletterCtx = resolveSendContextInfo({
                 contentLevel: pickContentContextInfo(content),
                 optionsLevel: options.contextInfo,
                 quote: options.quote,
                 forward: options.forward,
                 mentions: options.mentions
             })
+            if (options.expirationSeconds !== undefined && newsletterCtx) {
+                // A defined top-level expiration overrides the context value
+                // (mirroring the chat path below), so an explicit zero clears
+                // a context expiration instead of being rejected for it. The
+                // raw proto is assigned last by buildContextInfoProto, so the
+                // override has to land there too or it would not take effect.
+                newsletterCtx = {
+                    ...newsletterCtx,
+                    expirationSeconds: options.expirationSeconds,
+                    ...(newsletterCtx.raw
+                        ? {
+                              raw: {
+                                  ...newsletterCtx.raw,
+                                  expiration: options.expirationSeconds
+                              }
+                          }
+                        : {})
+                }
+            }
             assertNewsletterSendCompatible(newsletterCtx, options)
             const sendOptions = await this.withResolvedMessageId(options)
             return this.deps.sendNewsletterMessage(
@@ -2166,6 +2185,34 @@ export function assertNewsletterSendCompatible(
             ctx.disappearingModeTrigger !== undefined
         ) {
             unsupported.push('contextInfo.disappearingMode')
+        }
+        // buildContextInfoProto assigns `raw` last, so the same fields
+        // smuggled through the raw proto would otherwise bypass every
+        // check above and still be serialized into the publish.
+        const raw = ctx.raw
+        if (raw) {
+            if (raw.stanzaId) unsupported.push('contextInfo.raw.stanzaId (quote)')
+            if (raw.mentionedJid?.length) unsupported.push('contextInfo.raw.mentionedJid')
+            if (raw.isSpoiler === true) unsupported.push('contextInfo.raw.isSpoiler')
+            if (raw.groupSubject || raw.parentGroupJid) {
+                unsupported.push('contextInfo.raw group invite reply (groupSubject/parentGroupJid)')
+            }
+            if (raw.expiration) unsupported.push('contextInfo.raw.expiration')
+            if (
+                raw.ephemeralSettingTimestamp !== undefined &&
+                raw.ephemeralSettingTimestamp !== null
+            ) {
+                unsupported.push('contextInfo.raw.ephemeralSettingTimestamp')
+            }
+            if (
+                raw.disappearingMode &&
+                ((raw.disappearingMode.initiator !== undefined &&
+                    raw.disappearingMode.initiator !== null) ||
+                    (raw.disappearingMode.trigger !== undefined &&
+                        raw.disappearingMode.trigger !== null))
+            ) {
+                unsupported.push('contextInfo.raw.disappearingMode')
+            }
         }
     }
     if (unsupported.length > 0) {

@@ -4,8 +4,11 @@ import test from 'node:test'
 import {
     assertNewsletterSendCompatible,
     isGroupStatusMessage,
-    resolveOutboundStanzaShape
+    resolveOutboundStanzaShape,
+    WaMessageDispatchCoordinator
 } from '@client/coordinators/WaMessageDispatchCoordinator'
+import { createNoopLogger } from '@infra/log/types'
+import type { WaSendContextInfo } from '@message/context-info'
 import { resolveOutboundMessageAttrs } from '@message/encode/content'
 import { proto, type Proto } from '@proto'
 
@@ -118,4 +121,68 @@ test('newsletter sends reject viewOnce and disappearing options instead of dropp
     assert.doesNotThrow(() =>
         assertNewsletterSendCompatible({ expirationSeconds: 0 }, { expirationSeconds: 0 })
     )
+})
+
+test('newsletter guard rejects unsupported fields smuggled through contextInfo.raw', () => {
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { expiration: 86_400 } }, {}),
+        /contextInfo\.raw\.expiration/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { ephemeralSettingTimestamp: 1 } }, {}),
+        /contextInfo\.raw\.ephemeralSettingTimestamp/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { disappearingMode: { trigger: 1 } } }, {}),
+        /contextInfo\.raw\.disappearingMode/
+    )
+    assert.throws(
+        () => assertNewsletterSendCompatible({ raw: { stanzaId: 'quoted-id' } }, {}),
+        /contextInfo\.raw\.stanzaId/
+    )
+    assert.doesNotThrow(() =>
+        assertNewsletterSendCompatible({ raw: { expiration: 0, disappearingMode: {} } }, {})
+    )
+})
+
+test('newsletter send applies a zero expiration override before validating context', async () => {
+    const sentContexts: (WaSendContextInfo | null)[] = []
+    const coordinator = new WaMessageDispatchCoordinator({
+        logger: createNoopLogger(),
+        serverClock: { nowMs: () => 0 },
+        sendNewsletterMessage: async (
+            _jid: string,
+            _content: unknown,
+            _options: unknown,
+            contextInfo: WaSendContextInfo | null
+        ) => {
+            sentContexts.push(contextInfo)
+            return { id: 'msg-id', attempts: 1 } as never
+        }
+    } as never)
+
+    await coordinator.sendMessage(
+        '120363000000000000@newsletter',
+        {
+            type: 'text',
+            text: 'hi',
+            contextInfo: { expirationSeconds: 86_400, raw: { expiration: 86_400 } }
+        },
+        { id: 'msg-id', expirationSeconds: 0 }
+    )
+    assert.equal(sentContexts.length, 1)
+    assert.equal(sentContexts[0]?.expirationSeconds, 0)
+    assert.equal(sentContexts[0]?.raw?.expiration, 0)
+
+    // Without the override clearing it, a nonzero context expiration is
+    // still rejected and nothing is published.
+    await assert.rejects(
+        coordinator.sendMessage(
+            '120363000000000000@newsletter',
+            { type: 'text', text: 'hi', contextInfo: { expirationSeconds: 86_400 } },
+            { id: 'msg-id' }
+        ),
+        /contextInfo\.expirationSeconds/
+    )
+    assert.equal(sentContexts.length, 1)
 })
