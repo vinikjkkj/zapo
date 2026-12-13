@@ -228,7 +228,24 @@ export class WaMediaTransferClient {
             throw error
         }
 
-        const metadata = await prepared.metadata
+        let metadata: Awaited<typeof prepared.metadata>
+        let metadataSettled = false
+        const onTransferClose = () => {
+            if (!metadataSettled) {
+                void prepared.cleanup(new Error('upload response closed before body finished'))
+            }
+        }
+        transfer.body?.once('close', onTransferClose)
+        try {
+            metadata = await prepared.metadata
+            metadataSettled = true
+        } catch (error) {
+            metadataSettled = true
+            transfer.body?.destroy(toError(error))
+            throw error
+        } finally {
+            transfer.body?.removeListener('close', onTransferClose)
+        }
         this.logger?.info('media encrypted upload completed', {
             status: transfer.status
         })
@@ -314,6 +331,13 @@ export class WaMediaTransferClient {
         const parsed = new URL(url)
         const transport = parsed.protocol === 'https:' ? https : http
         return new Promise<InternalTransferResponse>((resolve, reject) => {
+            let settled = false
+            const destroyUploadBody = (error: Error) => {
+                const body = init.body
+                if (body && !(body instanceof Uint8Array) && !body.destroyed) {
+                    body.destroy(error)
+                }
+            }
             const req = transport.request(
                 url,
                 {
@@ -323,6 +347,19 @@ export class WaMediaTransferClient {
                     agent: agent ?? undefined
                 },
                 (res) => {
+                    settled = true
+                    if (!req.writableEnded) {
+                        destroyUploadBody(
+                            new Error('upload response received before body finished')
+                        )
+                    }
+                    res.once('close', () => {
+                        if (!req.writableEnded) {
+                            destroyUploadBody(
+                                new Error('upload response closed before body finished')
+                            )
+                        }
+                    })
                     const status = res.statusCode ?? 500
                     const headers: Record<string, string> = {}
                     for (const key in res.headers) {
@@ -345,7 +382,28 @@ export class WaMediaTransferClient {
                     })
                 }
             )
-            req.on('error', (error) => reject(toError(error)))
+            req.on('error', (error) => {
+                const normalized = toError(error)
+                destroyUploadBody(normalized)
+                if (!settled) {
+                    settled = true
+                    reject(normalized)
+                }
+            })
+            if (init.signal) {
+                const onAbort = () =>
+                    destroyUploadBody(
+                        init.signal?.reason instanceof Error
+                            ? init.signal.reason
+                            : new Error('transfer aborted')
+                    )
+                if (init.signal.aborted) {
+                    onAbort()
+                } else {
+                    init.signal.addEventListener('abort', onAbort, { once: true })
+                    req.once('close', () => init.signal?.removeEventListener('abort', onAbort))
+                }
+            }
             const body = init.body
             if (body instanceof Uint8Array) {
                 req.end(body)
@@ -497,6 +555,7 @@ export class WaMediaTransferClient {
             let cleanupDeferred = false
             try {
                 const response = await send(url, abort.signal)
+                abort.headersReceived()
                 const shouldFallback = response.status >= 500 && index < urls.length - 1
                 if (!shouldFallback) {
                     if (response.body) {
@@ -542,6 +601,7 @@ export class WaMediaTransferClient {
         externalSignal: AbortSignal | undefined
     ): {
         readonly signal: AbortSignal
+        headersReceived(): void
         cleanup(): void
     } {
         const controller = new AbortController()
@@ -562,6 +622,9 @@ export class WaMediaTransferClient {
 
         return {
             signal: controller.signal,
+            headersReceived: () => {
+                clearTimeout(timer)
+            },
             cleanup: () => {
                 clearTimeout(timer)
                 if (externalSignal && onExternalAbort) {

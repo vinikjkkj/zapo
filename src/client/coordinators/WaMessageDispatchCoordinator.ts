@@ -175,14 +175,15 @@ export interface WaGroupHistoryAudience {
     readonly addressingMode: 'pn' | 'lid'
 }
 
-/**
- * Members a group-history bundle is addressed to. Empty for every other
- * message, which is what keeps the restricted fanout scoped to bundles.
- */
+/** Whether the message is a group status post (either proto generation). */
 function isGroupStatusMessage(message: Proto.IMessage): boolean {
     return Boolean(message.groupStatusMessage || message.groupStatusMessageV2)
 }
 
+/**
+ * Members a group-history bundle is addressed to. Empty for every other
+ * message, which is what keeps the restricted fanout scoped to bundles.
+ */
 function resolveGroupHistoryReceivers(message: Proto.IMessage): readonly string[] {
     const metadata = unwrapMessage(message).messageHistoryBundle?.messageHistoryMetadata
     return metadata?.historyReceivers ?? []

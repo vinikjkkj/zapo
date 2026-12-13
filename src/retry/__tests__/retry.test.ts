@@ -85,6 +85,59 @@ test('retry replay payload codec round-trips supported modes', () => {
         decodeRetryReplayPayload(encodeRetryReplayPayload(opaquePayload)),
         opaquePayload
     )
+
+    const groupStatusPayload = {
+        mode: 'plaintext' as const,
+        to: '120363000000000000@g.us',
+        type: 'text',
+        plaintext: new Uint8Array([7, 8]),
+        isGroupStatus: true
+    }
+    assert.deepEqual(
+        decodeRetryReplayPayload(encodeRetryReplayPayload(groupStatusPayload)),
+        groupStatusPayload
+    )
+
+    const statusPayload = {
+        mode: 'plaintext' as const,
+        to: 'status@broadcast',
+        type: 'text',
+        plaintext: new Uint8Array([9]),
+        statusSetting: 'denylist'
+    }
+    assert.deepEqual(
+        decodeRetryReplayPayload(encodeRetryReplayPayload(statusPayload)),
+        statusPayload
+    )
+})
+
+test('retry replay payload codec still decodes version 1 plaintext', () => {
+    const to = TEXT_ENCODER.encode('5511@s.whatsapp.net')
+    const type = TEXT_ENCODER.encode('text')
+    const legacy = new Uint8Array([
+        0x5a,
+        1,
+        1,
+        0,
+        to.byteLength,
+        ...to,
+        0,
+        type.byteLength,
+        ...type,
+        0,
+        0,
+        0,
+        3,
+        1,
+        2,
+        3
+    ])
+    assert.deepEqual(decodeRetryReplayPayload(legacy), {
+        mode: 'plaintext',
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    })
 })
 
 test('retry replay payload rejects legacy json format', () => {
