@@ -85,6 +85,75 @@ test('retry replay payload codec round-trips supported modes', () => {
         decodeRetryReplayPayload(encodeRetryReplayPayload(opaquePayload)),
         opaquePayload
     )
+
+    const groupStatusPayload = {
+        mode: 'plaintext' as const,
+        to: '120363000000000000@g.us',
+        type: 'text',
+        plaintext: new Uint8Array([7, 8]),
+        isGroupStatus: true
+    }
+    assert.deepEqual(
+        decodeRetryReplayPayload(encodeRetryReplayPayload(groupStatusPayload)),
+        groupStatusPayload
+    )
+
+    const statusPayload = {
+        mode: 'plaintext' as const,
+        to: 'status@broadcast',
+        type: 'text',
+        plaintext: new Uint8Array([9]),
+        statusSetting: 'denylist'
+    }
+    assert.deepEqual(
+        decodeRetryReplayPayload(encodeRetryReplayPayload(statusPayload)),
+        statusPayload
+    )
+})
+
+test('retry replay payload codec still decodes version 1 plaintext', () => {
+    const to = TEXT_ENCODER.encode('5511@s.whatsapp.net')
+    const type = TEXT_ENCODER.encode('text')
+    const legacy = new Uint8Array([
+        0x5a,
+        1,
+        1,
+        0,
+        to.byteLength,
+        ...to,
+        0,
+        type.byteLength,
+        ...type,
+        0,
+        0,
+        0,
+        3,
+        1,
+        2,
+        3
+    ])
+    assert.deepEqual(decodeRetryReplayPayload(legacy), {
+        mode: 'plaintext',
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    })
+})
+
+test('retry replay payload codec rejects unknown plaintext flag bits', () => {
+    const encoded = encodeRetryReplayPayload({
+        mode: 'plaintext',
+        to: '120363000000000000@g.us',
+        type: 'text',
+        plaintext: new Uint8Array([7, 8]),
+        isGroupStatus: true
+    })
+    const corrupted = new Uint8Array(encoded)
+    corrupted[3] |= 4
+    assert.throws(
+        () => decodeRetryReplayPayload(corrupted),
+        /invalid retry replay payload field: flags/
+    )
 })
 
 test('retry replay payload rejects legacy json format', () => {
@@ -469,6 +538,52 @@ test('retry replay service emits status@broadcast retry with meta and no address
     assert.equal(node.content[0].attrs.status_setting, 'denylist')
     assert.equal(node.content[1].tag, 'enc')
     assert.equal(node.content[1].attrs.count, '1')
+})
+
+test('retry replay service echoes the group status meta marker', async () => {
+    const sendNodeCalls: BinaryNode[] = []
+    const service = new WaRetryReplayService({
+        logger: createLogger(),
+        messageClient: {
+            sendEncrypted: async () => undefined,
+            sendMessageNode: async (node: BinaryNode) => {
+                sendNodeCalls.push(node)
+            }
+        } as unknown as WaMessageClient,
+        signalProtocol: {
+            encryptMessage: async () => ({
+                type: 'msg' as const,
+                ciphertext: new Uint8Array([1, 2, 3])
+            })
+        } as unknown as SignalProtocol,
+        getCurrentCredentials: () => null,
+        sessionResolver: NOOP_SESSION_RESOLVER
+    })
+
+    const now = Date.now()
+    const outbound: WaRetryOutboundMessageRecord = {
+        messageId: 'm-group-status-1',
+        toJid: '120363000000000000@g.us',
+        replayMode: 'plaintext',
+        replayPayload: {
+            mode: 'plaintext',
+            to: '120363000000000000@g.us',
+            type: 'text',
+            plaintext: new Uint8Array([1, 2, 3, 4]),
+            isGroupStatus: true
+        },
+        state: 'pending',
+        updatedAtMs: now,
+        expiresAtMs: now + 60_000
+    }
+    const result = await service.resendOutboundMessage(outbound, '5511:43@lid', 1)
+    assert.equal(result, 'resent')
+    assert.equal(sendNodeCalls.length, 1)
+    const node = sendNodeCalls[0]
+    assert.ok(Array.isArray(node.content))
+    assert.equal(node.content[0].tag, 'meta')
+    assert.equal(node.content[0].attrs.is_group_status, 'true')
+    assert.equal(node.content[0].attrs.status_setting, undefined)
 })
 
 test('retry replay service handles encrypted mode eligibility', async () => {

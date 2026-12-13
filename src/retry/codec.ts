@@ -3,6 +3,16 @@ import { concatBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 
 const RETRY_PAYLOAD_CODEC_MAGIC = 0x5a
 const RETRY_PAYLOAD_CODEC_VERSION = 1
+// Plaintext payloads carrying routing metadata (statusSetting /
+// isGroupStatus) encode as version 2 with a flags byte after the mode;
+// version 1 plaintext payloads written by older builds still decode.
+const RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META = 2
+const RETRY_PAYLOAD_PLAINTEXT_FLAG = Object.freeze({
+    hasStatusSetting: 1,
+    isGroupStatus: 2
+} as const)
+const RETRY_PAYLOAD_PLAINTEXT_KNOWN_FLAGS =
+    RETRY_PAYLOAD_PLAINTEXT_FLAG.hasStatusSetting | RETRY_PAYLOAD_PLAINTEXT_FLAG.isGroupStatus
 const RETRY_PAYLOAD_MODE = Object.freeze({
     plaintext: 1,
     encrypted: 2,
@@ -26,13 +36,21 @@ const RETRY_PAYLOAD_ENC_TYPE_REVERSE = Object.freeze({
 export function encodeRetryReplayPayload(payload: WaRetryReplayPayload): Uint8Array {
     const chunks: Uint8Array[] = []
     if (payload.mode === 'plaintext') {
-        const header = new Uint8Array(3)
+        const hasStatusSetting = payload.statusSetting !== undefined
+        const isGroupStatus = payload.isGroupStatus === true
+        const header = new Uint8Array(4)
         header[0] = RETRY_PAYLOAD_CODEC_MAGIC
-        header[1] = RETRY_PAYLOAD_CODEC_VERSION
+        header[1] = RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META
         header[2] = RETRY_PAYLOAD_MODE.plaintext
+        header[3] =
+            (hasStatusSetting ? RETRY_PAYLOAD_PLAINTEXT_FLAG.hasStatusSetting : 0) |
+            (isGroupStatus ? RETRY_PAYLOAD_PLAINTEXT_FLAG.isGroupStatus : 0)
         chunks.push(header)
         pushStringField(chunks, payload.to, 'to')
         pushStringField(chunks, payload.type, 'type')
+        if (hasStatusSetting) {
+            pushStringField(chunks, payload.statusSetting, 'statusSetting')
+        }
         pushBytesField(chunks, payload.plaintext, 'plaintext')
         return concatBytes(chunks)
     }
@@ -69,7 +87,11 @@ export function decodeRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
     if (raw.byteLength < 3) {
         throw new Error('invalid retry replay payload: unsupported codec version')
     }
-    if (raw[0] !== RETRY_PAYLOAD_CODEC_MAGIC || raw[1] !== RETRY_PAYLOAD_CODEC_VERSION) {
+    if (
+        raw[0] !== RETRY_PAYLOAD_CODEC_MAGIC ||
+        (raw[1] !== RETRY_PAYLOAD_CODEC_VERSION &&
+            raw[1] !== RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META)
+    ) {
         throw new Error('invalid retry replay payload: unsupported codec version')
     }
     return decodeCompactRetryReplayPayload(raw)
@@ -177,23 +199,43 @@ function decodeCompactRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
     ;[magic, offset] = readUint8(raw, offset, 'magic')
     ;[version, offset] = readUint8(raw, offset, 'version')
     ;[mode, offset] = readUint8(raw, offset, 'mode')
-    if (magic !== RETRY_PAYLOAD_CODEC_MAGIC || version !== RETRY_PAYLOAD_CODEC_VERSION) {
+    if (
+        magic !== RETRY_PAYLOAD_CODEC_MAGIC ||
+        (version !== RETRY_PAYLOAD_CODEC_VERSION &&
+            version !== RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META)
+    ) {
         throw new Error('invalid retry replay payload: unsupported codec version')
     }
     if (mode === RETRY_PAYLOAD_MODE.plaintext) {
+        let flags = 0
+        if (version === RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META) {
+            ;[flags, offset] = readUint8(raw, offset, 'flags')
+            if (flags & ~RETRY_PAYLOAD_PLAINTEXT_KNOWN_FLAGS) {
+                throw new Error('invalid retry replay payload field: flags')
+            }
+        }
         let to = ''
         let type = ''
+        let statusSetting: string | undefined
         let plaintext = raw
         ;[to, offset] = readString(raw, offset, 'to')
         ;[type, offset] = readString(raw, offset, 'type')
+        if (flags & RETRY_PAYLOAD_PLAINTEXT_FLAG.hasStatusSetting) {
+            ;[statusSetting, offset] = readString(raw, offset, 'statusSetting')
+        }
         ;[plaintext, offset] = readBytes(raw, offset, 'plaintext')
         assertNoTrailingData(raw, offset)
         return {
             mode: 'plaintext',
             to,
             type,
-            plaintext
+            plaintext,
+            ...(statusSetting !== undefined ? { statusSetting } : {}),
+            ...(flags & RETRY_PAYLOAD_PLAINTEXT_FLAG.isGroupStatus ? { isGroupStatus: true } : {})
         }
+    }
+    if (version !== RETRY_PAYLOAD_CODEC_VERSION) {
+        throw new Error('invalid retry replay payload: unsupported codec version')
     }
     if (mode === RETRY_PAYLOAD_MODE.encrypted) {
         let to = ''

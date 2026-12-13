@@ -176,6 +176,27 @@ export interface WaGroupHistoryAudience {
 }
 
 /**
+ * Whether the message is a group status post (either proto generation),
+ * including an edit of one: the status envelope then sits inside
+ * `protocolMessage.editedMessage`, and the retry payload must still carry
+ * the `isGroupStatus` routing marker.
+ */
+export function isGroupStatusMessage(message: Proto.IMessage): boolean {
+    if (message.groupStatusMessage || message.groupStatusMessageV2) {
+        return true
+    }
+    const edited = message.protocolMessage?.editedMessage ?? message.editedMessage?.message
+    if (edited) {
+        return isGroupStatusMessage(edited)
+    }
+    const wrapped =
+        message.ephemeralMessage?.message ??
+        message.viewOnceMessage?.message ??
+        message.viewOnceMessageV2?.message
+    return wrapped ? isGroupStatusMessage(wrapped) : false
+}
+
+/**
  * Members a group-history bundle is addressed to. Empty for every other
  * message, which is what keeps the restricted fanout scoped to bundles.
  */
@@ -487,14 +508,33 @@ export class WaMessageDispatchCoordinator {
             if (!this.deps.sendNewsletterMessage) {
                 throw new Error('newsletter sendMessage requires sendNewsletterMessage dependency')
             }
-            const newsletterCtx = resolveSendContextInfo({
+            let newsletterCtx = resolveSendContextInfo({
                 contentLevel: pickContentContextInfo(content),
                 optionsLevel: options.contextInfo,
                 quote: options.quote,
                 forward: options.forward,
                 mentions: options.mentions
             })
-            assertNewsletterContextInfoCompatible(newsletterCtx)
+            if (options.expirationSeconds !== undefined && newsletterCtx) {
+                // A defined top-level expiration overrides the context value
+                // (mirroring the chat path below), so an explicit zero clears
+                // a context expiration instead of being rejected for it. The
+                // raw proto is assigned last by buildContextInfoProto, so the
+                // override has to land there too or it would not take effect.
+                newsletterCtx = {
+                    ...newsletterCtx,
+                    expirationSeconds: options.expirationSeconds,
+                    ...(newsletterCtx.raw
+                        ? {
+                              raw: {
+                                  ...newsletterCtx.raw,
+                                  expiration: options.expirationSeconds
+                              }
+                          }
+                        : {})
+                }
+            }
+            assertNewsletterSendCompatible(newsletterCtx, options)
             const sendOptions = await this.withResolvedMessageId(options)
             return this.deps.sendNewsletterMessage(
                 recipientJid,
@@ -1227,7 +1267,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: groupJid,
             type,
-            plaintext
+            plaintext,
+            ...(isGroupStatusMessage(envelope.message) ? { isGroupStatus: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {
@@ -1424,7 +1465,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: groupJid,
             type,
-            plaintext
+            plaintext,
+            ...(isGroupStatusMessage(envelope.message) ? { isGroupStatus: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {
@@ -2108,14 +2150,77 @@ function pickContentContextInfo(content: WaSendMessageContent): WaSendContextInf
     return undefined
 }
 
-function assertNewsletterContextInfoCompatible(ctx: WaSendContextInfo | null): void {
-    if (!ctx) return
+/**
+ * Rejects send options a channel publish cannot carry. Newsletters have no
+ * view-once or disappearing messages, and the plaintext dispatch forwards
+ * only id/contextInfo/additionalAttributes, so accepting these flags would
+ * silently drop them. An explicit zero expiration is a no-op and passes.
+ */
+export function assertNewsletterSendCompatible(
+    ctx: WaSendContextInfo | null,
+    options: WaSendMessageOptions
+): void {
     const unsupported: string[] = []
-    if (ctx.quotedMessageId !== undefined) unsupported.push('quote')
-    if (ctx.mentionedJids?.length) unsupported.push('mentions')
-    if (ctx.isSpoiler === true) unsupported.push('isSpoiler')
-    if (ctx.groupSubject !== undefined || ctx.parentGroupJid !== undefined) {
-        unsupported.push('group invite reply (groupSubject/parentGroupJid)')
+    if (options.viewOnce) unsupported.push('viewOnce')
+    if (options.expirationSeconds) unsupported.push('expirationSeconds')
+    if (options.ephemeralSettingTimestamp !== undefined) {
+        unsupported.push('ephemeralSettingTimestamp')
+    }
+    if (options.disappearingModeTrigger !== undefined) {
+        unsupported.push('disappearingModeTrigger')
+    }
+    if (ctx) {
+        if (ctx.quotedMessageId !== undefined) unsupported.push('quote')
+        if (ctx.mentionedJids?.length) unsupported.push('mentions')
+        if (ctx.isSpoiler === true) unsupported.push('isSpoiler')
+        if (ctx.groupSubject !== undefined || ctx.parentGroupJid !== undefined) {
+            unsupported.push('group invite reply (groupSubject/parentGroupJid)')
+        }
+        if (ctx.expirationSeconds) unsupported.push('contextInfo.expirationSeconds')
+        if (ctx.ephemeralSettingTimestamp !== undefined) {
+            unsupported.push('contextInfo.ephemeralSettingTimestamp')
+        }
+        if (
+            ctx.disappearingModeInitiator !== undefined ||
+            ctx.disappearingModeTrigger !== undefined
+        ) {
+            unsupported.push('contextInfo.disappearingMode')
+        }
+        // buildContextInfoProto assigns `raw` last, so the same fields
+        // smuggled through the raw proto would otherwise bypass every
+        // check above and still be serialized into the publish.
+        const raw = ctx.raw
+        if (raw) {
+            if (raw.stanzaId) unsupported.push('contextInfo.raw.stanzaId (quote)')
+            if (raw.mentionedJid?.length) unsupported.push('contextInfo.raw.mentionedJid')
+            if (raw.isSpoiler === true) unsupported.push('contextInfo.raw.isSpoiler')
+            if (
+                (raw.groupSubject !== undefined && raw.groupSubject !== null) ||
+                (raw.parentGroupJid !== undefined && raw.parentGroupJid !== null)
+            ) {
+                unsupported.push('contextInfo.raw group invite reply (groupSubject/parentGroupJid)')
+            }
+            if (raw.expiration) unsupported.push('contextInfo.raw.expiration')
+            if (
+                raw.ephemeralSettingTimestamp !== undefined &&
+                raw.ephemeralSettingTimestamp !== null
+            ) {
+                unsupported.push('contextInfo.raw.ephemeralSettingTimestamp')
+            }
+            if (
+                raw.disappearingMode &&
+                ((raw.disappearingMode.initiator !== undefined &&
+                    raw.disappearingMode.initiator !== null) ||
+                    (raw.disappearingMode.trigger !== undefined &&
+                        raw.disappearingMode.trigger !== null) ||
+                    (raw.disappearingMode.initiatorDeviceJid !== undefined &&
+                        raw.disappearingMode.initiatorDeviceJid !== null) ||
+                    (raw.disappearingMode.initiatedByMe !== undefined &&
+                        raw.disappearingMode.initiatedByMe !== null))
+            ) {
+                unsupported.push('contextInfo.raw.disappearingMode')
+            }
+        }
     }
     if (unsupported.length > 0) {
         throw new Error(`newsletter sends do not support: ${unsupported.join(', ')}`)
