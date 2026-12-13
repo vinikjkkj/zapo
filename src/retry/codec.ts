@@ -11,6 +11,8 @@ const RETRY_PAYLOAD_PLAINTEXT_FLAG = Object.freeze({
     hasStatusSetting: 1,
     isGroupStatus: 2
 } as const)
+const RETRY_PAYLOAD_PLAINTEXT_KNOWN_FLAGS =
+    RETRY_PAYLOAD_PLAINTEXT_FLAG.hasStatusSetting | RETRY_PAYLOAD_PLAINTEXT_FLAG.isGroupStatus
 const RETRY_PAYLOAD_MODE = Object.freeze({
     plaintext: 1,
     encrypted: 2,
@@ -208,6 +210,9 @@ function decodeCompactRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
         let flags = 0
         if (version === RETRY_PAYLOAD_CODEC_VERSION_PLAINTEXT_META) {
             ;[flags, offset] = readUint8(raw, offset, 'flags')
+            if (flags & ~RETRY_PAYLOAD_PLAINTEXT_KNOWN_FLAGS) {
+                throw new Error('invalid retry replay payload field: flags')
+            }
         }
         let to = ''
         let type = ''

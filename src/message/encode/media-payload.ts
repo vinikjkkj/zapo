@@ -144,6 +144,20 @@ function canonicalWhatsAppMediaUrl(value: string): string | undefined {
     }
 }
 
+function resolvePlaintextDirectPath(value: string | null | undefined): string | undefined {
+    if (!value) {
+        return undefined
+    }
+    // URL parsers strip tabs/newlines anywhere and leading C0 controls, so
+    // detect absolute forms after the same normalization. Any scheme or
+    // scheme-relative prefix is absolute and must pass the WhatsApp https
+    // check; only genuinely relative paths pass through unchanged.
+    const compact = value.replace(/[\t\r\n]/g, '')
+    return /^[\u0000-\u0020]*(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(compact)
+        ? canonicalWhatsAppMediaUrl(compact)
+        : value
+}
+
 function buildPlaintextPayload(
     mediaType: MediaCryptoType,
     fields: PlaintextMediaProtoFields
@@ -152,11 +166,7 @@ function buildPlaintextPayload(
         return null
     }
     const url = fields.url ? canonicalWhatsAppMediaUrl(fields.url) : undefined
-    const directPath = !fields.directPath
-        ? undefined
-        : /^https?:\/\//i.test(fields.directPath)
-          ? canonicalWhatsAppMediaUrl(fields.directPath)
-          : fields.directPath
+    const directPath = resolvePlaintextDirectPath(fields.directPath)
     if (!directPath && !url) {
         return null
     }
@@ -182,9 +192,10 @@ function buildPlaintextPayload(
  *
  * Returns `null` when `message` is absent, carries no media, carries a
  * `mediaKey` (encrypted media belongs to {@link resolveMediaPayload}), or
- * lacks both `directPath` and `url`, or carries only absolute URLs that are
- * not https WhatsApp media hosts (message-carried URLs are never fetched
- * blindly). Validated absolute URLs are stored in canonical form; relative
+ * lacks both `directPath` and `url`, or carries only absolute URLs (any
+ * scheme, or scheme-relative) that are not https WhatsApp media hosts
+ * (message-carried URLs are never fetched blindly). Validated absolute URLs
+ * are stored in canonical form; relative
  * `directPath` values pass through unchanged.
  * Supported kinds mirror
  * {@link resolveMediaPayload} minus the group-history bundle, which is always

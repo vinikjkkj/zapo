@@ -140,6 +140,22 @@ test('retry replay payload codec still decodes version 1 plaintext', () => {
     })
 })
 
+test('retry replay payload codec rejects unknown plaintext flag bits', () => {
+    const encoded = encodeRetryReplayPayload({
+        mode: 'plaintext',
+        to: '120363000000000000@g.us',
+        type: 'text',
+        plaintext: new Uint8Array([7, 8]),
+        isGroupStatus: true
+    })
+    const corrupted = new Uint8Array(encoded)
+    corrupted[3] |= 4
+    assert.throws(
+        () => decodeRetryReplayPayload(corrupted),
+        /invalid retry replay payload field: flags/
+    )
+})
+
 test('retry replay payload rejects legacy json format', () => {
     const legacyEncoded = TEXT_ENCODER.encode(
         JSON.stringify({
