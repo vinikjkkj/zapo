@@ -751,6 +751,27 @@ export class WaMessageCoordinator {
         options: WaSendMessageOptions = {}
     ): Promise<WaSendLivePhotoResult> {
         const recipientJid = normalizeRecipientJid(to)
+        // The motion video is the same post as the still, so it carries the
+        // same view-once / disappearing settings. Message-specific options
+        // (id, editKey, quote, forward, mentions, ...) stay on the still.
+        const videoOptions: WaSendMessageOptions = {
+            ...(options.viewOnce !== undefined ? { viewOnce: options.viewOnce } : {}),
+            ...(options.expirationSeconds !== undefined
+                ? { expirationSeconds: options.expirationSeconds }
+                : {}),
+            ...(options.ephemeralSettingTimestamp !== undefined
+                ? { ephemeralSettingTimestamp: options.ephemeralSettingTimestamp }
+                : {}),
+            ...(options.disappearingModeTrigger !== undefined
+                ? { disappearingModeTrigger: options.disappearingModeTrigger }
+                : {}),
+            ...(options.disableGroupEphemeralAutoInject !== undefined
+                ? { disableGroupEphemeralAutoInject: options.disableGroupEphemeralAutoInject }
+                : {}),
+            ...(options.disableDirectEphemeralAutoInject !== undefined
+                ? { disableDirectEphemeralAutoInject: options.disableDirectEphemeralAutoInject }
+                : {})
+        }
         const imageContent = {
             type: 'image' as const,
             media: input.image.media,
@@ -800,7 +821,7 @@ export class WaMessageCoordinator {
                         }
                     }
                 },
-                { additionalAttributes: { media_id: upload.handle } }
+                { ...videoOptions, additionalAttributes: { media_id: upload.handle } }
             )
             return { image, video }
         }
@@ -815,22 +836,26 @@ export class WaMessageCoordinator {
                   }
                 : {})
         }
-        const video = await this.send(recipientJid, {
-            type: 'video',
-            media: input.video.media,
-            mimetype: input.video.mimetype,
-            seconds: input.video.seconds,
-            width: input.video.width,
-            height: input.video.height,
-            jpegThumbnail: input.video.jpegThumbnail,
-            motionPhotoPresentationOffsetMs: input.video.motionPhotoPresentationOffsetMs ?? 0,
-            messageContextInfo: {
-                messageAssociation: {
-                    associationType: proto.MessageAssociation.AssociationType.MOTION_PHOTO,
-                    parentMessageKey
+        const video = await this.send(
+            recipientJid,
+            {
+                type: 'video',
+                media: input.video.media,
+                mimetype: input.video.mimetype,
+                seconds: input.video.seconds,
+                width: input.video.width,
+                height: input.video.height,
+                jpegThumbnail: input.video.jpegThumbnail,
+                motionPhotoPresentationOffsetMs: input.video.motionPhotoPresentationOffsetMs ?? 0,
+                messageContextInfo: {
+                    messageAssociation: {
+                        associationType: proto.MessageAssociation.AssociationType.MOTION_PHOTO,
+                        parentMessageKey
+                    }
                 }
-            }
-        })
+            },
+            videoOptions
+        )
         return { image, video }
     }
 

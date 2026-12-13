@@ -202,3 +202,36 @@ test('sendLivePhoto omits the group participant when no own LID is known', async
         undefined
     )
 })
+
+test('sendLivePhoto passes viewOnce and expiration to the motion video only', async () => {
+    const harness = createHarness()
+
+    await harness.coordinator.sendLivePhoto('5511000000000@s.whatsapp.net', INPUT, {
+        id: 'still-id',
+        viewOnce: true,
+        expirationSeconds: 86_400,
+        mentions: ['5511000000000@s.whatsapp.net'],
+        forward: true
+    })
+
+    assert.deepEqual(harness.chatSends[1].options, {
+        viewOnce: true,
+        expirationSeconds: 86_400
+    })
+})
+
+test('sendLivePhoto passes viewOnce and expiration to a newsletter motion video', async () => {
+    const harness = createHarness()
+
+    await harness.coordinator.sendLivePhoto('120363000000000000@newsletter', INPUT, {
+        id: 'still-id',
+        viewOnce: true,
+        expirationSeconds: 86_400
+    })
+
+    assert.deepEqual(harness.chatSends[1].options, {
+        viewOnce: true,
+        expirationSeconds: 86_400,
+        additionalAttributes: { media_id: 'HANDLE-1' }
+    })
+})

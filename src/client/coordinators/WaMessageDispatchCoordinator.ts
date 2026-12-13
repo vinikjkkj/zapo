@@ -175,9 +175,25 @@ export interface WaGroupHistoryAudience {
     readonly addressingMode: 'pn' | 'lid'
 }
 
-/** Whether the message is a group status post (either proto generation). */
-function isGroupStatusMessage(message: Proto.IMessage): boolean {
-    return Boolean(message.groupStatusMessage || message.groupStatusMessageV2)
+/**
+ * Whether the message is a group status post (either proto generation),
+ * including an edit of one: the status envelope then sits inside
+ * `protocolMessage.editedMessage`, and the retry payload must still carry
+ * the `isGroupStatus` routing marker.
+ */
+export function isGroupStatusMessage(message: Proto.IMessage): boolean {
+    if (message.groupStatusMessage || message.groupStatusMessageV2) {
+        return true
+    }
+    const edited = message.protocolMessage?.editedMessage ?? message.editedMessage?.message
+    if (edited) {
+        return isGroupStatusMessage(edited)
+    }
+    const wrapped =
+        message.ephemeralMessage?.message ??
+        message.viewOnceMessage?.message ??
+        message.viewOnceMessageV2?.message
+    return wrapped ? isGroupStatusMessage(wrapped) : false
 }
 
 /**

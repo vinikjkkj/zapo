@@ -229,8 +229,11 @@ export class WaMediaTransferClient {
                 contentType: request.contentType
             })
         } catch (error) {
-            bodyStream?.removeListener('error', onBodyError)
+            // Cleanup destroys the body stream; keep the error listener
+            // attached until it completes so the pending destroy(error)
+            // event always has a listener and cannot crash the process.
             await prepared.cleanup(toError(error))
+            bodyStream?.removeListener('error', onBodyError)
             throw error
         }
         if (bodyStream?.errored) {
@@ -254,6 +257,11 @@ export class WaMediaTransferClient {
             throw error
         } finally {
             transfer.body?.removeListener('close', onTransferClose)
+            if (bodyStream && !bodyStream.closed && bodyStream.listenerCount('error') <= 1) {
+                // A destroy(error) may still be pending emission; never leave
+                // the stream without an error listener.
+                bodyStream.once('error', () => undefined)
+            }
             bodyStream?.removeListener('error', onBodyError)
         }
         this.logger?.info('media encrypted upload completed', {
