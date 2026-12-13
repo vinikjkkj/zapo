@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { resolveOutboundStanzaShape } from '@client/coordinators/WaMessageDispatchCoordinator'
+import {
+    isGroupStatusMessage,
+    resolveOutboundStanzaShape
+} from '@client/coordinators/WaMessageDispatchCoordinator'
 import { resolveOutboundMessageAttrs } from '@message/encode/content'
-import type { Proto } from '@proto'
+import { proto, type Proto } from '@proto'
 
 const LIST: Proto.IMessage = {
     listMessage: {
@@ -62,4 +65,36 @@ test('resolveOutboundStanzaShape passes through a message without a <biz> compan
         type: 'text',
         mediatype: undefined
     })
+})
+
+test('isGroupStatusMessage recognizes both status generations', () => {
+    assert.equal(
+        isGroupStatusMessage({ groupStatusMessage: { message: { conversation: 'hi' } } }),
+        true
+    )
+    assert.equal(
+        isGroupStatusMessage({ groupStatusMessageV2: { message: { conversation: 'hi' } } }),
+        true
+    )
+    assert.equal(isGroupStatusMessage({ conversation: 'hi' }), false)
+})
+
+test('isGroupStatusMessage recognizes an edit of a group status post', () => {
+    const edit: Proto.IMessage = {
+        protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+            editedMessage: {
+                groupStatusMessageV2: { message: { conversation: 'edited' } }
+            }
+        }
+    }
+    assert.equal(isGroupStatusMessage(edit), true)
+
+    const plainEdit: Proto.IMessage = {
+        protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+            editedMessage: { conversation: 'edited' }
+        }
+    }
+    assert.equal(isGroupStatusMessage(plainEdit), false)
 })
