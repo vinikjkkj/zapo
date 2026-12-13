@@ -281,8 +281,12 @@ test('encryptToFile resolves after the file closes with the encrypted size', asy
 
 test('encryptToFile rejects when the temporary file cannot be opened', async () => {
     const mediaKey = await WaMediaCrypto.generateMediaKey()
-    const previousTmpdir = process.env.TMPDIR
-    process.env.TMPDIR = '/nonexistent-zapo-enc-dir'
+    // os.tmpdir() reads TMPDIR on POSIX and TEMP/TMP on Windows.
+    const tempVars = ['TMPDIR', 'TEMP', 'TMP'] as const
+    const previous = tempVars.map((name) => process.env[name])
+    for (const name of tempVars) {
+        process.env[name] = '/nonexistent-zapo-enc-dir'
+    }
     try {
         await assert.rejects(
             () =>
@@ -294,10 +298,13 @@ test('encryptToFile rejects when the temporary file cannot be opened', async () 
             /ENOENT/
         )
     } finally {
-        if (previousTmpdir === undefined) {
-            delete process.env.TMPDIR
-        } else {
-            process.env.TMPDIR = previousTmpdir
-        }
+        tempVars.forEach((name, index) => {
+            const value = previous[index]
+            if (value === undefined) {
+                delete process.env[name]
+            } else {
+                process.env[name] = value
+            }
+        })
     }
 })
