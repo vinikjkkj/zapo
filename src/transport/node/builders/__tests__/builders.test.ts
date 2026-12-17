@@ -1345,6 +1345,122 @@ test('status ack and delivery receipt carry class status only on request', () =>
     )
 })
 
+test('delivery receipt of a message from another own device is a sender receipt', () => {
+    const ownHosted = '133300000000000:99@hosted.lid'
+    const chat = '144400000000000@lid'
+
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: {
+                tag: 'message',
+                attrs: { recipient: chat, peer_recipient_pn: '551100000000@s.whatsapp.net' }
+            },
+            id: 'm1',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm1', to: ownHosted, type: 'sender', recipient: chat } }
+    )
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: '551100000000@s.whatsapp.net' } },
+            id: 'm2',
+            to: '5511999999999:12@s.whatsapp.net',
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm2',
+                to: '5511999999999:12@s.whatsapp.net',
+                type: 'sender',
+                recipient: '551100000000@s.whatsapp.net'
+            }
+        }
+    )
+
+    // A stanza with no recipient attr leaves the attr out instead of inventing one.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: {} },
+            id: 'm3',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm3', to: ownHosted, type: 'sender' } }
+    )
+
+    // A group names the author in `participant` and never carries `recipient`.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: {
+                tag: 'message',
+                attrs: { participant: '133300000000000:3@lid', recipient: chat }
+            },
+            id: 'm4',
+            to: '120363000000000001@g.us',
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm4',
+                to: '120363000000000001@g.us',
+                participant: '133300000000000:3@lid',
+                type: 'sender'
+            }
+        }
+    )
+
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { participant: '133300000000000:3@lid' } },
+            id: 'm5',
+            to: 'status@broadcast',
+            isStatus: true,
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm5',
+                to: 'status@broadcast',
+                participant: '133300000000000:3@lid',
+                type: 'sender',
+                class: 'status'
+            }
+        }
+    )
+
+    // The peer category wins over sender and never carries `recipient`.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { category: 'peer', recipient: chat } },
+            id: 'm6',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm6', to: ownHosted, type: 'peer_msg' } }
+    )
+
+    // A message from someone else keeps the bare delivery receipt.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: chat } },
+            id: 'm7',
+            to: '551100000000:2@s.whatsapp.net'
+        }),
+        { tag: 'receipt', attrs: { id: 'm7', to: '551100000000:2@s.whatsapp.net' } }
+    )
+})
+
 test('message builders merge additionalAttributes with user-wins semantics', () => {
     const direct = buildDirectMessageFanoutNode({
         to: '5511@s.whatsapp.net',

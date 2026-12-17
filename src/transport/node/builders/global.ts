@@ -305,6 +305,8 @@ export type BuildReceiptNodeInput =
           readonly to: string
           /** Tags the receipt `class="status"`, for a status update. */
           readonly isStatus?: boolean
+          /** Authored by another device of this account: the receipt is `type="sender"`. */
+          readonly fromOwnDevice?: boolean
       }
     | {
           readonly kind: 'retry_custom'
@@ -364,6 +366,12 @@ export function buildReceiptNode(input: BuildReceiptNodeInput): BinaryNode {
         }
         if (input.node.attrs.category === 'peer') {
             attrs.type = WA_MESSAGE_TYPES.RECEIPT_TYPE_PEER
+        } else if (input.fromOwnDevice) {
+            attrs.type = WA_MESSAGE_TYPES.RECEIPT_TYPE_SENDER
+            // A group names the author in `participant`; a 1:1 names the chat in `recipient`.
+            if (input.node.attrs.recipient && !isGroupOrBroadcastJid(input.to)) {
+                attrs.recipient = input.node.attrs.recipient
+            }
         }
         if (input.isStatus) {
             attrs.class = WA_MESSAGE_TYPES.ACK_CLASS_STATUS

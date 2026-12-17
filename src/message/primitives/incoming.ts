@@ -18,6 +18,7 @@ import {
     canonicalizeOwnAccountJid,
     isBroadcastJid,
     isGroupJid,
+    isGroupOrBroadcastJid,
     isNewsletterJid,
     isOwnAccountJid,
     isStatusBroadcastJid,
@@ -875,12 +876,16 @@ export async function handleIncomingMessageAck(
         return true
     }
 
+    const author = isGroupOrBroadcastJid(from) ? node.attrs.participant : from
+    const fromOwnDevice =
+        !!author && isOwnAccountJid(author, options.getMeJid?.(), options.getMeLid?.())
     const receiptNode = buildReceiptNode({
         kind: 'delivery',
         node,
         id,
         to: from,
-        isStatus
+        isStatus,
+        fromOwnDevice
     })
     options.logger.trace('sending inbound message receipt', {
         id,

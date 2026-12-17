@@ -1064,3 +1064,105 @@ test('a message with the context but no sender key distribution is still emitted
 
     assert.equal(emitted.length, 1)
 })
+
+const OWN_PN = '5511999999999@s.whatsapp.net'
+const OWN_LID = '133300000000000@lid'
+const PEER_LID = '144400000000000@lid'
+const PEER_PN = '5511888888888@s.whatsapp.net'
+
+async function receiptFor(node: BinaryNode): Promise<BinaryNode> {
+    const sentNodes: BinaryNode[] = []
+    await handleIncomingMessageAck(node, {
+        ...createDecryptingOptions([], { getMeJid: () => OWN_PN, getMeLid: () => OWN_LID }),
+        sendNode: async (sent) => {
+            sentNodes.push(sent)
+        },
+        senderKeyManager: {
+            decryptGroupMessage: async () => paddedPlaintext({ conversation: 'hi' })
+        } as never
+    })
+    const receipts = sentNodes.filter((sent) => sent.tag === 'receipt')
+    assert.equal(receipts.length, 1)
+    return receipts[0]
+}
+
+function encNode(attrs: Record<string, string>, encType = 'msg'): BinaryNode {
+    return {
+        tag: 'message',
+        attrs: { id: 'msg-rcpt', t: '123', ...attrs },
+        content: [{ tag: 'enc', attrs: { type: encType }, content: new Uint8Array([1]) }]
+    }
+}
+
+test('1:1 message from my hosted device gets a sender receipt to that device with the chat as recipient', async () => {
+    const receipt = await receiptFor(
+        encNode({
+            from: '133300000000000:99@hosted.lid',
+            recipient: PEER_LID,
+            peer_recipient_pn: PEER_PN
+        })
+    )
+
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '133300000000000:99@hosted.lid',
+        type: 'sender',
+        recipient: PEER_LID
+    })
+})
+
+test('1:1 message from my phone in pn addressing gets a sender receipt', async () => {
+    const receipt = await receiptFor(
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_PN })
+    )
+
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '5511999999999:12@s.whatsapp.net',
+        type: 'sender',
+        recipient: PEER_PN
+    })
+})
+
+test('group message from another of my devices gets a sender receipt with the author as participant', async () => {
+    const receipt = await receiptFor(
+        encNode({ from: '120363000000000001@g.us', participant: '133300000000000:3@lid' }, 'skmsg')
+    )
+
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '120363000000000001@g.us',
+        participant: '133300000000000:3@lid',
+        type: 'sender'
+    })
+})
+
+test('peer category message from my device keeps the peer receipt', async () => {
+    const receipt = await receiptFor(
+        encNode({ from: '5511999999999:12@s.whatsapp.net', category: 'peer' })
+    )
+
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '5511999999999:12@s.whatsapp.net',
+        type: 'peer_msg'
+    })
+})
+
+test('messages from other accounts keep the bare delivery receipt', async () => {
+    assert.deepEqual(
+        (await receiptFor(encNode({ from: '5511888888888:2@s.whatsapp.net' }))).attrs,
+        { id: 'msg-rcpt', to: '5511888888888:2@s.whatsapp.net' }
+    )
+    assert.deepEqual(
+        (
+            await receiptFor(
+                encNode(
+                    { from: '120363000000000001@g.us', participant: '144400000000000:2@lid' },
+                    'skmsg'
+                )
+            )
+        ).attrs,
+        { id: 'msg-rcpt', to: '120363000000000001@g.us', participant: '144400000000000:2@lid' }
+    )
+})
