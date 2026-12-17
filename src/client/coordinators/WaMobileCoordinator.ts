@@ -1309,9 +1309,10 @@ export class WaMobileCoordinator {
     }
 
     /**
-     * Answers a full-history request from an own device with a response code and, on success,
-     * sends the history window to the hosted device in the background. Malformed requests are
-     * dropped without a reply; a request id already being served is answered but not served twice.
+     * Answers a full-history request from the account's hosted device with a response code and,
+     * on success, sends the history window to it in the background. Malformed requests and
+     * requests from any other device are dropped without a reply; a request id already being
+     * served is answered but not served twice.
      */
     private async handleFullHistorySyncOnDemand(
         event: WaIncomingProtocolMessageEvent,
@@ -1334,18 +1335,20 @@ export class WaMobileCoordinator {
             log.warn('full history request ignored: sender is not an own device')
             return
         }
+        if (!isHostedDeviceId(event.key.senderDevice)) {
+            log.debug('full history request ignored: sender is not the hosted device', {
+                device: event.key.senderDevice
+            })
+            return
+        }
         const epoch = await this.ensureEpoch()
         const hostedDeviceJid =
             epoch.companions.find((companion) => isHostedDeviceJid(companion.deviceJid))
-                ?.deviceJid ?? (isHostedDeviceId(event.key.senderDevice) ? requesterJid : null)
-        const replyTo =
-            isHostedDeviceId(event.key.senderDevice) && hostedDeviceJid !== null
-                ? hostedDeviceJid
-                : requesterJid
+                ?.deviceJid ?? requesterJid
         const businessProduct = metadata.businessProduct || undefined
         const decision = decideFullHistoryOnDemand({
             isBusinessPrimary: this.isBusinessPrimary(),
-            hasHostedDevice: hostedDeviceJid !== null,
+            hasHostedDevice: true,
             businessProduct,
             products: epoch.coexProducts ?? [],
             nowMs: this.now()
@@ -1361,7 +1364,7 @@ export class WaMobileCoordinator {
         }
         try {
             await this.messageDispatch.publishProtocolMessageToDevice(
-                replyTo,
+                hostedDeviceJid,
                 buildFullHistorySyncOnDemandResponse({
                     stanzaId,
                     requestId,
@@ -1385,7 +1388,7 @@ export class WaMobileCoordinator {
             requesterJid,
             responseCode: decision.code
         })
-        if (serve && hostedDeviceJid !== null && decision.consentTs !== undefined) {
+        if (serve && decision.consentTs !== undefined) {
             void this.sendCoexHistory({
                 hostedDeviceJid,
                 requestId,

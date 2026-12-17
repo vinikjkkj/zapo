@@ -1163,12 +1163,6 @@ test('full history requests get the documented error codes and no history', asyn
             config: { business: false }
         },
         {
-            name: 'no hosted device paired',
-            code: FULL_HISTORY_CODES.ERROR_HOSTED_DEVICE_NOT_CONNECTED,
-            config: { hosted: false },
-            event: coexRequestEvent({ senderDevice: 3 })
-        },
-        {
             name: 'unknown product',
             code: FULL_HISTORY_CODES.ERROR_MULTI_PROVIDER_NOT_CONFIGURED,
             config: {},
@@ -1232,7 +1226,9 @@ test('full history requests are dropped without a reply when malformed or not fr
         ['no request metadata', coexRequestEvent({ metadata: null })],
         ['no request id', coexRequestEvent({ metadata: { businessProduct: 'business_platform' } })],
         ['empty request id', coexRequestEvent({ metadata: { requestId: '' } })],
-        ['not from an own device', coexRequestEvent({ fromMe: false })]
+        ['not from an own device', coexRequestEvent({ fromMe: false })],
+        ['from an own device that is not the hosted one', coexRequestEvent({ senderDevice: 3 })],
+        ['from the primary phone itself', coexRequestEvent({ senderDevice: 0 })]
     ]
     for (const [name, event] of drops) {
         const setup = await coexSetup({ source: () => [] })
@@ -1477,13 +1473,33 @@ test('a malformed hosted child is reported as unhandled and never touches state'
     assert.deepEqual(await coordinator.listCoexProducts(), [])
 })
 
-test('a request from another own device is answered there while the history goes to the hosted device', async () => {
-    const setup = await coexSetup({ source: () => [] })
+test('a request from another own device is ignored: no reply and no history for the hosted device', async () => {
+    const setup = await coexSetup({
+        source: () => [
+            {
+                id: '5511888888888@s.whatsapp.net',
+                messages: [webMessage('IN-1', COEX_NOW - 2 * DAY, { conversation: 'one' })]
+            }
+        ]
+    })
 
     await setup.request(coexRequestEvent({ senderDevice: 3 }))
+    await new Promise((resolve) => setTimeout(resolve, 30))
+
+    assert.deepEqual(setup.responses(), [])
+    assert.deepEqual(setup.chunks(), [])
+    assert.equal(
+        setup.emitted.some(([event]) => event === 'coex_history_requested'),
+        false
+    )
+})
+
+test('a hosted device request is answered and served even when no hosted record is tracked', async () => {
+    const setup = await coexSetup({ hosted: false, source: () => [] })
+
+    await setup.request(coexRequestEvent())
     await waitFor(() => setup.chunks().length === 1)
 
-    assert.equal(setup.responses()[0].deviceJid, '5511999999999:3@s.whatsapp.net')
     assert.equal(responseCodeOf(setup.responses()[0]), FULL_HISTORY_CODES.REQUEST_SUCCESS)
-    assert.equal(setup.chunks()[0].deviceJid, HOSTED_JID)
+    assert.equal(setup.responses()[0].deviceJid, '5511999999999:99@s.whatsapp.net')
 })
