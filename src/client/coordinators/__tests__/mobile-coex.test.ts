@@ -132,6 +132,8 @@ interface HarnessConfig {
     readonly coex?: WaMobileCoordinatorDeps['coex']
     readonly reconnect?: () => Promise<void>
     readonly logger?: Logger
+    /** `false` makes the session a plain WhatsApp primary. */
+    readonly business?: boolean
 }
 
 interface PeerMessageLog {
@@ -220,7 +222,7 @@ async function createHarness(config: HarnessConfig = {}) {
             emitted.push([event, args])
         },
         isMobilePrimary: () => true,
-        isBusinessPrimary: () => true,
+        isBusinessPrimary: () => config.business !== false,
         subscribeProtocolMessage: () => () => undefined,
         registerIncomingHandler: (registration: {
             handler: (node: BinaryNode) => Promise<boolean>
@@ -1128,6 +1130,29 @@ function consented(entrypoint: number, at = 7): CoexProductState {
 function historySyncTypes(harness: { log: PeerMessageLog }): Array<number | null | undefined> {
     return harness.log.peerMessages.map((entry) => entry.message.historySyncNotification?.syncType)
 }
+
+test('a primary that is not WhatsApp Business refuses the Business Platform before any effect', async () => {
+    const { info } = await makeHostedInfo()
+    const graph = fakeGraph(info)
+    const harness = await createHarness({ business: false, coex: graph.platform })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+    const refused = (error: unknown) =>
+        error instanceof WaCoexError && error.code === 'not_business_primary'
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info), refused)
+    await assert.rejects(
+        () => harness.coordinator.connectBusinessPlatform(CHALLENGE, { shareHistory: true }),
+        refused
+    )
+
+    assert.deepEqual(harness.order, [])
+    assert.deepEqual(graph.calls, [])
+    assert.deepEqual(harness.saved, [], 'no consent and no epoch were written')
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+    assert.ok(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore)
+    )
+})
 
 test('connectBusinessPlatform exchanges the challenge, pairs the hosted device and reports PAIRED', async () => {
     const { info } = await makeHostedInfo()

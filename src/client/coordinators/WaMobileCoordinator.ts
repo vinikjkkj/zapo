@@ -507,12 +507,16 @@ export class WaMobileCoordinator {
      * back; the socket logs in again after each transition, without connection events. Use
      * {@link connectBusinessPlatform} to start from the provider's QR.
      *
-     * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already
-     * linked, `identity_diverged` when the prekey upload that follows the identity rotation kept
-     * failing, or the typed code of the server's `pair-device` error.
+     * @throws {WaCoexError} `not_business_primary` when the session is not a WhatsApp Business
+     * primary (nothing is touched), `duplicate_hosted_pairing_request` when a hosted device is
+     * already linked, `identity_diverged` when the prekey upload that follows the identity
+     * rotation kept failing, or the typed code of the server's `pair-device` error.
      */
     async linkHostedDevice(info: ParsedCoexPairingString): Promise<LinkCompanionResult> {
-        return this.runCoexOperation('link hosted device', () => this.coex.linkHosted(info))
+        return this.runCoexOperation('link hosted device', () => {
+            this.requireBusinessPrimary()
+            return this.coex.linkHosted(info)
+        })
     }
 
     /**
@@ -522,16 +526,18 @@ export class WaMobileCoordinator {
      * in {@link linkHostedDevice}, and reports the outcome. A failed flow reverts its consent.
      * The Meta calls use this session's SMB token unless `options.graph` replaces them.
      *
-     * @throws {WaCoexError} `graph_not_configured`, `missing_pairing_info`, `identity_diverged`
-     * (see {@link linkHostedDevice}), or the typed code of the server's `pair-device` error.
+     * @throws {WaCoexError} `not_business_primary`, `graph_not_configured`, `missing_pairing_info`,
+     * `identity_diverged` (see {@link linkHostedDevice}), or the typed code of the server's
+     * `pair-device` error.
      */
     async connectBusinessPlatform(
         source: string | WaCoexAuthChallenge,
         options: WaCoexConnectOptions = {}
     ): Promise<LinkCompanionResult> {
-        return this.runCoexOperation('connect business platform', () =>
-            this.coex.connect(source, options)
-        )
+        return this.runCoexOperation('connect business platform', () => {
+            this.requireBusinessPrimary()
+            return this.coex.connect(source, options)
+        })
     }
 
     /**
@@ -1640,6 +1646,16 @@ export class WaMobileCoordinator {
         }
         const serverJids = await this.listServerDeviceJids()
         return serverJids.some((jid) => isHostedDeviceId(parseSignalAddressFromJid(jid).device))
+    }
+
+    /** Only a WhatsApp Business app hosts a Cloud API device. */
+    private requireBusinessPrimary(): void {
+        if (!this.isBusinessPrimary()) {
+            throw new WaCoexError(
+                'not_business_primary',
+                'linking the Business Platform needs a WhatsApp Business primary session'
+            )
+        }
     }
 
     private requirePrimaryIdentityKeyPair() {

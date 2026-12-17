@@ -44,6 +44,7 @@ export type WaCoexErrorCode =
     | 'graph_not_configured'
     | 'missing_pairing_info'
     | 'unknown_onboarding_surface'
+    | 'not_business_primary'
 
 const PAIR_DEVICE_ERROR_CODES: Readonly<Record<number, WaCoexErrorCode>> = Object.freeze({
     400: 'pairing_expired',
