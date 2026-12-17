@@ -769,7 +769,11 @@ export function createProfileCoordinator(
             )
             const lookup = parseUsernameLookup(result)
             if (lookup.status === 'found') {
-                storeContactUsernames?.([{ jid: lookup.jid, username: lookup.username }])
+                // The server resolved the searched handle to this account, so it
+                // stands in when the reply leaves the contact's `username` out.
+                storeContactUsernames?.([
+                    { jid: lookup.jid, username: lookup.username ?? parsed.username }
+                ])
             }
             return lookup
         },

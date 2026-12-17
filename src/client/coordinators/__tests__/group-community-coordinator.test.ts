@@ -727,3 +727,42 @@ test('joinGroupViaInvite returns the joined group jid in its metadata', async ()
 
     assert.equal(meta.jid, '120363111111111111@g.us')
 })
+
+test('queryGroupMetadata and queryAllGroups store the creator and participant handles', async () => {
+    const groupNode: BinaryNode = {
+        tag: 'group',
+        attrs: {
+            id: '120363000000000000',
+            subject: 'g',
+            creator: '1@lid',
+            creator_username: '@owner'
+        },
+        content: [
+            { tag: 'participant', attrs: { jid: '2@lid', username: 'bob' } },
+            {
+                tag: 'participant',
+                attrs: { jid: '5533@s.whatsapp.net', lid: '3@lid', username: 'carol' }
+            },
+            { tag: 'participant', attrs: { jid: '4@lid' } }
+        ]
+    }
+    const { queryWithContext } = createMockQuery([
+        iqResult([groupNode]),
+        iqResult([{ tag: 'groups', attrs: {}, content: [groupNode] }])
+    ])
+    const stored: unknown[] = []
+    const coordinator = createGroupCoordinator({
+        queryWithContext,
+        storeContactUsernames: (updates) => stored.push(updates)
+    })
+
+    await coordinator.queryGroupMetadata('120363000000000000@g.us')
+    await coordinator.queryAllGroups()
+
+    const expected = [
+        { jid: '1@lid', username: 'owner' },
+        { jid: '2@lid', username: 'bob' },
+        { jid: '3@lid', username: 'carol' }
+    ]
+    assert.deepEqual(stored, [expected, expected])
+})

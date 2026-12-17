@@ -678,9 +678,23 @@ export function buildWaClientDependencies(input: {
     const isMobilePrimary = (): boolean =>
         options.mobileTransport !== undefined || Boolean(getCurrentCredentials()?.deviceInfo)
 
+    const storeContactUsernames = (updates: readonly WaContactUsernameUpdate[]): void => {
+        if (updates.length === 0) return
+        void applyContactUsernames(
+            { contactStore: sessionStore.contacts, persistContact: runtime.persistContact },
+            updates
+        ).catch((error) => {
+            logger.warn('failed to store contact usernames', {
+                count: updates.length,
+                message: toError(error).message
+            })
+        })
+    }
+
     const groupCoordinator = createGroupCoordinator({
         queryWithContext: runtime.queryWithContext,
-        mexSocket: { query: runtime.query }
+        mexSocket: { query: runtime.query },
+        storeContactUsernames
     })
 
     const newsletterCoordinator = createNewsletterCoordinator({
@@ -983,19 +997,6 @@ export function buildWaClientDependencies(input: {
             )
         }
     })
-
-    const storeContactUsernames = (updates: readonly WaContactUsernameUpdate[]): void => {
-        if (updates.length === 0) return
-        void applyContactUsernames(
-            { contactStore: sessionStore.contacts, persistContact: runtime.persistContact },
-            updates
-        ).catch((error) => {
-            logger.warn('failed to store contact usernames', {
-                count: updates.length,
-                message: toError(error).message
-            })
-        })
-    }
 
     const profileCoordinator = createProfileCoordinator({
         queryWithContext: runtime.queryWithContext,

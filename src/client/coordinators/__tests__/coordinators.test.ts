@@ -3376,3 +3376,47 @@ test('syncSignalSession rejects group jids before touching the session', async (
 
     assert.deepEqual(harness.calls, [])
 })
+
+test('app-state contact sink stores a non-empty contact handle and never deletes one', () => {
+    const sunk: Array<{ readonly jid: string; readonly username?: string | null }> = []
+    const coordinator = new WaAppStateMutationCoordinator({
+        serverClock: { nowMs: () => 1_000, nowSeconds: () => 1 },
+        logger: createNoopLogger(),
+        messageStore: new WaMessageMemoryStore(),
+        contactSink: (record) => sunk.push(record),
+        ...fakeSyncImpl(async () => ({ collections: [] }))
+    })
+    const contactMutation = (jid: string, username: string | undefined) => ({
+        collection: 'critical_unblock_low' as const,
+        operation: 'set' as const,
+        source: 'patch' as const,
+        index: JSON.stringify(['contact', jid]),
+        value: { contactAction: { fullName: 'Alice', ...(username ? { username } : {}) } },
+        version: 1,
+        indexMac: new Uint8Array(0),
+        valueMac: new Uint8Array(0),
+        keyId: new Uint8Array(0),
+        timestamp: 1_000
+    })
+
+    coordinator.emitEventsFromSyncResult({
+        collections: [
+            {
+                collection: 'critical_unblock_low',
+                state: WA_APP_STATE_COLLECTION_STATES.SUCCESS,
+                mutations: [
+                    contactMutation('5511@s.whatsapp.net', '@alice'),
+                    contactMutation('5522@s.whatsapp.net', undefined)
+                ]
+            }
+        ]
+    })
+
+    assert.deepEqual(
+        sunk.map((record) => [record.jid, record.username]),
+        [
+            ['5511@s.whatsapp.net', 'alice'],
+            ['5522@s.whatsapp.net', undefined]
+        ]
+    )
+})

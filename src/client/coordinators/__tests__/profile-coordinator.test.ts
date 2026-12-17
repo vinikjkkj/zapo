@@ -1358,6 +1358,22 @@ test('profile coordinator resolves a username handle to its lid', async () => {
     assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
 })
 
+test('profile coordinator stores the searched handle when the reply leaves it out', async () => {
+    const stored: unknown[] = []
+    await createResolveUsernameCoordinator(
+        createUsyncListResult([
+            {
+                tag: 'user',
+                attrs: { jid: '88880000@lid' },
+                content: [{ tag: 'contact', attrs: { type: 'in' } }]
+            }
+        ]),
+        [],
+        stored
+    ).resolveUsername({ username: '@joao' })
+    assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
+})
+
 test('profile coordinator reports key-required and unreachable username lookups', async () => {
     const stored: unknown[] = []
     const keyRequired = await createResolveUsernameCoordinator(

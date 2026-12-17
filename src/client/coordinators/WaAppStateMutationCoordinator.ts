@@ -40,6 +40,7 @@ import {
     normalizeRecipientJid,
     toUserJid
 } from '@protocol/jid'
+import { normalizeUsername } from '@protocol/username'
 import type { WaStoredContactRecord } from '@store/contracts/contact.store'
 import type { WaMessageStore, WaStoredMessageRecord } from '@store/contracts/message.store'
 import type { ServerClock } from '@util/clock'
@@ -564,11 +565,14 @@ export class WaAppStateMutationCoordinator {
         const phoneNumber = indexIsPn ? indexJid : undefined
         const lidField = lid ?? (indexIsLid ? indexJid : undefined)
         const displayName = action.fullName || action.firstName || undefined
+        // WhatsApp Web's contact sync only sets a non-empty handle, never deletes it.
+        const username = action.username ? normalizeUsername(action.username) : undefined
         this.contactSink({
             jid,
             displayName,
             lid: lidField,
             phoneNumber,
+            ...(username !== undefined ? { username } : {}),
             lastUpdatedMs
         })
     }
