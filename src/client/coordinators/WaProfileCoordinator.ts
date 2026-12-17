@@ -429,7 +429,7 @@ function parseUsyncUsernames(result: BinaryNode): {
             usernameNode && findNodeChild(usernameNode, WA_NODE_TAGS.ERROR) !== undefined
         const rawUsername =
             usernameNode && !hasUsernameError ? getNodeTextContent(usernameNode) || null : null
-        const username = rawUsername !== null ? normalizeUsername(rawUsername) : null
+        const username = rawUsername !== null ? normalizeUsername(rawUsername) || null : null
         if (usernameNode && !hasUsernameError) {
             updates.push({ jid, username })
         }
@@ -772,7 +772,7 @@ export function createProfileCoordinator(
                 // The server resolved the searched handle to this account, so it
                 // stands in when the reply leaves the contact's `username` out.
                 storeContactUsernames?.([
-                    { jid: lookup.jid, username: lookup.username ?? parsed.username }
+                    { jid: lookup.jid, username: lookup.username || parsed.username }
                 ])
             }
             return lookup

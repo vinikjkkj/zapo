@@ -133,7 +133,8 @@ class WaClientImpl extends EventEmitter {
                         this.off('message_protocol', handler)
                     }
                 },
-                persistContact: (record) => this.writeBehind.persistContact(record)
+                persistContact: (record) => this.writeBehind.persistContact(record),
+                flushContacts: () => this.writeBehind.flushContacts()
             }
         })
         this.deps = dependencies

@@ -387,9 +387,11 @@ test('mailbox persist learns and deletes the sender username like wa-web', () =>
         persistedSenderUsernames([
             lidPeer('alice', '5511999999999@s.whatsapp.net'),
             lidPeer(undefined, '5511999999999@s.whatsapp.net'),
-            lidPeer(undefined, undefined)
+            lidPeer(undefined, undefined),
+            lidPeer('', '5511999999999@s.whatsapp.net'),
+            lidPeer('', undefined)
         ]),
-        ['alice', null, undefined]
+        ['alice', null, undefined, null, undefined]
     )
 })
 

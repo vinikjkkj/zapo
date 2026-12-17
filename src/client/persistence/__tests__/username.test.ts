@@ -9,22 +9,81 @@ import { WaContactMemoryStore } from '@store/memory/contact.store'
 async function applyTo(
     seed: readonly WaStoredContactRecord[],
     updates: Parameters<typeof applyContactUsernames>[1]
-): Promise<WaContactUpsert[]> {
+): Promise<WaContactUpsert[] & { reads: number; flushes: number }> {
     const contactStore = new WaContactMemoryStore()
     await contactStore.upsertBatch(seed)
-    const writes: WaContactUpsert[] = []
+    const writes = Object.assign([] as WaContactUpsert[], { reads: 0, flushes: 0 })
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    contactStore.getByJid = async (jid) => {
+        writes.reads += 1
+        return getByJid(jid)
+    }
     await applyContactUsernames(
-        { contactStore, persistContact: (record) => writes.push(record) },
+        {
+            contactStore,
+            persistContact: (record) => writes.push(record),
+            flushContacts: async () => {
+                writes.flushes += 1
+            }
+        },
         updates
     )
     return writes
 }
 
 test('applyContactUsernames sets a handle on a lid without reading the store', async () => {
-    const writes = await applyTo([], [{ jid: '1@lid', username: 'alice' }])
-    assert.equal(writes.length, 1)
-    assert.equal(writes[0].jid, '1@lid')
-    assert.equal(writes[0].username, 'alice')
+    const writes = await applyTo(
+        [],
+        [
+            { jid: '1@lid', username: 'alice' },
+            { jid: '2@lid', username: 'bob', phoneNumber: '5522@s.whatsapp.net' }
+        ]
+    )
+    assert.deepEqual(
+        writes.map((record) => [record.jid, record.username, record.phoneNumber]),
+        [
+            ['1@lid', 'alice', undefined],
+            ['2@lid', 'bob', '5522@s.whatsapp.net']
+        ]
+    )
+    assert.equal(writes.reads, 0)
+    assert.equal(writes.flushes, 0)
+})
+
+test('applyContactUsernames flushes queued contact writes once before reading', async () => {
+    const contactStore = new WaContactMemoryStore()
+    const queued: WaContactUpsert[] = []
+    const writes: WaContactUpsert[] = []
+    // A handle still in the write-behind queue: the store only sees it after a flush.
+    queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    let flushes = 0
+    await applyContactUsernames(
+        {
+            contactStore,
+            persistContact: (record) => writes.push(record),
+            flushContacts: async () => {
+                flushes += 1
+                await contactStore.upsertBatch(queued.splice(0))
+            }
+        },
+        [
+            { jid: '1@lid', username: null },
+            { jid: '5511@s.whatsapp.net', username: 'b' }
+        ]
+    )
+    assert.equal(flushes, 1)
+    assert.deepEqual(
+        writes.map((record) => [record.jid, record.username]),
+        [
+            ['1@lid', null],
+            ['1@lid', 'b']
+        ]
+    )
 })
 
 test('applyContactUsernames writes a phone-number update to its lid-canonical row', async () => {
@@ -103,6 +162,45 @@ test('collectMexUsernameUpdates routes username notifications by kind', () => {
         collectMexUsernameUpdates(
             mexEvent({ kind: 'username_update_hint', contactHash: 'h' }),
             null
+        ),
+        []
+    )
+})
+
+test('collectMexUsernameUpdates drops malformed jids and empty handles', () => {
+    for (const lidJid of ['', 'not-a-jid', '1:x@lid']) {
+        assert.deepEqual(
+            collectMexUsernameUpdates(
+                mexEvent({ kind: 'username_set', username: 'a', lidJid }),
+                null
+            ),
+            []
+        )
+        assert.deepEqual(
+            collectMexUsernameUpdates(
+                mexEvent({ kind: 'username_delete', lidJid, displayName: null }),
+                null
+            ),
+            []
+        )
+    }
+    assert.deepEqual(
+        collectMexUsernameUpdates(
+            mexEvent({ kind: 'username_set', username: '@', lidJid: '1@lid' }),
+            null
+        ),
+        []
+    )
+    assert.deepEqual(
+        collectMexUsernameUpdates(
+            mexEvent({
+                kind: 'own_username_sync',
+                ownLidJid: '9@lid',
+                username: '@',
+                state: null,
+                pin: null
+            }),
+            '9@lid'
         ),
         []
     )

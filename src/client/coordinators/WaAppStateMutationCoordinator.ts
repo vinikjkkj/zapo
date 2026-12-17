@@ -566,13 +566,13 @@ export class WaAppStateMutationCoordinator {
         const lidField = lid ?? (indexIsLid ? indexJid : undefined)
         const displayName = action.fullName || action.firstName || undefined
         // WhatsApp Web's contact sync only sets a non-empty handle, never deletes it.
-        const username = action.username ? normalizeUsername(action.username) : undefined
+        const username = action.username ? normalizeUsername(action.username) : ''
         this.contactSink({
             jid,
             displayName,
             lid: lidField,
             phoneNumber,
-            ...(username !== undefined ? { username } : {}),
+            ...(username ? { username } : {}),
             lastUpdatedMs
         })
     }

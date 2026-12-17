@@ -190,6 +190,8 @@ interface WaClientBuildRuntime {
      * every incremental sync.
      */
     readonly persistContact: (record: WaContactUpsert) => void
+    /** Waits for the queued contact writes to reach the contact store. */
+    readonly flushContacts?: () => Promise<unknown>
 }
 
 /**
@@ -678,17 +680,28 @@ export function buildWaClientDependencies(input: {
     const isMobilePrimary = (): boolean =>
         options.mobileTransport !== undefined || Boolean(getCurrentCredentials()?.deviceInfo)
 
+    // Applied one batch at a time, in arrival order: a batch can wait on a
+    // store read, and a later one must not overtake it.
+    let contactUsernamesChain: Promise<void> = Promise.resolve()
     const storeContactUsernames = (updates: readonly WaContactUsernameUpdate[]): void => {
         if (updates.length === 0) return
-        void applyContactUsernames(
-            { contactStore: sessionStore.contacts, persistContact: runtime.persistContact },
-            updates
-        ).catch((error) => {
-            logger.warn('failed to store contact usernames', {
-                count: updates.length,
-                message: toError(error).message
+        contactUsernamesChain = contactUsernamesChain
+            .then(() =>
+                applyContactUsernames(
+                    {
+                        contactStore: sessionStore.contacts,
+                        persistContact: runtime.persistContact,
+                        flushContacts: runtime.flushContacts
+                    },
+                    updates
+                )
+            )
+            .catch((error) => {
+                logger.warn('failed to store contact usernames', {
+                    count: updates.length,
+                    message: toError(error).message
+                })
             })
-        })
     }
 
     const groupCoordinator = createGroupCoordinator({

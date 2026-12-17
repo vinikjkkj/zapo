@@ -3,7 +3,7 @@ import type { WaContactUsernameUpdate } from '@client/persistence/username'
 import type { WaMexOperationResponses } from '@mex'
 import { WA_DEFAULTS } from '@protocol/defaults'
 import { WA_GROUP_PARTICIPANT_TYPES, type WaGroupSetting } from '@protocol/group'
-import { parseJidFull } from '@protocol/jid'
+import { isLidJid, isUserJid, parseJidFull } from '@protocol/jid'
 import { WA_ADDRESSING_MODES } from '@protocol/message'
 import { WA_IQ_TYPES, WA_NODE_TAGS, WA_XMLNS } from '@protocol/nodes'
 import { WA_GROUP_NOTIFICATION_TAGS } from '@protocol/notification'
@@ -259,15 +259,21 @@ interface WaGroupCoordinatorOptions {
  */
 function collectGroupUsernames(metadata: WaGroupMetadata): WaContactUsernameUpdate[] {
     const updates: WaContactUsernameUpdate[] = []
-    if (metadata.owner && metadata.ownerUsername) {
-        updates.push({ jid: metadata.owner, username: normalizeUsername(metadata.ownerUsername) })
+    const ownerUsername = metadata.ownerUsername ? normalizeUsername(metadata.ownerUsername) : ''
+    if (metadata.owner && ownerUsername) {
+        updates.push({ jid: metadata.owner, username: ownerUsername })
     }
     for (const participant of metadata.participants) {
-        if (!participant.username) continue
-        updates.push({
-            jid: participant.lid ?? participant.jid,
-            username: normalizeUsername(participant.username)
-        })
+        const username = participant.username ? normalizeUsername(participant.username) : ''
+        if (!username) continue
+        const jid = participant.lid ?? participant.jid
+        // Keep the phone number next to the LID row, so a later delete of
+        // this handle is not treated as a soft delete.
+        const phoneNumber = isLidJid(jid)
+            ? (participant.phoneNumber ??
+              (isUserJid(participant.jid) ? participant.jid : undefined))
+            : undefined
+        updates.push({ jid, username, ...(phoneNumber ? { phoneNumber } : {}) })
     }
     return updates
 }
@@ -946,7 +952,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             })
             const result = await queryWithContext('group.create', node)
             assertIqResult(result, 'group.create')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         setSubject: async (groupJid, subject) => {
@@ -1121,7 +1129,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             ])
             const result = await queryWithContext('group.joinViaInvite', node)
             assertIqResult(result, 'group.joinViaInvite')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         createCommunity: async (subject, opts) => {
@@ -1138,7 +1148,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             })
             const result = await queryWithContext('community.create', node)
             assertIqResult(result, 'community.create')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         deactivateCommunity: async (communityJid) => {

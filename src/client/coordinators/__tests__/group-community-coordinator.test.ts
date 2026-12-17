@@ -743,6 +743,11 @@ test('queryGroupMetadata and queryAllGroups store the creator and participant ha
                 tag: 'participant',
                 attrs: { jid: '5533@s.whatsapp.net', lid: '3@lid', username: 'carol' }
             },
+            {
+                tag: 'participant',
+                attrs: { jid: '6@lid', phone_number: '5566@s.whatsapp.net', username: 'dave' }
+            },
+            { tag: 'participant', attrs: { jid: '7@lid', username: '@' } },
             { tag: 'participant', attrs: { jid: '4@lid' } }
         ]
     }
@@ -762,7 +767,33 @@ test('queryGroupMetadata and queryAllGroups store the creator and participant ha
     const expected = [
         { jid: '1@lid', username: 'owner' },
         { jid: '2@lid', username: 'bob' },
-        { jid: '3@lid', username: 'carol' }
+        { jid: '3@lid', username: 'carol', phoneNumber: '5533@s.whatsapp.net' },
+        { jid: '6@lid', username: 'dave', phoneNumber: '5566@s.whatsapp.net' }
     ]
     assert.deepEqual(stored, [expected, expected])
+})
+
+test('createGroup, joinGroupViaInvite and createCommunity store the returned handles', async () => {
+    const groupNode: BinaryNode = {
+        tag: 'group',
+        attrs: { id: '120363000000000000', subject: 'g', creator: '1@lid' },
+        content: [{ tag: 'participant', attrs: { jid: '2@lid', username: 'bob' } }]
+    }
+    const { queryWithContext } = createMockQuery([
+        iqResult([groupNode]),
+        iqResult([groupNode]),
+        iqResult([groupNode])
+    ])
+    const stored: unknown[] = []
+    const coordinator = createGroupCoordinator({
+        queryWithContext,
+        storeContactUsernames: (updates) => stored.push(updates)
+    })
+
+    await coordinator.createGroup('g', ['2@lid'])
+    await coordinator.joinGroupViaInvite('code')
+    await coordinator.createCommunity('c')
+
+    const expected = [{ jid: '2@lid', username: 'bob' }]
+    assert.deepEqual(stored, [expected, expected, expected])
 })

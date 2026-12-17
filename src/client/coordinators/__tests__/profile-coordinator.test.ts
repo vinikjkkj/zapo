@@ -917,7 +917,18 @@ test('profile coordinator gets usernames via usync', async () => {
                                         }
                                     ]
                                 },
-                                { tag: 'user', attrs: { jid: 'd@s.whatsapp.net' } }
+                                { tag: 'user', attrs: { jid: 'd@s.whatsapp.net' } },
+                                {
+                                    tag: 'user',
+                                    attrs: { jid: 'e@s.whatsapp.net' },
+                                    content: [
+                                        {
+                                            tag: 'username',
+                                            attrs: {},
+                                            content: TEXT_ENCODER.encode('@')
+                                        }
+                                    ]
+                                }
                             ]
                         }
                     ]
@@ -930,18 +941,21 @@ test('profile coordinator gets usernames via usync', async () => {
         'a@s.whatsapp.net',
         'b@s.whatsapp.net',
         'c@s.whatsapp.net',
-        'd@s.whatsapp.net'
+        'd@s.whatsapp.net',
+        'e@s.whatsapp.net'
     ])
 
-    assert.equal(results.length, 4)
+    assert.equal(results.length, 5)
     assert.deepEqual(results[0], { jid: 'a@s.whatsapp.net', username: 'alice' })
     assert.deepEqual(results[1], { jid: 'b@s.whatsapp.net', username: null })
     assert.deepEqual(results[2], { jid: 'c@s.whatsapp.net', username: null })
     assert.deepEqual(results[3], { jid: 'd@s.whatsapp.net', username: null })
+    assert.deepEqual(results[4], { jid: 'e@s.whatsapp.net', username: null })
     // An empty <username> deletes the handle; an error or a missing node leaves it.
     assert.deepEqual(stored, [
         { jid: 'a@s.whatsapp.net', username: 'alice' },
-        { jid: 'b@s.whatsapp.net', username: null }
+        { jid: 'b@s.whatsapp.net', username: null },
+        { jid: 'e@s.whatsapp.net', username: null }
     ])
     assert.equal(calls.length, 1)
     assert.equal(calls[0].context, 'profile.getUsernames')

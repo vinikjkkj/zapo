@@ -59,7 +59,7 @@ function resolveSenderUsername(
 ): string | null | undefined {
     const { key } = event
     if (key.fromMe || key.isBroadcast || key.isNewsletter) return undefined
-    if (key.senderUsername !== undefined) return key.senderUsername
+    if (key.senderUsername) return key.senderUsername
     if (!key.isGroup && isLidJid(senderJid) && event.rawNode.attrs.sender_pn) return null
     return undefined
 }

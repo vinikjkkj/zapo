@@ -3386,9 +3386,13 @@ test('app-state contact sink stores a non-empty contact handle and never deletes
         contactSink: (record) => sunk.push(record),
         ...fakeSyncImpl(async () => ({ collections: [] }))
     })
-    const contactMutation = (jid: string, username: string | undefined) => ({
+    const contactMutation = (
+        jid: string,
+        username: string | undefined,
+        operation: 'set' | 'remove' = 'set'
+    ) => ({
         collection: 'critical_unblock_low' as const,
-        operation: 'set' as const,
+        operation,
         source: 'patch' as const,
         index: JSON.stringify(['contact', jid]),
         value: { contactAction: { fullName: 'Alice', ...(username ? { username } : {}) } },
@@ -3406,7 +3410,10 @@ test('app-state contact sink stores a non-empty contact handle and never deletes
                 state: WA_APP_STATE_COLLECTION_STATES.SUCCESS,
                 mutations: [
                     contactMutation('5511@s.whatsapp.net', '@alice'),
-                    contactMutation('5522@s.whatsapp.net', undefined)
+                    contactMutation('5522@s.whatsapp.net', undefined),
+                    contactMutation('5533@s.whatsapp.net', ''),
+                    contactMutation('5544@s.whatsapp.net', '@'),
+                    contactMutation('5555@s.whatsapp.net', 'eve', 'remove')
                 ]
             }
         ]
@@ -3416,7 +3423,14 @@ test('app-state contact sink stores a non-empty contact handle and never deletes
         sunk.map((record) => [record.jid, record.username]),
         [
             ['5511@s.whatsapp.net', 'alice'],
-            ['5522@s.whatsapp.net', undefined]
+            ['5522@s.whatsapp.net', undefined],
+            ['5533@s.whatsapp.net', undefined],
+            ['5544@s.whatsapp.net', undefined]
         ]
+    )
+    // A missing or empty handle leaves the stored one, and a remove writes nothing.
+    assert.deepEqual(
+        sunk.map((record) => 'username' in record),
+        [true, false, false, false]
     )
 })

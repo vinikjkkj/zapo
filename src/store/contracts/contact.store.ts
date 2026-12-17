@@ -11,7 +11,8 @@ export interface WaStoredContactRecord {
 
 /**
  * A contact write. A field left `undefined` keeps the stored value, and
- * `username: null` deletes the stored handle.
+ * `username: null` deletes the stored handle. An empty `username` is not a
+ * handle: pass `null` to delete one instead.
  */
 export interface WaContactUpsert extends Omit<WaStoredContactRecord, 'username'> {
     readonly username?: string | null

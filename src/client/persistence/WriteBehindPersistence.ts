@@ -162,6 +162,13 @@ export class WriteBehindPersistence {
         return this.queues.contacts.enqueueAsync(`contact:${record.jid}`, record)
     }
 
+    /** Waits for the queued contact writes only, up to `timeoutMs`. */
+    public flushContacts(
+        timeoutMs: number = this.flushTimeoutMs
+    ): Promise<BackgroundQueueFlushResult> {
+        return this.queues.contacts.flush(timeoutMs)
+    }
+
     public async flush(timeoutMs: number = this.flushTimeoutMs): Promise<WriteBehindDrainResult> {
         const [messages, threads, contacts] = await Promise.all([
             this.queues.messages.flush(timeoutMs),
