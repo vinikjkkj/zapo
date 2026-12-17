@@ -27,12 +27,20 @@ import { FakeWaServer } from '../api/FakeWaServer'
 import type { WaFakeConnectionPipeline } from '../infra/WaFakeConnectionPipeline'
 import { buildIqError } from '../protocol/iq/router'
 
-import { createZapoMobileClient } from './helpers/zapo-mobile-client'
+import {
+    createZapoMobileClient,
+    type CreateZapoMobileClientOptions
+} from './helpers/zapo-mobile-client'
 
 const PHONE = '5511970004444'
 const HOSTED_JID = `${PHONE}:99@hosted`
 const LID_USER = '111122223333444'
 const HOSTED_LID_JID = `${LID_USER}:99@hosted.lid`
+
+/** The Business app, the only primary that hosts a Cloud API device. */
+function createBusinessPrimary(server: FakeWaServer, options: CreateZapoMobileClientOptions = {}) {
+    return createZapoMobileClient(server, { ...options, deviceInfo: { business: true } })
+}
 
 async function hostedPairing(
     server: FakeWaServer,
@@ -173,8 +181,12 @@ function trackConnections(server: FakeWaServer) {
     )
     return {
         pipelines,
-        connectionOf: (kind: string) =>
-            arrivals.find((arrival) => arrival.kind === kind)?.connection
+        /** The connection of the first `kind` stanza, or the first one that follows an `after` one. */
+        connectionOf: (kind: string, after?: string) => {
+            const start = after ? arrivals.findIndex((arrival) => arrival.kind === after) : 0
+            return arrivals.slice(Math.max(start, 0)).find((arrival) => arrival.kind === kind)
+                ?.connection
+        }
     }
 }
 
@@ -196,7 +208,7 @@ async function until(condition: () => boolean, timeoutMs = 10_000): Promise<void
 
 test('mobile primary transitions to hosted and pairs the Cloud API device end to end', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-primary',
         phoneNumber: PHONE
     })
@@ -282,7 +294,7 @@ test('mobile primary transitions to hosted and pairs the Cloud API device end to
 
 test('disconnecting the Business Platform returns the account to E2EE with the removal token', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-disconnect',
         phoneNumber: PHONE
     })
@@ -317,7 +329,7 @@ test('disconnecting the Business Platform returns the account to E2EE with the r
 
 test('a second hosted pairing request is rejected while a hosted device is linked', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-duplicate',
         phoneNumber: PHONE
     })
@@ -345,7 +357,7 @@ test('a second hosted pairing request is rejected while a hosted device is linke
 
 test('a rejected hosted pairing rolls the account back to E2EE', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-rollback',
         phoneNumber: PHONE
     })
@@ -364,11 +376,12 @@ test('a rejected hosted pairing rolls the account back to E2EE', async () => {
         assert.deepEqual(server.companionHost.linkedCompanions(), [])
         assert.deepEqual(
             transitionUploads(server).map((upload) => upload.transition),
-            [
-                { reason: 'hosted_transition', coexToken: info.ref },
-                { reason: 'e2ee_transition', coexToken: info.ref }
-            ]
+            [{ reason: 'hosted_transition', coexToken: info.ref }],
+            'the QR ref is the token of the way in only'
         )
+        const rollback = server.capturedPreKeyUploadsSnapshot().at(-1)!
+        assert.equal(rollback.transition, undefined)
+        assert.ok(uint8Equal(rollback.identityKey, identityPublicKey(primary)))
     } finally {
         await primary.disconnect().catch(() => undefined)
         await server.stop()
@@ -377,7 +390,7 @@ test('a rejected hosted pairing rolls the account back to E2EE', async () => {
 
 test('the server dropping the hosted device from account_sync unpairs the account', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-server-unpair',
         phoneNumber: PHONE
     })
@@ -391,6 +404,10 @@ test('the server dropping the hosted device from account_sync unpairs the accoun
         const hostedIdentity = identityPublicKey(primary)
         assert.equal(seen.pipelines.length, 2, 'the hosted transition logged in again')
 
+        server.companionHost.removeCompanions(
+            server.companionHost.linkedCompanions().map((companion) => companion.deviceJid)
+        )
+        server.registries.unregisterDeviceId(server.companionHost.primary!.jid, 99)
         await server.pushAccountSyncDevices(seen.pipelines[1], {
             devices: [{ deviceJid: `${PHONE}@s.whatsapp.net`, keyIndex: 0 }]
         })
@@ -413,10 +430,41 @@ test('the server dropping the hosted device from account_sync unpairs the accoun
     }
 })
 
+test('an account_sync that omits a hosted device the server still lists does not unpair the account', async () => {
+    const server = await FakeWaServer.start({ tcp: true })
+    const { client: primary } = await createBusinessPrimary(server, {
+        sessionId: 'coex-stale-account-sync',
+        phoneNumber: PHONE
+    })
+    const seen = trackConnections(server)
+
+    try {
+        await primary.connect()
+        await until(() => seen.pipelines.length === 1)
+        await primary.mobile.linkHostedDevice((await hostedPairing(server)).info)
+        const hostedIdentity = identityPublicKey(primary)
+        const uploads = server.capturedPreKeyUploadsSnapshot().length
+
+        await server.pushAccountSyncDevices(seen.pipelines[1], {
+            devices: [{ deviceJid: `${PHONE}@s.whatsapp.net`, keyIndex: 0 }]
+        })
+        await new Promise((resolve) => setTimeout(resolve, 300))
+
+        assert.equal(primary.mobile.isHostedAccount(), true)
+        assert.ok(uint8Equal(identityPublicKey(primary), hostedIdentity), 'the identity stays')
+        assert.equal(server.capturedPreKeyUploadsSnapshot().length, uploads)
+        assert.equal(seen.pipelines.length, 2, 'no login of an unpairing')
+        assert.equal((await primary.mobile.listCompanions()).length, 1)
+    } finally {
+        await primary.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
 test('connectBusinessPlatform from a provider QR pairs the hosted device and defers its history when shared', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const simulated = simulatedGraph(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-connect-share',
         phoneNumber: PHONE,
         companionHost: { coex: { graph: simulated.graph } }
@@ -471,7 +519,7 @@ test('connectBusinessPlatform from a provider QR pairs the hosted device and def
 test('connectBusinessPlatform without sharing the history sends the hosted device NO_HISTORY', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const simulated = simulatedGraph(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-connect-decline',
         phoneNumber: PHONE,
         companionHost: { coex: { graph: simulated.graph } }
@@ -511,7 +559,7 @@ test('connectBusinessPlatform reverts the consent when the server refuses the pa
             return { companionPairingInfo: [pairingString(info)], isCritical: false }
         }
     }
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-connect-refused',
         phoneNumber: PHONE,
         companionHost: { coex: { graph: wrongCert } }
@@ -545,7 +593,7 @@ test('connectBusinessPlatform goes through the SMB token of the session when no 
         smaxIds.push(iq.attrs.smax_id)
         return buildIqError(iq, { code: 429, text: 'rate-overlimit' })
     })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-connect-default-graph',
         phoneNumber: PHONE
     })
@@ -574,7 +622,7 @@ test('connectBusinessPlatform goes through the SMB token of the session when no 
 test('after the identity rotation the primary logs in again and pairs on the new connection', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const seen = trackConnections(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-relogin',
         phoneNumber: PHONE
     })
@@ -603,7 +651,7 @@ test('after the identity rotation the primary logs in again and pairs on the new
 test('a rolled back pairing logs in again after each rotation', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const seen = trackConnections(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-relogin-rollback',
         phoneNumber: PHONE
     })
@@ -622,7 +670,11 @@ test('a rolled back pairing logs in again after each rotation', async () => {
         const [first, second, third] = seen.pipelines
         assert.equal(seen.connectionOf('upload:hosted_transition'), first)
         assert.equal(seen.connectionOf('pair-device'), second)
-        assert.equal(seen.connectionOf('upload:e2ee_transition'), second)
+        assert.equal(
+            seen.connectionOf('upload:plain', 'pair-device'),
+            second,
+            'the rollback upload carries no token, so no <op>'
+        )
         assert.equal(third.isAuthenticated(), true)
         assert.equal((await probeMessage(primary)).tag, 'ack')
     } finally {
@@ -634,7 +686,7 @@ test('a rolled back pairing logs in again after each rotation', async () => {
 test('disconnecting the Business Platform logs in again once the account is E2EE', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const seen = trackConnections(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-relogin-disconnect',
         phoneNumber: PHONE
     })
@@ -662,7 +714,7 @@ test('the hosted device is provisioned once, on the connection that paired it', 
     const server = await FakeWaServer.start({ tcp: true })
     const simulated = simulatedGraph(server)
     const seen = trackConnections(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-relogin-provision',
         phoneNumber: PHONE,
         companionHost: { coex: { graph: simulated.graph } }
@@ -696,7 +748,7 @@ test('the hosted device is provisioned once, on the connection that paired it', 
 
 test('the server stops acking messages on the connection whose identity was rotated', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-stale-socket',
         phoneNumber: PHONE
     })
@@ -743,7 +795,7 @@ test('the server stops acking messages on the connection whose identity was rota
 
 test('the provider removing the hosted device delivers the coex_token and the unpairing goes through', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-provider-removal',
         phoneNumber: PHONE
     })
@@ -780,7 +832,7 @@ test('the provider removing the hosted device delivers the coex_token and the un
 
 test('an armed teardown answers an identity replacing upload without the token with 503 and takes it with the token', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-teardown-gate',
         phoneNumber: PHONE
     })
@@ -854,7 +906,7 @@ function refuseTeardownUploads(server: FakeWaServer, refuse: () => boolean) {
 
 test('a 503 on the unpairing upload is retried until the server accepts it', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-upload-retry',
         phoneNumber: PHONE,
         companionHost: { coex: { prekeyUploadRetry: { attempts: 5, delayMs: 10 } } }
@@ -886,7 +938,7 @@ test('a 503 on the unpairing upload is retried until the server accepts it', asy
 
 test('an unpairing upload that keeps failing reports the diverged identity, and a second try recovers it', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-identity-diverged',
         phoneNumber: PHONE,
         companionHost: { coex: { prekeyUploadRetry: { attempts: 3, delayMs: 10 } } }
@@ -943,7 +995,7 @@ test('an unpairing upload that keeps failing reports the diverged identity, and 
 
 test('hosted notifications with a provider id and an empty sync reach the app as typed events', async () => {
     const server = await FakeWaServer.start({ tcp: true })
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-hosted-events',
         phoneNumber: PHONE
     })
@@ -986,7 +1038,7 @@ test('hosted notifications with a provider id and an empty sync reach the app as
 test('the hosted device answers from its LID on the session the primary opened toward its PN address', async () => {
     const server = await FakeWaServer.start({ tcp: true })
     const seen = trackConnections(server)
-    const { client: primary } = await createZapoMobileClient(server, {
+    const { client: primary } = await createBusinessPrimary(server, {
         sessionId: 'coex-one-hosted-session',
         phoneNumber: PHONE,
         lidUser: LID_USER
