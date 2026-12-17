@@ -79,7 +79,15 @@ function mockDeps(config: {
         : null
     const deps = {
         logger: createNoopLogger(),
-        authClient: { getCurrentCredentials: () => credentials },
+        authClient: {
+            getCurrentCredentials: () => credentials,
+            persistAdvAccountType: (advAccountType: Proto.ADVEncryptionType) => {
+                if (credentials) {
+                    Object.assign(credentials, { advAccountType })
+                }
+                return Promise.resolve()
+            }
+        },
         messageDispatch: {
             sendAppStateSyncKeyShare: (deviceJid: string, keys: readonly WaAppStateSyncKey[]) => {
                 keyShares.push({ deviceJid, keys })

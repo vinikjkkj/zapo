@@ -802,8 +802,37 @@ export class WaMobileCoordinator {
     private async loadTrackedEpoch(): Promise<CompanionHostEpochState | null> {
         if (!this.epoch && this.persistence) {
             this.epoch = await this.persistence.load()
+            if (this.epoch) {
+                await this.restoreHostedAccountType(this.epoch)
+            }
         }
         return this.epoch
+    }
+
+    /**
+     * A credentials store that predates `advAccountType` drops the flag on a restart, so a
+     * hosted account reads as `E2EE` again. The hosted device tracked in the companion state
+     * outlives that: the account is hosted again, and the flag is written back.
+     */
+    private async restoreHostedAccountType(epoch: CompanionHostEpochState): Promise<void> {
+        const credentials = this.authClient.getCurrentCredentials()
+        if (
+            !credentials ||
+            credentials.advAccountType !== undefined ||
+            !epoch.companions.some(isHostedCompanion)
+        ) {
+            return
+        }
+        try {
+            await this.authClient.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+            this.logger.warn(
+                'the credentials lost the account type; a hosted device is tracked, so it is hosted again'
+            )
+        } catch (error) {
+            this.logger.warn('restoring the hosted account type failed', {
+                message: toError(error).message
+            })
+        }
     }
 
     /**
@@ -1727,6 +1756,7 @@ export class WaMobileCoordinator {
         const loaded = this.persistence ? await this.persistence.load() : null
         if (loaded) {
             this.epoch = loaded
+            await this.restoreHostedAccountType(loaded)
             return loaded
         }
         this.epoch = { rawId: await this.generateRawId(), currentKeyIndex: 0, companions: [] }

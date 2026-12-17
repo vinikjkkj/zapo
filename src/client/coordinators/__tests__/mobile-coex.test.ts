@@ -71,7 +71,7 @@ function authClientOptions() {
     return { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' } as const
 }
 
-async function createAuthClient(hosted: boolean, lid: boolean) {
+async function createAuthClient(advAccountType: Proto.ADVEncryptionType | undefined, lid: boolean) {
     const seed = new WaAuthClient(authClientOptions(), {
         logger: createNoopLogger(),
         authStore: createAuthStore(null),
@@ -88,7 +88,7 @@ async function createAuthClient(hosted: boolean, lid: boolean) {
             ...fresh,
             meJid: ME_JID,
             ...(lid ? { meLid: ME_LID } : {}),
-            ...(hosted ? { advAccountType: proto.ADVEncryptionType.HOSTED } : {})
+            ...(advAccountType !== undefined ? { advAccountType } : {})
         }),
         signalStore,
         preKeyStore,
@@ -122,6 +122,8 @@ function errorIq(code: number): BinaryNode {
 
 interface HarnessConfig {
     readonly hosted?: boolean
+    /** The account type the credentials carry; unset reads as a store that never saved one. */
+    readonly advAccountType?: Proto.ADVEncryptionType
     /** Gives the account the LID the server lists its devices under. */
     readonly lid?: boolean
     readonly epoch?: CompanionHostEpochState
@@ -148,7 +150,8 @@ interface PeerMessageLog {
 
 async function createHarness(config: HarnessConfig = {}) {
     const { authClient, signalStore, preKeyStore } = await createAuthClient(
-        config.hosted === true,
+        config.advAccountType ??
+            (config.hosted === true ? proto.ADVEncryptionType.HOSTED : undefined),
         config.lid === true
     )
     const stores = {
@@ -2470,4 +2473,38 @@ test('two plain pairings in a row take the lock one after the other', async () =
         .query('companion-host.pair-device')
         .map((entry) => decodeUploadedIdentity(entry.node).details.keyIndex)
     assert.deepEqual(keyIndexes, [1, 2])
+})
+
+test('a store that lost the account type gets it back from the hosted device the epoch tracks', async () => {
+    const harness = await createHarness({ epoch: HOSTED_RECORDED_EPOCH })
+    assert.equal(harness.credentials().advAccountType, undefined)
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(harness.credentials().advAccountType, proto.ADVEncryptionType.HOSTED)
+})
+
+test('the account type comes back on any first read of the companion state', async () => {
+    const harness = await createHarness({ epoch: HOSTED_RECORDED_EPOCH })
+
+    await harness.coordinator.listCompanions()
+
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+})
+
+test('a recorded E2EE account type or a plain companion state is left alone', async () => {
+    const explicit = await createHarness({
+        advAccountType: proto.ADVEncryptionType.E2EE,
+        epoch: HOSTED_RECORDED_EPOCH
+    })
+    await explicit.coordinator.handleConnectionOpen()
+    assert.equal(explicit.coordinator.isHostedAccount(), false)
+
+    const plain = await createHarness({
+        epoch: { rawId: 5, currentKeyIndex: 2, companions: [record(PLAIN_JID, 2)] }
+    })
+    await plain.coordinator.handleConnectionOpen()
+    assert.equal(plain.credentials().advAccountType, undefined)
 })
