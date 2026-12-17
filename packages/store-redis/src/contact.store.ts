@@ -1,5 +1,5 @@
 import { isUserJid } from 'zapo-js'
-import type { WaContactStore, WaStoredContactRecord } from 'zapo-js/store'
+import type { WaContactStore, WaContactUpsert, WaStoredContactRecord } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
 import { toStringOrNull } from './helpers'
@@ -17,7 +17,7 @@ function hashToRecord(data: Record<string, string>): WaStoredContactRecord {
     }
 }
 
-function recordToHash(record: WaStoredContactRecord): Record<string, string> {
+function recordToHash(record: WaContactUpsert): Record<string, string> {
     const fields: Record<string, string> = {
         jid: record.jid,
         last_updated_ms: String(record.lastUpdatedMs)
@@ -35,7 +35,7 @@ function recordToHash(record: WaStoredContactRecord): Record<string, string> {
     if (record.phoneNumber !== undefined) {
         fields.phone_number = record.phoneNumber
     }
-    if (record.username !== undefined) {
+    if (record.username !== undefined && record.username !== null) {
         fields.username = record.username
     }
 
@@ -55,7 +55,7 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
         return this.k('contact_pn', this.sessionId, pn)
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         const key = this.contactKey(record.jid)
         const existing = await this.redis.hgetall(key)
         const newFields = recordToHash(record)
@@ -69,6 +69,10 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
             const merged: Record<string, string> = { ...existing }
             for (const [field, value] of Object.entries(newFields)) {
                 merged[field] = value
+            }
+            if (record.username === null && merged.username !== undefined) {
+                delete merged.username
+                await this.redis.hdel(key, 'username')
             }
             await this.redis.hset(key, merged)
             mergedRecord = hashToRecord(merged)
@@ -93,7 +97,7 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
         }
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         if (records.length === 0) return
 
         for (const record of records) {

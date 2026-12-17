@@ -1,5 +1,5 @@
 import { isUserJid } from 'zapo-js'
-import type { WaContactStore, WaStoredContactRecord } from 'zapo-js/store'
+import type { WaContactStore, WaContactUpsert, WaStoredContactRecord } from 'zapo-js/store'
 
 import { BaseMongoStore } from './BaseMongoStore'
 import type { WaMongoStorageOptions } from './types'
@@ -28,7 +28,7 @@ function docToRecord(doc: ContactDoc): WaStoredContactRecord {
     }
 }
 
-function buildCoalesceSet(record: WaStoredContactRecord): Partial<ContactDoc> {
+function buildCoalesceSet(record: WaContactUpsert): Partial<ContactDoc> {
     const set: Partial<ContactDoc> = {
         last_updated_ms: record.lastUpdatedMs
     }
@@ -49,7 +49,7 @@ export class WaContactMongoStore extends BaseMongoStore implements WaContactStor
         return { session_id: this.sessionId, jid }
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         await this.ensureIndexes()
         const set = buildCoalesceSet(record)
         await this.col<ContactDoc>(COLLECTION).updateOne(
@@ -59,7 +59,7 @@ export class WaContactMongoStore extends BaseMongoStore implements WaContactStor
         )
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         if (records.length === 0) return
         await this.ensureIndexes()
 

@@ -1305,6 +1305,40 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         await senderKey.clear()
     })
 
+    it('contacts: a null username deletes the stored one', async (t) => {
+        if (!store) return t.skip('ZAPO_TEST_MYSQL_* not set')
+
+        const contacts = store.stores.contacts(nextSessionId('contacts-username'))
+        await contacts.clear()
+
+        await contacts.upsert({
+            jid: '1@lid',
+            pushName: 'Alice',
+            username: 'alice',
+            lastUpdatedMs: 1_000
+        })
+        await contacts.upsert({ jid: '1@lid', lastUpdatedMs: 2_000 })
+        assert.equal((await contacts.getByJid('1@lid'))?.username, 'alice')
+
+        await contacts.upsert({ jid: '1@lid', username: null, lastUpdatedMs: 3_000 })
+        const cleared = await contacts.getByJid('1@lid')
+        assert.ok(cleared)
+        assert.equal(cleared.username, undefined)
+        assert.equal(cleared.pushName, 'Alice')
+
+        await contacts.upsertBatch([
+            { jid: '1@lid', username: 'alice2', lastUpdatedMs: 4_000 },
+            { jid: '2@lid', username: null, lastUpdatedMs: 4_000 }
+        ])
+        assert.equal((await contacts.getByJid('1@lid'))?.username, 'alice2')
+        assert.equal((await contacts.getByJid('2@lid'))?.username, undefined)
+
+        await contacts.upsertBatch([{ jid: '1@lid', username: null, lastUpdatedMs: 5_000 }])
+        assert.equal((await contacts.getByJid('1@lid'))?.username, undefined)
+
+        await contacts.clear()
+    })
+
     it('contacts: upsertBatch updates records and delete missing returns zero', async (t) => {
         if (!store) return t.skip('ZAPO_TEST_MYSQL_* not set')
 

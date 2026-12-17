@@ -9,9 +9,17 @@ export interface WaStoredContactRecord {
     readonly lastUpdatedMs: number
 }
 
+/**
+ * A contact write. A field left `undefined` keeps the stored value, and
+ * `username: null` deletes the stored handle.
+ */
+export interface WaContactUpsert extends Omit<WaStoredContactRecord, 'username'> {
+    readonly username?: string | null
+}
+
 export interface WaContactStore {
-    upsert(record: WaStoredContactRecord): Promise<void>
-    upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void>
+    upsert(record: WaContactUpsert): Promise<void>
+    upsertBatch(records: readonly WaContactUpsert[]): Promise<void>
     /**
      * Lookup by jid. Contacts are persisted in LID-canonical form when both
      * LID and PN are known (one row, `jid=<lid>` + `phoneNumber=<pn>`), so

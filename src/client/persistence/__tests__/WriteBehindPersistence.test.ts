@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { WriteBehindPersistence } from '@client/persistence/WriteBehindPersistence'
 import { createNoopLogger } from '@infra/log/types'
-import type { WaStoredContactRecord } from '@store/contracts/contact.store'
+import type { WaContactUpsert, WaStoredContactRecord } from '@store/contracts/contact.store'
 import type { WaStoredThreadRecord } from '@store/contracts/thread.store'
 
 test('write-behind merges partial contact upserts for the same jid', async () => {
@@ -62,6 +62,46 @@ test('write-behind merges partial contact upserts for the same jid', async () =>
     assert.equal(targetWrites.length, 1)
     assert.equal(targetWrites[0].pushName, 'Alice')
     assert.equal(targetWrites[0].lastUpdatedMs, 200)
+})
+
+test('write-behind keeps a username delete through coalesced contact upserts', async () => {
+    let releaseBlock: () => void = () => undefined
+    const blocked = new Promise<void>((resolve) => {
+        releaseBlock = resolve
+    })
+    const contactWrites: WaContactUpsert[] = []
+    const contactUpsert = async (record: WaContactUpsert): Promise<void> => {
+        if (record.jid === 'block@s.whatsapp.net') {
+            await blocked
+        }
+        contactWrites.push(record)
+    }
+    const writeBehind = new WriteBehindPersistence(
+        {
+            messageStore: {} as never,
+            threadStore: {} as never,
+            contactStore: {
+                upsert: contactUpsert,
+                upsertBatch: async (records: readonly WaContactUpsert[]) => {
+                    for (const record of records) await contactUpsert(record)
+                }
+            } as never
+        },
+        createNoopLogger()
+    )
+
+    writeBehind.persistContact({ jid: 'block@s.whatsapp.net', lastUpdatedMs: 1 })
+    writeBehind.persistContact({ jid: '1@lid', username: 'alice', lastUpdatedMs: 100 })
+    writeBehind.persistContact({ jid: '1@lid', username: null, lastUpdatedMs: 200 })
+    writeBehind.persistContact({ jid: '1@lid', pushName: 'Alice', lastUpdatedMs: 300 })
+
+    releaseBlock()
+    await writeBehind.flush(2_000)
+
+    const targetWrites = contactWrites.filter((record) => record.jid === '1@lid')
+    assert.equal(targetWrites.length, 1)
+    assert.equal(targetWrites[0].username, null)
+    assert.equal(targetWrites[0].pushName, 'Alice')
 })
 
 test('write-behind merges partial thread upserts for the same jid', async () => {
