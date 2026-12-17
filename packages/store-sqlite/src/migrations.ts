@@ -497,9 +497,21 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
         }
     },
     {
-        id: '0022_auth_credentials_adv_account_type',
+        id: '0022_auth_credentials_server_static_pq_key',
         domain: 'auth',
         up: (db) => {
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN server_static_pq_key BLOB;
+            `)
+        }
+    },
+    {
+        id: '0023_auth_credentials_adv_account_type',
+        domain: 'auth',
+        up: (db) => {
+            if (hasColumn(db, 'auth_credentials', 'adv_account_type')) {
+                return
+            }
             db.exec(`
                 ALTER TABLE auth_credentials ADD COLUMN adv_account_type INTEGER;
             `)
@@ -535,6 +547,10 @@ function hasMigration(db: WaSqliteConnection, id: string): boolean {
         [id]
     )
     return !!row
+}
+
+function hasColumn(db: WaSqliteConnection, table: string, column: string): boolean {
+    return !!db.get('SELECT name FROM pragma_table_info(?) WHERE name = ?', [table, column])
 }
 
 function hasDomain(

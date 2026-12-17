@@ -8,6 +8,7 @@ import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
 import { hasPqPreKeyStore } from 'zapo-js/store'
 
+import { queryRows } from '../helpers'
 import {
     createMysqlPool,
     createMysqlStore,
@@ -138,6 +139,40 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
 
         await auth.clear()
         assert.equal(await auth.load(), null)
+    })
+
+    it('migrations: the adv_account_type migration passes when the column already exists', async (t) => {
+        if (!pool) return t.skip('ZAPO_TEST_MYSQL_* not set')
+
+        const db = pool
+        const prefix = 'idem_'
+        const migrations = `${prefix}_migrations`
+        const migration = '0024_auth_credentials_adv_account_type'
+        const columns = async () =>
+            queryRows(
+                await db.execute(
+                    `SELECT column_name AS name FROM information_schema.columns
+                     WHERE table_schema = DATABASE() AND table_name = ?`,
+                    [`${prefix}auth_credentials`]
+                )
+            ).map((row) => row.name as string)
+
+        try {
+            await ensureMysqlMigrations(db, ['auth'], prefix)
+            assert.ok((await columns()).includes('adv_account_type'))
+
+            await db.execute(`DELETE FROM \`${migrations}\` WHERE name = ?`, [migration])
+            await ensureMysqlMigrations(db, ['auth'], prefix)
+
+            const applied = queryRows(
+                await db.execute(`SELECT name FROM \`${migrations}\` WHERE name = ?`, [migration])
+            )
+            assert.equal(applied.length, 1)
+            assert.equal((await columns()).filter((name) => name === 'adv_account_type').length, 1)
+        } finally {
+            await db.execute(`DROP TABLE IF EXISTS \`${prefix}auth_credentials\``)
+            await db.execute(`DROP TABLE IF EXISTS \`${migrations}\``)
+        }
     })
 
     it('messages: upsert, getById, listByThread, deleteById', async (t) => {
@@ -670,6 +705,7 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
             companionEncStatic: new Uint8Array([10, 11, 12]),
             platform: 'android',
             serverStaticKey: new Uint8Array([13, 14, 15]),
+            serverStaticPqKey: new Uint8Array(800).fill(18),
             serverHasPreKeys: true,
             routingInfo: new Uint8Array([16, 17]),
             lastSuccessTs: 99_001,
@@ -694,6 +730,17 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         assert.equal(loaded.connectionLocation, 'br')
         assert.equal(loaded.accountCreationTs, 88_002)
         assert.equal(loaded.advAccountType, proto.ADVEncryptionType.HOSTED)
+        assert.deepEqual(Array.from(loaded.serverStaticKey ?? []), [13, 14, 15])
+        assert.deepEqual(
+            Array.from(loaded.serverStaticPqKey ?? []),
+            Array.from(creds.serverStaticPqKey)
+        )
+
+        await auth.save({ ...creds, serverStaticPqKey: undefined })
+        const replaced = await auth.load()
+        assert.ok(replaced)
+        assert.equal(replaced.serverStaticPqKey, undefined)
+        assert.deepEqual(Array.from(replaced.serverStaticKey ?? []), [13, 14, 15])
 
         await auth.clear()
     })

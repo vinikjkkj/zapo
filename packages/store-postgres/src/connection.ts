@@ -427,7 +427,14 @@ const MIGRATIONS: readonly Migration[] = [
         `
     },
     {
-        name: '0023_auth_credentials_adv_account_type',
+        name: '0023_auth_credentials_server_static_pq_key',
+        domain: 'auth',
+        sql: `
+            ALTER TABLE "__PREFIX__auth_credentials" ADD COLUMN IF NOT EXISTS server_static_pq_key BYTEA
+        `
+    },
+    {
+        name: '0024_auth_credentials_adv_account_type',
         domain: 'auth',
         sql: `
             ALTER TABLE "__PREFIX__auth_credentials" ADD COLUMN IF NOT EXISTS adv_account_type BIGINT

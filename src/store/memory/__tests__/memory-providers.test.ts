@@ -33,10 +33,15 @@ test('memory auth store roundtrips credentials and clears', async () => {
             signature: new Uint8Array(64)
         },
         advSecretKey: new Uint8Array(32),
-        meJid: '5511@s.whatsapp.net'
+        meJid: '5511@s.whatsapp.net',
+        serverStaticKey: new Uint8Array(32).fill(13),
+        serverStaticPqKey: new Uint8Array(800).fill(14)
     } as const
     await store.save(credentials)
     assert.deepEqual(await store.load(), credentials)
+
+    await store.save({ ...credentials, serverStaticPqKey: undefined })
+    assert.equal((await store.load())?.serverStaticPqKey, undefined)
 
     await store.clear()
     assert.equal(await store.load(), null)

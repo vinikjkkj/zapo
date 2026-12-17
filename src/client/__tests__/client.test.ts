@@ -3,6 +3,7 @@ import test, { type TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
 import type { WaAbPropName } from '@abprops-spec'
+import type { WaAuthCredentials } from '@auth/types'
 import { parseDirtyBits } from '@client/events/dirty'
 import { processHistorySyncNotification } from '@client/persistence/history-sync'
 import type { WaClientOptions, WaLogoutStoreClearOptions } from '@client/types'
@@ -816,11 +817,16 @@ test('buildWaClientDependencies wires trusted contact token AB prop overrides', 
     assert.equal(config.senderNumBuckets, 4)
 })
 
-async function pairingDeviceProps(
-    options: Pick<WaClientOptions, 'requireFullSync' | 'history'>
-): Promise<proto.IDeviceProps> {
+async function loadTestAuthClient(
+    options: Pick<WaClientOptions, 'requireFullSync' | 'history' | 'noisePq'>,
+    credentials?: WaAuthCredentials
+) {
+    const authStore = new WaAuthMemoryStore()
+    if (credentials) {
+        await authStore.save(credentials)
+    }
     const sessionStore = {
-        auth: new WaAuthMemoryStore(),
+        auth: authStore,
         signal: new WaSignalMemoryStore(),
         preKey: new WaPreKeyMemoryStore(),
         senderKey: {} as never,
@@ -861,6 +867,13 @@ async function pairingDeviceProps(
     }
     const { authClient } = buildWaClientDependencies({ base, runtime })
     await authClient.loadOrCreateCredentials()
+    return authClient
+}
+
+async function pairingDeviceProps(
+    options: Pick<WaClientOptions, 'requireFullSync' | 'history'>
+): Promise<proto.IDeviceProps> {
+    const authClient = await loadTestAuthClient(options)
     const config = await authClient.buildCommsConfig({ url: 'wss://web.whatsapp.com/ws/chat' })
     const registration = config.noise.registrationPayloadConfig
     assert.ok(registration)
@@ -890,6 +903,67 @@ test('history.requireFullSync overrides the top-level requireFullSync in both di
 test('pairing falls back to the top-level requireFullSync when history sets none', async () => {
     const deviceProps = await pairingDeviceProps({ requireFullSync: true, history: {} })
     assert.equal(deviceProps.requireFullSync, true)
+})
+
+function registeredCredentials(mobile: boolean): WaAuthCredentials {
+    return {
+        noiseKeyPair: {
+            pubKey: new Uint8Array(32).fill(1),
+            privKey: new Uint8Array(32).fill(2)
+        },
+        registrationInfo: {
+            registrationId: 10,
+            identityKeyPair: {
+                pubKey: new Uint8Array(33).fill(3),
+                privKey: new Uint8Array(32).fill(4)
+            }
+        },
+        signedPreKey: {
+            keyId: 5,
+            keyPair: {
+                pubKey: new Uint8Array(33).fill(6),
+                privKey: new Uint8Array(32).fill(7)
+            },
+            signature: new Uint8Array(64).fill(8),
+            uploaded: false
+        },
+        advSecretKey: new Uint8Array(32).fill(9),
+        meJid: '5511999999999:2@s.whatsapp.net',
+        serverHasPreKeys: false,
+        serverStaticKey: new Uint8Array(32).fill(10),
+        serverStaticPqKey: new Uint8Array(800).fill(11),
+        ...(mobile
+            ? {
+                  deviceInfo: {
+                      manufacturer: 'Google',
+                      device: 'panther',
+                      osVersion: '14',
+                      osBuildNumber: 'AP3A',
+                      appVersion: '2.26.15.11'
+                  }
+              }
+            : {})
+    }
+}
+
+test('noisePq reaches the noise config of a mobile primary and of a companion', async () => {
+    const socket = { url: 'wss://web.whatsapp.com/ws/chat' }
+
+    const mobile = await loadTestAuthClient({ noisePq: 'enforce' }, registeredCredentials(true))
+    const mobileNoise = (await mobile.buildCommsConfig(socket)).noise
+    assert.equal(mobileNoise.pqMode, 'enforce')
+    assert.deepEqual(mobileNoise.serverStaticPqKey, new Uint8Array(800).fill(11))
+
+    const mobileOff = await loadTestAuthClient({}, registeredCredentials(true))
+    assert.equal((await mobileOff.buildCommsConfig(socket)).noise.pqMode, undefined)
+
+    const companion = await loadTestAuthClient({ noisePq: 'enable' }, registeredCredentials(false))
+    const companionNoise = (await companion.buildCommsConfig(socket)).noise
+    assert.equal(companionNoise.pqMode, 'enable')
+    assert.deepEqual(companionNoise.serverStaticPqKey, new Uint8Array(800).fill(11))
+
+    const companionOff = await loadTestAuthClient({}, registeredCredentials(false))
+    assert.equal((await companionOff.buildCommsConfig(socket)).noise.pqMode, undefined)
 })
 
 test('default option resolution: autoDecrypt on, history on, markOnlineOnConnect off', () => {

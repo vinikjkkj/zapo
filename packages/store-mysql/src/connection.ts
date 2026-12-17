@@ -1,4 +1,4 @@
-import mysql, { type Pool, type PoolOptions } from 'mysql2/promise'
+import mysql, { type Pool, type PoolConnection, type PoolOptions } from 'mysql2/promise'
 
 import { assertSafeTablePrefix, queryRows } from './helpers'
 import type { WaMysqlMigrationDomain } from './types'
@@ -7,6 +7,7 @@ interface Migration {
     readonly name: string
     readonly domain: WaMysqlMigrationDomain
     readonly sql: string
+    readonly addsColumn?: { readonly table: string; readonly column: string }
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -423,8 +424,17 @@ const MIGRATIONS: readonly Migration[] = [
         `
     },
     {
-        name: '0023_auth_credentials_adv_account_type',
+        name: '0023_auth_credentials_server_static_pq_key',
         domain: 'auth',
+        sql: `
+            ALTER TABLE \`__PREFIX__auth_credentials\`
+                ADD COLUMN server_static_pq_key LONGBLOB
+        `
+    },
+    {
+        name: '0024_auth_credentials_adv_account_type',
+        domain: 'auth',
+        addsColumn: { table: 'auth_credentials', column: 'adv_account_type' },
         sql: `
             ALTER TABLE \`__PREFIX__auth_credentials\`
                 ADD COLUMN adv_account_type BIGINT
@@ -453,6 +463,18 @@ export function createMysqlPool(options: PoolOptions): Pool {
             return next()
         }
     })
+}
+
+async function hasColumn(conn: PoolConnection, table: string, column: string): Promise<boolean> {
+    const rows = queryRows(
+        await conn.execute(
+            `SELECT 1 FROM information_schema.columns
+             WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?
+             LIMIT 1`,
+            [table, column]
+        )
+    )
+    return rows.length > 0
 }
 
 export async function ensureMysqlMigrations(
@@ -490,8 +512,13 @@ export async function ensureMysqlMigrations(
                 .split(';')
                 .map((s) => s.trim())
                 .filter(Boolean)
-            for (const stmt of statements) {
-                await conn.execute(stmt)
+            const columnPresent =
+                migration.addsColumn !== undefined &&
+                (await hasColumn(conn, t(migration.addsColumn.table), migration.addsColumn.column))
+            if (!columnPresent) {
+                for (const stmt of statements) {
+                    await conn.execute(stmt)
+                }
             }
             await conn.execute(
                 `INSERT IGNORE INTO \`${t('_migrations')}\` (name, applied_at) VALUES (?, ?)`,
