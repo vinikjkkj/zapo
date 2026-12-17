@@ -1,4 +1,5 @@
 import type { WaAppStateMutationCoordinator } from '@client/coordinators/WaAppStateMutationCoordinator'
+import type { WaContactUsernameUpdate } from '@client/persistence/username'
 import type { Logger } from '@infra/log/types'
 import type { WaMexOperationResponses } from '@mex'
 import { parsePhoneJid, toUserJid } from '@protocol/jid'
@@ -259,6 +260,12 @@ interface WaProfileCoordinatorOptions {
      * held for the JID.
      */
     readonly resolvePrivacyTokenNode: (jid: string) => Promise<BinaryNode | null>
+    /**
+     * Receives the handles a usync reply reports, so they reach the stored
+     * contacts the way WhatsApp Web stores them. `null` means the reply carried
+     * an empty `<username>`, which deletes the handle.
+     */
+    readonly storeContactUsernames?: (updates: readonly WaContactUsernameUpdate[]) => void
     readonly logger: Logger
 }
 
@@ -399,9 +406,17 @@ function parseUsyncTextStatuses(result: BinaryNode): readonly WaTextStatusResult
     return results
 }
 
-function parseUsyncUsernames(result: BinaryNode): readonly WaUsernameResult[] {
+/**
+ * `updates` holds every user whose `<username>` came back without an error: an
+ * empty one deletes the handle, as WhatsApp Web's `handleUsernameSync` reads it.
+ */
+function parseUsyncUsernames(result: BinaryNode): {
+    readonly results: readonly WaUsernameResult[]
+    readonly updates: readonly WaContactUsernameUpdate[]
+} {
     const userNodes = iterateUsyncUsers(result) ?? []
     const results = new Array<WaUsernameResult>(userNodes.length)
+    const updates: WaContactUsernameUpdate[] = []
     let count = 0
 
     for (let i = 0; i < userNodes.length; i += 1) {
@@ -415,12 +430,15 @@ function parseUsyncUsernames(result: BinaryNode): readonly WaUsernameResult[] {
         const rawUsername =
             usernameNode && !hasUsernameError ? getNodeTextContent(usernameNode) || null : null
         const username = rawUsername !== null ? normalizeUsername(rawUsername) : null
+        if (usernameNode && !hasUsernameError) {
+            updates.push({ jid, username })
+        }
 
         results[count] = { jid, username }
         count += 1
     }
     results.length = count
-    return results
+    return { results, updates }
 }
 
 /** Reports the failing rule, never the rejected handle. */
@@ -544,6 +562,7 @@ export function createProfileCoordinator(
         mutations,
         applyOwnPushName,
         resolvePrivacyTokenNode,
+        storeContactUsernames,
         logger
     } = options
 
@@ -713,7 +732,9 @@ export function createProfileCoordinator(
             })
             assertIqResult(result, 'profile.getUsernames')
             logUsyncProtocolErrors(parseUsyncResultEnvelope(result), logger, 'profile.getUsernames')
-            return parseUsyncUsernames(result)
+            const { results, updates } = parseUsyncUsernames(result)
+            if (updates.length > 0) storeContactUsernames?.(updates)
+            return results
         },
 
         resolveUsername: async (input) => {
@@ -746,7 +767,11 @@ export function createProfileCoordinator(
                 logger,
                 'profile.resolveUsername'
             )
-            return parseUsernameLookup(result)
+            const lookup = parseUsernameLookup(result)
+            if (lookup.status === 'found') {
+                storeContactUsernames?.([{ jid: lookup.jid, username: lookup.username }])
+            }
+            return lookup
         },
 
         getOwnUsername: async () => {

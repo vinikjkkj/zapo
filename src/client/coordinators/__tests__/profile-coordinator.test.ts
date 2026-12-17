@@ -863,7 +863,9 @@ test('profile coordinator setTextStatus normalizes empty inputs to clear payload
 
 test('profile coordinator gets usernames via usync', async () => {
     const calls: Array<{ readonly context: string; readonly node: BinaryNode }> = []
+    const stored: unknown[] = []
     const coordinator = createProfileCoordinator({
+        storeContactUsernames: (updates) => stored.push(...updates),
         generateSid: async () => 'test-sid',
         applyOwnPushName: async () => undefined,
         resolvePrivacyTokenNode: async () => null,
@@ -914,7 +916,8 @@ test('profile coordinator gets usernames via usync', async () => {
                                             ]
                                         }
                                     ]
-                                }
+                                },
+                                { tag: 'user', attrs: { jid: 'd@s.whatsapp.net' } }
                             ]
                         }
                     ]
@@ -926,13 +929,20 @@ test('profile coordinator gets usernames via usync', async () => {
     const results = await coordinator.getUsernames([
         'a@s.whatsapp.net',
         'b@s.whatsapp.net',
-        'c@s.whatsapp.net'
+        'c@s.whatsapp.net',
+        'd@s.whatsapp.net'
     ])
 
-    assert.equal(results.length, 3)
+    assert.equal(results.length, 4)
     assert.deepEqual(results[0], { jid: 'a@s.whatsapp.net', username: 'alice' })
     assert.deepEqual(results[1], { jid: 'b@s.whatsapp.net', username: null })
     assert.deepEqual(results[2], { jid: 'c@s.whatsapp.net', username: null })
+    assert.deepEqual(results[3], { jid: 'd@s.whatsapp.net', username: null })
+    // An empty <username> deletes the handle; an error or a missing node leaves it.
+    assert.deepEqual(stored, [
+        { jid: 'a@s.whatsapp.net', username: 'alice' },
+        { jid: 'b@s.whatsapp.net', username: null }
+    ])
     assert.equal(calls.length, 1)
     assert.equal(calls[0].context, 'profile.getUsernames')
 })
@@ -1298,9 +1308,11 @@ function createUsyncListResult(users: readonly BinaryNode[]): BinaryNode {
 
 function createResolveUsernameCoordinator(
     result: BinaryNode,
-    calls: Array<{ readonly node: BinaryNode; readonly contextData?: unknown }> = []
+    calls: Array<{ readonly node: BinaryNode; readonly contextData?: unknown }> = [],
+    stored: unknown[] = []
 ) {
     return createProfileCoordinator({
+        storeContactUsernames: (updates) => stored.push(...updates),
         generateSid: async () => 'test-sid',
         applyOwnPushName: async () => undefined,
         resolvePrivacyTokenNode: async () => null,
@@ -1317,6 +1329,7 @@ function createResolveUsernameCoordinator(
 
 test('profile coordinator resolves a username handle to its lid', async () => {
     const calls: Array<{ readonly node: BinaryNode; readonly contextData?: unknown }> = []
+    const stored: unknown[] = []
     const coordinator = createResolveUsernameCoordinator(
         createUsyncListResult([
             {
@@ -1328,7 +1341,8 @@ test('profile coordinator resolves a username handle to its lid', async () => {
                 ]
             }
         ]),
-        calls
+        calls,
+        stored
     )
 
     const result = await coordinator.resolveUsername({ username: '@joao:1234' })
@@ -1341,9 +1355,11 @@ test('profile coordinator resolves a username handle to its lid', async () => {
         pnJid: '5511999999999@s.whatsapp.net'
     })
     assert.deepEqual(calls[0].contextData, { username: 'joao', withKey: true })
+    assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
 })
 
 test('profile coordinator reports key-required and unreachable username lookups', async () => {
+    const stored: unknown[] = []
     const keyRequired = await createResolveUsernameCoordinator(
         createUsyncListResult([
             {
@@ -1351,7 +1367,9 @@ test('profile coordinator reports key-required and unreachable username lookups'
                 attrs: {},
                 content: [{ tag: 'contact', attrs: { type: 'in', username: 'joao' } }]
             }
-        ])
+        ]),
+        [],
+        stored
     ).resolveUsername({ username: 'joao' })
     assert.deepEqual(keyRequired, { status: 'key-required', username: 'joao' })
 
@@ -1362,9 +1380,12 @@ test('profile coordinator reports key-required and unreachable username lookups'
                 attrs: { jid: '88880000@lid' },
                 content: [{ tag: 'contact', attrs: { type: 'out' } }]
             }
-        ])
+        ]),
+        [],
+        stored
     ).resolveUsername({ username: 'joao' })
     assert.deepEqual(unreachable, { status: 'not-found' })
+    assert.deepEqual(stored, [])
 
     const empty = await createResolveUsernameCoordinator(createUsyncListResult([])).resolveUsername(
         {
