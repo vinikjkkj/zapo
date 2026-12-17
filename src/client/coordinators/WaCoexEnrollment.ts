@@ -195,7 +195,8 @@ export class WaCoexEnrollment {
 
     /**
      * Runs `link` after the hosted pairing decision for a QR of the given kind; a hosted QR
-     * that fails to pair rolls the account back to `E2EE`.
+     * that fails to pair rolls the account back to `E2EE`. Every link takes the transition
+     * lock, so none signs a device with an identity a transition is swapping.
      *
      * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already linked.
      */
@@ -203,9 +204,6 @@ export class WaCoexEnrollment {
         input: { readonly hostedQr: boolean; readonly ref: string },
         link: () => Promise<T>
     ): Promise<T> {
-        if (!isHostedAdvAccount(this.authClient.getCurrentCredentials()) && !input.hostedQr) {
-            return link()
-        }
         return this.exclusive(async () => {
             const accountHosted = isHostedAdvAccount(this.authClient.getCurrentCredentials())
             const decision = decideHostedPairing({

@@ -134,6 +134,8 @@ interface HarnessConfig {
     readonly logger?: Logger
     /** `false` makes the session a plain WhatsApp primary. */
     readonly business?: boolean
+    /** Keeps the answer of the first query of `context` pending until `until` settles. */
+    readonly hold?: { readonly context: string; readonly until: Promise<void> }
 }
 
 interface PeerMessageLog {
@@ -167,6 +169,7 @@ async function createHarness(config: HarnessConfig = {}) {
         ])
     }
     const syncCalls: Array<readonly string[]> = []
+    let held = false
     const queries: Array<{ context: string; node: BinaryNode }> = []
     const emitted: Array<[string, unknown[]]> = []
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
@@ -207,6 +210,10 @@ async function createHarness(config: HarnessConfig = {}) {
         queryWithContext: async (context: string, node: BinaryNode) => {
             queries.push({ context, node })
             order.push(context)
+            if (config.hold?.context === context && !held) {
+                held = true
+                await config.hold.until
+            }
             const custom = config.respond?.(context, node)
             if (custom) {
                 return custom
@@ -2407,4 +2414,60 @@ test('a login with no interrupted transition goes straight to the reconcile', as
     assert.deepEqual(harness.contexts(), [])
     assert.equal(harness.order.includes('reconnect'), false)
     assert.equal(harness.syncCalls.length, 1)
+})
+
+test('a plain pairing waits for a transition in flight and signs with the identity it ends on', async () => {
+    const uploadAccepted = deferred()
+    const harness = await createHarness({
+        hold: { context: 'coex.prekeys-upload', until: uploadAccepted.promise }
+    })
+    const { info } = await makeHostedInfo()
+    const { qr } = await makePlainQr()
+
+    const hosting = harness.coordinator.linkHostedDevice(info)
+    await until(() => harness.order.includes('coex.prekeys-upload'))
+    const plain = harness.coordinator.linkCompanion(qr)
+    await idle(50)
+
+    assert.equal(
+        harness.order.includes('companion-host.pair-device'),
+        false,
+        'no device is signed while the identity is being swapped'
+    )
+
+    uploadAccepted.release()
+    await Promise.all([hosting, plain])
+
+    const [first, second] = harness.query('companion-host.pair-device').map((entry) => entry.node)
+    assert.ok(findNodeChildDeep(first, 'ref-cert'), 'the transition owner pairs first')
+    assert.equal(findNodeChildDeep(second, 'ref-cert'), undefined)
+    const accountKey = decodeUploadedIdentity(second).signed.accountSignatureKey!
+    assert.ok(
+        uint8Equal(
+            accountKey,
+            toRawPubKey(harness.credentials().registrationInfo.identityKeyPair.pubKey)
+        )
+    )
+    assert.equal(decodeUploadedIdentity(second).details.accountType, proto.ADVEncryptionType.HOSTED)
+})
+
+function findNodeChildDeep(node: BinaryNode, tag: string): BinaryNode | undefined {
+    const wrapper = getFirstNodeChild(node)
+    return wrapper ? findNodeChild(wrapper, tag) : undefined
+}
+
+test('two plain pairings in a row take the lock one after the other', async () => {
+    const harness = await createHarness()
+    const first = await makePlainQr()
+    const second = await makePlainQr()
+
+    await Promise.all([
+        harness.coordinator.linkCompanion(first.qr),
+        harness.coordinator.linkCompanion(second.qr)
+    ])
+
+    const keyIndexes = harness
+        .query('companion-host.pair-device')
+        .map((entry) => decodeUploadedIdentity(entry.node).details.keyIndex)
+    assert.deepEqual(keyIndexes, [1, 2])
 })
