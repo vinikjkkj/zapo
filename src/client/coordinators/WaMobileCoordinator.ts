@@ -100,6 +100,10 @@ const REMOVE_DEVICE_TIMEOUT_MS = 32_000
 const PRIMARY_HELLO_TIMEOUT_MS = 120_000
 const LINK_CODE_FINISH_TIMEOUT_MS = 120_000
 const PEM_TTL_SECONDS = 5 * 24 * 60 * 60
+/** Times a `pair-device` is redone after the server answers with another timestamp to sign with. */
+const PAIR_DEVICE_TIMESTAMP_RETRIES = 3
+/** Furthest ahead of the server clock a timestamp the server asks for may be. */
+const PAIR_DEVICE_RETRY_MAX_SKEW_SECONDS = 86_400
 const COMPANION_PROVISION_ATTEMPTS = 8
 const COMPANION_PROVISION_RETRY_MS = 1500
 /** Epoch key index after a coexistence reset: the first device linked then takes index 1. */
@@ -398,7 +402,7 @@ export class WaMobileCoordinator {
     async publishKeyIndexList(): Promise<void> {
         const accountIdentityKeyPair = this.requirePrimaryIdentityKeyPair()
         const epoch = await this.ensureEpoch()
-        const timestampSeconds = Math.floor(Date.now() / 1000)
+        const timestampSeconds = this.nowSeconds()
         const validIndexes = this.validKeyIndexes(epoch)
         const currentIndex = validIndexes[validIndexes.length - 1]
         const keyIndexListBytes = await buildSignedKeyIndexList({
@@ -954,66 +958,67 @@ export class WaMobileCoordinator {
         const epoch = await this.ensureEpoch()
         const keyIndex = this.nextKeyIndex(epoch)
         const validIndexes = [...this.validKeyIndexes(epoch), keyIndex].sort((a, b) => a - b)
-        const timestampSeconds = Math.floor(Date.now() / 1000)
-        const record: CompanionRecord = {
-            deviceJid: '',
-            keyIndex,
-            companionIdentityPublicKey: input.companionIdentityPublicKey,
-            addedAtSeconds: timestampSeconds
-        }
-        const signed = await buildSignedCompanionIdentity({
-            accountIdentityKeyPair,
-            companionIdentityPublicKey: input.companionIdentityPublicKey,
-            advSecretKey: input.advSecretKey,
-            rawId: epoch.rawId,
-            keyIndex,
-            timestampSeconds,
-            validIndexes,
-            accountType,
-            isHostedDevice
-        })
-        const iq = buildPairDeviceIq({
-            ref: input.ref,
-            companionNoisePublicKey: input.companionNoisePublicKey,
-            deviceIdentityBytes: signed.deviceIdentityBytes,
-            keyIndexListBytes: signed.keyIndexListBytes,
-            keyIndexListTimestampSeconds: timestampSeconds,
-            clientProps: this.buildClientPairingProps(),
-            pem: this.includePem
-                ? {
-                      aesGcmKeyBytes: derivePemKey(
-                          input.advSecretKey,
-                          input.companionNoisePublicKey
-                      ),
-                      ttlSeconds: PEM_TTL_SECONDS
-                  }
-                : undefined,
-            refCert: input.hostedRefCert
-        })
         this.logger.info('linking companion', {
             platform: input.platform,
             keyIndex,
             hosted: isHostedDevice
         })
-        const result = await this.queryWithContext(
-            'companion-host.pair-device',
-            iq,
-            PAIR_DEVICE_TIMEOUT_MS
-        )
-        if (result.tag === WA_NODE_TAGS.IQ && result.attrs.type === WA_IQ_TYPES.ERROR) {
-            throw toPairDeviceError(result, 'companion-host.pair-device')
-        }
-        assertIqResult(result, 'companion-host.pair-device')
-        const { deviceJid, retryTimestampSeconds } = parsePairDeviceResult(result)
-        if (!deviceJid) {
-            if (retryTimestampSeconds !== null) {
-                throw new WaCoexError(
-                    'retry_timestamp',
-                    'pair-device asked for the ADV identity to be signed with a new timestamp',
-                    { retryTimestampSeconds }
-                )
+        let timestampSeconds = this.nowSeconds()
+        let deviceJid: string
+        for (let retry = 0; ; retry += 1) {
+            const signed = await buildSignedCompanionIdentity({
+                accountIdentityKeyPair,
+                companionIdentityPublicKey: input.companionIdentityPublicKey,
+                advSecretKey: input.advSecretKey,
+                rawId: epoch.rawId,
+                keyIndex,
+                timestampSeconds,
+                validIndexes,
+                accountType,
+                isHostedDevice
+            })
+            const iq = buildPairDeviceIq({
+                ref: input.ref,
+                companionNoisePublicKey: input.companionNoisePublicKey,
+                deviceIdentityBytes: signed.deviceIdentityBytes,
+                keyIndexListBytes: signed.keyIndexListBytes,
+                keyIndexListTimestampSeconds: timestampSeconds,
+                clientProps: this.buildClientPairingProps(),
+                pem: this.includePem
+                    ? {
+                          aesGcmKeyBytes: derivePemKey(
+                              input.advSecretKey,
+                              input.companionNoisePublicKey
+                          ),
+                          ttlSeconds: PEM_TTL_SECONDS
+                      }
+                    : undefined,
+                refCert: input.hostedRefCert
+            })
+            const result = await this.queryWithContext(
+                'companion-host.pair-device',
+                iq,
+                PAIR_DEVICE_TIMEOUT_MS
+            )
+            if (result.tag === WA_NODE_TAGS.IQ && result.attrs.type === WA_IQ_TYPES.ERROR) {
+                throw toPairDeviceError(result, 'companion-host.pair-device')
             }
-            throw new Error('pair-device result missing <device jid>')
+            assertIqResult(result, 'companion-host.pair-device')
+            const parsed = parsePairDeviceResult(result)
+            if (parsed.deviceJid) {
+                deviceJid = parsed.deviceJid
+                break
+            }
+            if (parsed.retryTimestampSeconds === null) {
+                throw new Error('pair-device result missing <device jid>')
+            }
+            timestampSeconds = this.acceptRetryTimestamp(parsed.retryTimestampSeconds, retry)
+        }
+        const record: CompanionRecord = {
+            deviceJid: '',
+            keyIndex,
+            companionIdentityPublicKey: input.companionIdentityPublicKey,
+            addedAtSeconds: timestampSeconds
         }
         const hosted =
             isHostedDevice || isHostedDeviceId(parseSignalAddressFromJid(deviceJid).device)
@@ -1042,6 +1047,36 @@ export class WaMobileCoordinator {
         this.emitEvent('companion_host_linked', linked)
         this.provisionLinkedCompanion(deviceJid, hosted)
         return linked
+    }
+
+    private nowSeconds(): number {
+        return Math.floor(this.now() / 1000)
+    }
+
+    /**
+     * The timestamp a `pair-device` answer asks the ADV identity to be signed with, after the
+     * checks that keep a bad server answer from looping the pairing: a bounded number of
+     * retries and no timestamp more than a day ahead of the server clock.
+     *
+     * @throws {WaCoexError} `retry_timestamp` when either check fails.
+     */
+    private acceptRetryTimestamp(retryTimestampSeconds: number, retriesDone: number): number {
+        if (retriesDone >= PAIR_DEVICE_TIMESTAMP_RETRIES) {
+            throw new WaCoexError(
+                'retry_timestamp',
+                'pair-device kept asking for the ADV identity to be signed with a new timestamp',
+                { retryTimestampSeconds }
+            )
+        }
+        if (retryTimestampSeconds > this.nowSeconds() + PAIR_DEVICE_RETRY_MAX_SKEW_SECONDS) {
+            throw new WaCoexError(
+                'retry_timestamp',
+                'pair-device asked for a timestamp more than a day ahead of the server clock',
+                { retryTimestampSeconds }
+            )
+        }
+        this.logger.debug('pair-device asked for a new ADV timestamp', { retryTimestampSeconds })
+        return retryTimestampSeconds
     }
 
     /**

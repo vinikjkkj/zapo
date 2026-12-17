@@ -1543,12 +1543,93 @@ function decodeKeyIndexListFromPublish(node: BinaryNode) {
     return { signed, list: proto.ADVKeyIndexList.decode(signed.details!) }
 }
 
-test('a retry-ts answer without a device surfaces as a typed error', async () => {
+const NOW_SECONDS = NOW_MS / 1000
+
+/** Answers `retry-ts` to the first `times` pair-device uploads, then the device. */
+function retryTimestampTimes(times: number, ts: number) {
+    let remaining = times
+    const respond: NonNullable<HarnessConfig['respond']> = (context) =>
+        context === 'companion-host.pair-device' && remaining-- > 0
+            ? result([{ tag: 'retry-ts', attrs: { ts: String(ts) } }])
+            : undefined
+    return respond
+}
+
+function uploadedTimestamps(node: BinaryNode) {
+    return {
+        identity: Number(decodeUploadedIdentity(node).details.timestamp),
+        keyIndexList: Number(decodeUploadedKeyIndexList(node).list.timestamp),
+        keyIndexListAttr: Number(
+            pairDeviceChildren(node).find((child) => child.tag === 'key-index-list')?.attrs.ts
+        )
+    }
+}
+
+test('the ADV timestamps of a pairing follow the server clock, not the local one', async () => {
+    const harness = await createHarness()
+    const { qr } = await makePlainQr()
+
+    await harness.coordinator.linkCompanion(qr)
+    await harness.coordinator.publishKeyIndexList()
+
+    assert.deepEqual(uploadedTimestamps(harness.query('companion-host.pair-device')[0].node), {
+        identity: NOW_SECONDS,
+        keyIndexList: NOW_SECONDS,
+        keyIndexListAttr: NOW_SECONDS
+    })
+    assert.equal((await harness.coordinator.listCompanions())[0].addedAtSeconds, NOW_SECONDS)
+    const publish = harness.query('companion-host.key-index-list')[0].node
+    assert.equal(Number(decodeKeyIndexListFromPublish(publish).list.timestamp), NOW_SECONDS)
+    assert.equal(Number(getFirstNodeChild(publish)?.attrs.ts), NOW_SECONDS)
+})
+
+test('a retry-ts answer repeats the pair-device signed with that timestamp and does not roll back', async () => {
+    const harness = await createHarness({ respond: retryTimestampTimes(1, NOW_SECONDS + 5) })
+    const { info } = await makeHostedInfo()
+
+    const linked = await harness.coordinator.linkHostedDevice(info)
+
+    assert.equal(linked.hosted, true)
+    assert.deepEqual(harness.contexts(), [
+        'coex.prekeys-upload',
+        'companion-host.pair-device',
+        'companion-host.pair-device'
+    ])
+    const [first, second] = harness.query('companion-host.pair-device').map((entry) => entry.node)
+    assert.deepEqual(uploadedTimestamps(first), {
+        identity: NOW_SECONDS,
+        keyIndexList: NOW_SECONDS,
+        keyIndexListAttr: NOW_SECONDS
+    })
+    assert.deepEqual(uploadedTimestamps(second), {
+        identity: NOW_SECONDS + 5,
+        keyIndexList: NOW_SECONDS + 5,
+        keyIndexListAttr: NOW_SECONDS + 5
+    })
+    assert.equal(decodeUploadedIdentity(second).details.keyIndex, 1)
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(
+        harness.emitted.some(([event]) => event === 'companion_host_error'),
+        false
+    )
+    assert.equal((await harness.coordinator.listCompanions())[0].addedAtSeconds, NOW_SECONDS + 5)
+})
+
+test('a plain pairing answers a retry-ts the same way', async () => {
+    const harness = await createHarness({ respond: retryTimestampTimes(2, NOW_SECONDS + 1) })
+    const { qr } = await makePlainQr()
+
+    const linked = await harness.coordinator.linkCompanion(qr)
+
+    assert.equal(linked.deviceJid, PLAIN_JID)
+    assert.equal(harness.query('companion-host.pair-device').length, 3)
+})
+
+test('a server that keeps asking for another timestamp ends in a typed error after the retries', async () => {
     const harness = await createHarness({
-        respond: (context) =>
-            context === 'companion-host.pair-device'
-                ? result([{ tag: 'retry-ts', attrs: { ts: '1700000123' } }])
-                : undefined
+        hosted: true,
+        epoch: { rawId: 5, currentKeyIndex: 0, companions: [record(HOSTED_JID, 1, true)] },
+        respond: retryTimestampTimes(Infinity, NOW_SECONDS + 3)
     })
     const { qr } = await makePlainQr()
 
@@ -1557,8 +1638,24 @@ test('a retry-ts answer without a device surfaces as a typed error', async () =>
         (error: unknown) =>
             error instanceof WaCoexError &&
             error.code === 'retry_timestamp' &&
-            error.retryTimestampSeconds === 1_700_000_123
+            error.retryTimestampSeconds === NOW_SECONDS + 3
     )
+
+    assert.equal(harness.query('companion-host.pair-device').length, 4)
+})
+
+test('a retry-ts more than a day ahead of the server clock is refused', async () => {
+    const harness = await createHarness({
+        respond: retryTimestampTimes(Infinity, NOW_SECONDS + 86_401)
+    })
+    const { qr } = await makePlainQr()
+
+    await assert.rejects(
+        () => harness.coordinator.linkCompanion(qr),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'retry_timestamp'
+    )
+
+    assert.equal(harness.query('companion-host.pair-device').length, 1)
 })
 
 test('a pair-device error on a plain pairing keeps its message and gains a typed code', async () => {
