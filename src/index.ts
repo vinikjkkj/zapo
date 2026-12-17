@@ -196,6 +196,7 @@ export type { ParsedCoexPairingString, ParsedCoexProviderQr } from '@auth/pairin
 export { WaCoexError, type WaCoexErrorCode } from '@auth/pairing/hosted-pairing'
 export { createFileCompanionHostPersistence } from '@client/persistence/companion-host'
 export type {
+    CoexPendingTransition,
     CoexProductState,
     CompanionHostEpochState,
     CompanionHostPersistence,

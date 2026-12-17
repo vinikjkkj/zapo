@@ -29,18 +29,37 @@ export interface CoexProductState {
 }
 
 /**
+ * An account transition between `E2EE` and `HOSTED` that rotated the Signal identity but
+ * whose prekey upload the server has not accepted yet. Written before the rotation and
+ * dropped by the ADV epoch reset that ends the transition, so a restart in between finds
+ * the local identity and the server's out of step and can resume the upload.
+ *
+ * @sensitive `coexToken` authorizes the transition upload: encrypt it at rest like the epoch.
+ */
+export interface CoexPendingTransition {
+    /** Reason the transition's prekey upload carries. */
+    readonly reason: 'hosted_transition' | 'e2ee_transition'
+    /** The `coex_token` the upload carries; absent when the server never handed one out. */
+    readonly coexToken?: string
+    /** Whether the coex products (history consent) survive the epoch reset that ends it. */
+    readonly keepCoexProducts: boolean
+}
+
+/**
  * The primary's ADV epoch state. `rawId` is the account's stable ADV identity
  * id; `currentKeyIndex` is the last-issued companion key index (companions get
  * `currentKeyIndex + 1`). This MUST persist across restarts, otherwise reissuing
  * an already-used key index breaks previously linked devices. `coexProducts`
  * carries the coex history consent and must be stored verbatim: without it a
- * restart forgets what the user agreed to share.
+ * restart forgets what the user agreed to share; `pendingTransition` likewise, or a restart
+ * mid-transition leaves the local and the server identity apart without anyone noticing.
  */
 export interface CompanionHostEpochState {
     readonly rawId: number
     readonly currentKeyIndex: number
     readonly companions: readonly CompanionRecord[]
     readonly coexProducts?: readonly CoexProductState[]
+    readonly pendingTransition?: CoexPendingTransition
 }
 
 /**
@@ -67,6 +86,7 @@ interface SerializedEpoch {
     readonly currentKeyIndex: number
     readonly companions: readonly SerializedCompanion[]
     readonly coexProducts?: readonly CoexProductState[]
+    readonly pendingTransition?: CoexPendingTransition
 }
 
 /**
@@ -103,7 +123,8 @@ export function createFileCompanionHostPersistence(filePath: string): CompanionH
                         ? { platformType: companion.platformType }
                         : {})
                 })),
-                ...(parsed.coexProducts ? { coexProducts: parsed.coexProducts } : {})
+                ...(parsed.coexProducts ? { coexProducts: parsed.coexProducts } : {}),
+                ...(parsed.pendingTransition ? { pendingTransition: parsed.pendingTransition } : {})
             }
         },
         async save(state: CompanionHostEpochState): Promise<void> {
@@ -120,7 +141,8 @@ export function createFileCompanionHostPersistence(filePath: string): CompanionH
                         ? { platformType: companion.platformType }
                         : {})
                 })),
-                ...(state.coexProducts ? { coexProducts: state.coexProducts } : {})
+                ...(state.coexProducts ? { coexProducts: state.coexProducts } : {}),
+                ...(state.pendingTransition ? { pendingTransition: state.pendingTransition } : {})
             }
             await mkdir(dirname(filePath), { recursive: true })
             const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`

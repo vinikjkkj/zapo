@@ -109,9 +109,10 @@ export interface WaClientOptions extends WaAuthClientOptions, WaAuthSocketOption
     readonly chatSocketUrls?: readonly string[]
     /**
      * Companion-hosting config for a mobile-primary session (see
-     * {@link WaClient.mobile}). `persistence` survives the ADV epoch and the coex
-     * history consent across restarts (without it, relinking breaks previously
-     * linked devices and the consent is forgotten); `includePem` adds the
+     * {@link WaClient.mobile}). `persistence` survives the ADV epoch, the coex
+     * history consent and an account transition in flight across restarts (without
+     * it, relinking breaks previously linked devices, the consent is forgotten and a
+     * restart mid-transition cannot be resumed); `includePem` adds the
      * experimental `<pem>` node to the pair-device upload.
      */
     readonly companionHost?: {

@@ -42,6 +42,7 @@ import {
     restoreCoexProduct
 } from '@client/persistence/coex-consent'
 import type {
+    CoexPendingTransition,
     CoexProductState,
     CompanionHostEpochState,
     CompanionHostPersistence,
@@ -268,6 +269,9 @@ export class WaMobileCoordinator {
                 hasHostedDevice: () => this.hasHostedDevice(),
                 removeAllCompanions: (reason) => this.removeAllCompanionsForTransition(reason),
                 resetAdvEpoch: (options) => this.resetAdvEpoch(options),
+                readPendingTransition: async () =>
+                    (await this.loadTrackedEpoch())?.pendingTransition ?? null,
+                writePendingTransition: (transition) => this.writePendingTransition(transition),
                 linkHostedDevice: (info) => this.completeHostedLink(info),
                 recordHistoryConsent: (entrypoint, share) =>
                     this.recordCoexHistoryConsent(entrypoint, share)
@@ -595,6 +599,42 @@ export class WaMobileCoordinator {
             new Set(serverJids.map((jid) => parseSignalAddressFromJid(jid).device)),
             true
         )
+    }
+
+    /**
+     * What a mobile primary owes a login: finishes an account transition a restart cut
+     * short, then reconciles the tracked companions. The reconcile is skipped while the
+     * transition is unfinished, since the identity it would act on is the one in doubt.
+     */
+    async handleConnectionOpen(): Promise<void> {
+        if (!(await this.resumePendingTransition())) {
+            return
+        }
+        await this.reconcileCompanions()
+    }
+
+    /**
+     * Finishes the account transition a restart interrupted between the identity rotation
+     * and the server accepting the prekey upload: uploads again with the reason and token
+     * recorded before the rotation. A failure (`identity_diverged` once the retries are
+     * spent) is emitted as `companion_host_error` and keeps the record for the next login.
+     * Resolves `false` when the transition is still unfinished.
+     */
+    async resumePendingTransition(): Promise<boolean> {
+        if (!this.isMobilePrimary() || !this.authClient.getCurrentCredentials()?.meJid) {
+            return true
+        }
+        try {
+            await this.coex.resumePendingTransition()
+            return true
+        } catch (error) {
+            const normalized = toError(error)
+            this.logger.warn('resuming the interrupted account transition failed', {
+                message: normalized.message
+            })
+            this.emitEvent('companion_host_error', normalized)
+            return false
+        }
     }
 
     /**
@@ -1596,6 +1636,12 @@ export class WaMobileCoordinator {
             ...(coexProducts ? { coexProducts } : {})
         }
         this.accountKeyIndexes = new Set([0])
+        await this.persist(this.epoch)
+    }
+
+    private async writePendingTransition(transition: CoexPendingTransition | null): Promise<void> {
+        const epoch = await this.ensureEpoch()
+        this.epoch = { ...epoch, pendingTransition: transition ?? undefined }
         await this.persist(this.epoch)
     }
 

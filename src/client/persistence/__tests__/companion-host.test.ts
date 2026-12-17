@@ -99,3 +99,24 @@ test('file persistence keeps the hosted marker and reads records saved before it
 
     await rm(path, { force: true })
 })
+
+test('file persistence round-trips the pending transition and omits it once it is over', async () => {
+    const path = join(tmpdir(), 'zapo-companion-host-pending-transition.test.json')
+    await rm(path, { force: true })
+    const persistence = createFileCompanionHostPersistence(path)
+    const pendingTransition = {
+        reason: 'e2ee_transition',
+        coexToken: 'token-1',
+        keepCoexProducts: false
+    } as const
+
+    await persistence.save({ rawId: 1, currentKeyIndex: 0, companions: [], pendingTransition })
+    assert.deepEqual((await persistence.load())?.pendingTransition, pendingTransition)
+
+    await persistence.save({ rawId: 1, currentKeyIndex: 0, companions: [] })
+    const finished = await persistence.load()
+    assert.ok(finished)
+    assert.equal('pendingTransition' in finished, false)
+
+    await rm(path, { force: true })
+})

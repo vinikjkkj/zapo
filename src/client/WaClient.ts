@@ -163,7 +163,7 @@ class WaClientImpl extends EventEmitter {
         })
         this.on('connection', (event) => {
             if (event.status !== 'open') return
-            void this.deps.mobileCoordinator.reconcileCompanions().catch((error) => {
+            void this.deps.mobileCoordinator.handleConnectionOpen().catch((error) => {
                 this.logger.debug('companion reconcile on connect failed', {
                     message: toError(error).message
                 })

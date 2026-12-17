@@ -171,6 +171,8 @@ async function createHarness(config: HarnessConfig = {}) {
     const emitted: Array<[string, unknown[]]> = []
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
     const saved: CompanionHostEpochState[] = []
+    /** The identity public key in the credentials when each epoch in `saved` was written. */
+    const identityAtSave: Uint8Array[] = []
     const log: PeerMessageLog = { peerMessages: [], keyShares: [] }
     const order: string[] = []
     const deps = {
@@ -202,21 +204,19 @@ async function createHarness(config: HarnessConfig = {}) {
         },
         appStateStore: { getActiveSyncKey: () => Promise.resolve({ keyId: new Uint8Array([1]) }) },
         stores,
-        queryWithContext: (context: string, node: BinaryNode) => {
+        queryWithContext: async (context: string, node: BinaryNode) => {
             queries.push({ context, node })
             order.push(context)
             const custom = config.respond?.(context, node)
             if (custom) {
-                return Promise.resolve(custom)
+                return custom
             }
             if (context === 'companion-host.pair-device') {
                 const pairDevice = getFirstNodeChild(node)
                 const hosted = pairDevice ? findNodeChild(pairDevice, 'ref-cert') : undefined
-                return Promise.resolve(
-                    result([{ tag: 'device', attrs: { jid: hosted ? HOSTED_JID : PLAIN_JID } }])
-                )
+                return result([{ tag: 'device', attrs: { jid: hosted ? HOSTED_JID : PLAIN_JID } }])
             }
-            return Promise.resolve(result())
+            return result()
         },
         emitEvent: (event: string, ...args: unknown[]) => {
             emitted.push([event, args])
@@ -232,7 +232,12 @@ async function createHarness(config: HarnessConfig = {}) {
         },
         persistence: {
             load: () => config.epoch ?? null,
-            save: (state: CompanionHostEpochState) => void saved.push(state)
+            save: (state: CompanionHostEpochState) => {
+                saved.push(state)
+                identityAtSave.push(
+                    authClient.getCurrentCredentials()!.registrationInfo.identityKeyPair.pubKey
+                )
+            }
         },
         coex: config.coex,
         waitForPassiveTasks: () => {
@@ -254,6 +259,7 @@ async function createHarness(config: HarnessConfig = {}) {
         emitted,
         incomingHandlers,
         saved,
+        identityAtSave,
         log,
         /** Own-device lookups the coordinator asked the device sync for. */
         syncCalls,
@@ -657,8 +663,8 @@ test('a failed hosted pairing rolls the account back to E2EE and rethrows a type
     ])
     const [transition, , rollback] = harness.queries.map((entry) => uploadOp(entry.node))
     assert.equal(transition?.attrs.reason, 'hosted_transition')
-    assert.equal(rollback?.attrs.reason, 'e2ee_transition')
-    assert.equal(opToken(rollback), 'CAPI-REF-9', 'the transition token is kept for the rollback')
+    assert.equal(opToken(transition), 'CAPI-REF-9')
+    assert.equal(rollback, undefined, 'the QR ref is the token of the way in only: no <op> back')
     assert.equal(harness.coordinator.isHostedAccount(), false)
     assert.equal(harness.credentials().advAccountType, proto.ADVEncryptionType.E2EE)
     assert.equal(
@@ -2165,4 +2171,240 @@ test('a hosted transition whose upload keeps failing never pairs and reports the
     assert.equal(harness.query('companion-host.pair-device').length, 0)
     assert.equal(harness.query('coex.prekeys-upload').length, RETRY.attempts)
     assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a rollback after a transition that logged companions out does not reuse the removal token', async () => {
+    const harness = await createHarness({
+        epoch: { rawId: 5, currentKeyIndex: 3, companions: [record(PLAIN_JID, 3)] },
+        respond: (context) => {
+            if (context === 'companion-host.remove-all-devices') {
+                return result([{ tag: 'coex_token', attrs: {}, content: 'token-from-removal' }])
+            }
+            return context === 'companion-host.pair-device' ? errorIq(419) : undefined
+        }
+    })
+    const { info } = await makeHostedInfo('CAPI-REF-2')
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info))
+
+    const uploads = harness.query('coex.prekeys-upload').map((entry) => uploadOp(entry.node))
+    assert.equal(opToken(uploads[0]), 'token-from-removal')
+    assert.equal(uploads[1], undefined)
+})
+
+test('a rollback keeps the token the server notified for the way back', async () => {
+    const harness = await createHarness({
+        respond: (context) => (context === 'companion-host.pair-device' ? errorIq(419) : undefined)
+    })
+    const { info } = await makeHostedInfo('CAPI-REF-3')
+    await harness.incomingHandlers[0](accountSyncDroppingHosted())
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info))
+
+    const uploads = harness.query('coex.prekeys-upload').map((entry) => uploadOp(entry.node))
+    assert.equal(opToken(uploads[0]), 'CAPI-REF-3')
+    assert.equal(uploads[1], undefined, 'the rollback of an own attempt starts without a token')
+})
+
+test('a hosted transition is recorded durably before the identity rotates and dropped when it ends', async () => {
+    const harness = await createHarness({ epoch: { rawId: 7, currentKeyIndex: 0, companions: [] } })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+    const { info } = await makeHostedInfo('REF-M1')
+
+    await harness.coordinator.linkHostedDevice(info)
+
+    const written = harness.saved.findIndex((state) => state.pendingTransition)
+    assert.deepEqual(harness.saved[written].pendingTransition, {
+        reason: 'hosted_transition',
+        coexToken: 'REF-M1',
+        keepCoexProducts: true
+    })
+    assert.ok(
+        uint8Equal(harness.identityAtSave[written], identityBefore),
+        'the record is saved before the rotation'
+    )
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+})
+
+test('the way back records the token of its own removal, then the interrupted upload can resume it', async () => {
+    let failing = true
+    const harness = await createHarness({
+        hosted: true,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 2,
+            companions: [record(HOSTED_JID, 1, true), record(PLAIN_JID, 2)]
+        },
+        coex: { prekeyUploadRetry: RETRY },
+        respond: (context) => {
+            if (context === 'companion-host.remove-all-devices') {
+                return result([{ tag: 'coex_token', attrs: {}, content: 'token-out' }])
+            }
+            return context === 'coex.prekeys-upload' && failing ? errorIq(503) : undefined
+        }
+    })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'identity_diverged'
+    )
+
+    const records = harness.saved.filter((state) => state.pendingTransition)
+    assert.deepEqual(records[0].pendingTransition, {
+        reason: 'e2ee_transition',
+        keepCoexProducts: false
+    })
+    assert.deepEqual(harness.saved.at(-1)?.pendingTransition, {
+        reason: 'e2ee_transition',
+        coexToken: 'token-out',
+        keepCoexProducts: false
+    })
+    assert.ok(
+        uint8Equal(harness.identityAtSave[harness.saved.indexOf(records[0])], identityBefore),
+        'recorded before the rotation'
+    )
+
+    failing = false
+    assert.equal(await harness.coordinator.resumePendingTransition(), true)
+
+    const resumed = uploadOp(harness.query('coex.prekeys-upload').at(-1)!.node)
+    assert.deepEqual(resumed?.attrs, { mode: 'set', reason: 'e2ee_transition' })
+    assert.equal(opToken(resumed), 'token-out')
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.deepEqual(await harness.coordinator.listCompanions(), [])
+    assert.equal(harness.order.at(-2), 'reconnect')
+})
+
+test('a rotation that fails before the new identity is saved leaves no record to resume', async () => {
+    const harness = await createHarness({ epoch: { rawId: 7, currentKeyIndex: 0, companions: [] } })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+    harness.stores.session.clear = () => Promise.reject(new Error('disk full'))
+    const { info } = await makeHostedInfo()
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info), /disk full/)
+
+    assert.ok(
+        harness.saved.some((state) => state.pendingTransition),
+        'the record was written first'
+    )
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.ok(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore)
+    )
+
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.deepEqual(harness.contexts(), [])
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a login after a restart mid-transition finishes the hosted transition with the recorded token', async () => {
+    const harness = await createHarness({
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 0,
+            companions: [],
+            coexProducts: [consented(1)],
+            pendingTransition: {
+                reason: 'hosted_transition',
+                coexToken: 'REF-LOST',
+                keepCoexProducts: true
+            }
+        }
+    })
+
+    await harness.coordinator.handleConnectionOpen()
+
+    const op = uploadOp(harness.query('coex.prekeys-upload')[0].node)
+    assert.deepEqual(op?.attrs, { mode: 'set', reason: 'hosted_transition' })
+    assert.equal(opToken(op), 'REF-LOST')
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(harness.credentials().serverHasPreKeys, true)
+    assert.equal(harness.order.includes('reconnect'), true)
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.deepEqual(harness.epoch()?.coexProducts, [consented(1)], 'the consent is kept')
+})
+
+test('a login after a restart mid-way back finishes the E2EE transition and forgets the consent', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 1,
+            companions: [],
+            coexProducts: [consented(1)],
+            pendingTransition: {
+                reason: 'e2ee_transition',
+                coexToken: 'TK',
+                keepCoexProducts: false
+            }
+        }
+    })
+
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.equal(opToken(uploadOp(harness.query('coex.prekeys-upload')[0].node)), 'TK')
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+    assert.equal(harness.epoch()?.coexProducts, undefined)
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+})
+
+test('a resume that keeps failing reports the divergence, keeps the record and holds the reconcile back', async () => {
+    let failing = true
+    const harness = await createHarness({
+        hosted: true,
+        serverDeviceJids: [ME_JID],
+        coex: { prekeyUploadRetry: RETRY },
+        respond: (context) =>
+            context === 'coex.prekeys-upload' && failing ? errorIq(503) : undefined,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 1,
+            companions: [record(HOSTED_JID, 1, true)],
+            pendingTransition: {
+                reason: 'e2ee_transition',
+                coexToken: 'TK',
+                keepCoexProducts: false
+            }
+        }
+    })
+
+    await harness.coordinator.handleConnectionOpen()
+
+    const [, [error]] = harness.emitted.find(([event]) => event === 'companion_host_error')!
+    assert.ok(error instanceof WaCoexError && error.code === 'identity_diverged')
+    assert.equal(harness.query('coex.prekeys-upload').length, RETRY.attempts)
+    assert.equal(
+        harness.syncCalls.length,
+        0,
+        'no companion is reconciled against a doubtful identity'
+    )
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+
+    failing = false
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.equal(
+        opToken(uploadOp(harness.query('coex.prekeys-upload').at(-1)!.node)),
+        'TK',
+        'the next login retries with the same token'
+    )
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a login with no interrupted transition goes straight to the reconcile', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
+
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.deepEqual(harness.contexts(), [])
+    assert.equal(harness.order.includes('reconnect'), false)
+    assert.equal(harness.syncCalls.length, 1)
 })
