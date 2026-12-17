@@ -386,6 +386,7 @@ test('username key and handle parsing', () => {
     assert.equal(isUsernameKey('12345'), false)
     assert.equal(isUsernameKey('ABCD'), false)
     assert.equal(isUsernameKey('AB12CD7'), false)
+    assert.deepEqual(WA_USERNAME_LIMITS.KEY_LENGTHS, [4, 6])
     assert.equal(normalizeUsername('@joao'), 'joao')
     assert.equal(normalizeUsername('joao'), 'joao')
     assert.equal(displayUsername('joao'), '@joao')

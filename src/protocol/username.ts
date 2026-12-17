@@ -1,7 +1,15 @@
 export const WA_USERNAME_LIMITS = Object.freeze({
     MIN_LENGTH: 3,
     MAX_LENGTH: 35,
-    KEY_LENGTH: 4
+    /**
+     * Length of the older 4-digit key only.
+     *
+     * @deprecated keys can also be 6 characters long; use `KEY_LENGTHS` or
+     * `isUsernameKey` instead.
+     */
+    KEY_LENGTH: 4,
+    /** Every valid username key length: the 4-digit key and the 6-character key. */
+    KEY_LENGTHS: Object.freeze([4, 6] as const)
 } as const)
 
 export const WA_USERNAME_VALIDATION_ERRORS = Object.freeze({
