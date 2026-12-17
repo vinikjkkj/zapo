@@ -15,6 +15,7 @@ import { createNoopLogger } from '@infra/log/types'
 import { type Proto, proto } from '@proto'
 import { WA_NODE_TAGS } from '@protocol/nodes'
 import { computeAdvIdentityHmac, verifyDeviceIdentityAccountSignature } from '@signal'
+import { WaDeviceListMemoryStore } from '@store/memory/device-list.store'
 import { type BinaryNode, findNodeChild, getFirstNodeChild, getNodeChildren } from '@transport'
 import { bytesToBase64UrlSafe, uint8Equal } from '@util/bytes'
 
@@ -104,6 +105,7 @@ function mockDeps(config: {
         appStateStore: {
             getActiveSyncKey: () => Promise.resolve(config.activeSyncKey ?? null)
         },
+        stores: { deviceList: new WaDeviceListMemoryStore() },
         queryWithContext: (context: string, node: BinaryNode) => {
             queries.push({ context, node })
             return Promise.resolve(config.result ?? { tag: 'iq', attrs: { type: 'result' } })

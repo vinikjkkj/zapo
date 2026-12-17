@@ -126,6 +126,8 @@ interface HarnessConfig {
     readonly lid?: boolean
     readonly epoch?: CompanionHostEpochState
     readonly serverDeviceJids?: readonly string[]
+    /** Device list cached for the account before the test starts, as an unrefreshed one would be. */
+    readonly staleDeviceJids?: readonly string[]
     readonly respond?: (context: string, node: BinaryNode) => BinaryNode | undefined
     readonly coex?: WaMobileCoordinatorDeps['coex']
     readonly reconnect?: () => Promise<void>
@@ -153,6 +155,16 @@ async function createHarness(config: HarnessConfig = {}) {
         senderKey: new SenderKeyMemoryStore(),
         deviceList: new WaDeviceListMemoryStore()
     }
+    if (config.staleDeviceJids) {
+        await stores.deviceList.upsertUserDevicesBatch([
+            {
+                userJid: ME_JID,
+                deviceJids: [...config.staleDeviceJids],
+                updatedAtMs: Date.now()
+            }
+        ])
+    }
+    const syncCalls: Array<readonly string[]> = []
     const queries: Array<{ context: string; node: BinaryNode }> = []
     const emitted: Array<[string, unknown[]]> = []
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
@@ -179,8 +191,12 @@ async function createHarness(config: HarnessConfig = {}) {
         },
         chatCoordinator: { set: () => Promise.resolve() },
         deviceSync: {
-            syncDeviceList: () =>
-                Promise.resolve([{ deviceJids: [...(config.serverDeviceJids ?? [])] }])
+            // Answers from the device-list cache when it holds the user, as the real sync does.
+            syncDeviceList: async (userJids: readonly string[]) => {
+                syncCalls.push([...userJids])
+                const [cached] = await stores.deviceList.getUserDevicesBatch([ME_JID])
+                return [{ deviceJids: [...(cached?.deviceJids ?? config.serverDeviceJids ?? [])] }]
+            }
         },
         appStateStore: { getActiveSyncKey: () => Promise.resolve({ keyId: new Uint8Array([1]) }) },
         stores,
@@ -237,6 +253,8 @@ async function createHarness(config: HarnessConfig = {}) {
         incomingHandlers,
         saved,
         log,
+        /** Own-device lookups the coordinator asked the device sync for. */
+        syncCalls,
         /** Queries, reconnects and passive-task waits in the order they happened. */
         order,
         epoch: () => saved.at(-1),
@@ -697,9 +715,10 @@ test('disconnectBusinessPlatform does nothing on an account that is not hosted',
     )
 })
 
-test('account_sync without the hosted device runs the server-initiated unpairing', async () => {
+test('account_sync without the hosted device runs the server-initiated unpairing once a fresh lookup agrees', async () => {
     const harness = await createHarness({
         hosted: true,
+        serverDeviceJids: [ME_JID],
         epoch: {
             rawId: 5,
             currentKeyIndex: 1,
@@ -846,10 +865,11 @@ for (const [label, recorded] of [
         )
     })
 
-    test(`a ${label} hosted record is dropped, and the account unpaired, once account_sync stops listing it`, async () => {
+    test(`a ${label} hosted record is dropped, and the account unpaired, once account_sync stops listing it and a fresh lookup agrees`, async () => {
         const harness = await createHarness({
             hosted: true,
             lid: true,
+            serverDeviceJids: [ME_JID],
             epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(recorded, 1, true)] }
         })
 
@@ -891,6 +911,141 @@ test('a devices notification removing the hosted.lid device unpairs a PN hosted 
         'coex.prekeys-upload'
     ])
 })
+
+const HOSTED_RECORDED_EPOCH: CompanionHostEpochState = {
+    rawId: 5,
+    currentKeyIndex: 1,
+    companions: [record(HOSTED_JID, 1, true)]
+}
+
+test('an account_sync built before the pairing does not unpair while a fresh lookup lists the hosted device', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+
+    await harness.incomingHandlers[0](accountSyncListing())
+    await idle()
+
+    assert.equal(harness.syncCalls.length, 1, 'the omission was checked with a lookup')
+    assert.deepEqual(harness.contexts(), [])
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.ok(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore)
+    )
+    assert.deepEqual(
+        (await harness.coordinator.listCompanions()).map((companion) => companion.deviceJid),
+        [HOSTED_JID]
+    )
+    assert.equal(
+        harness.emitted.some(([event]) => event === 'companion_host_revoked'),
+        false
+    )
+})
+
+test('an account_sync that omits the hosted device proves nothing when the lookup comes back empty', async () => {
+    const empty = await createHarness({ hosted: true, epoch: HOSTED_RECORDED_EPOCH })
+    await empty.incomingHandlers[0](accountSyncListing())
+    await idle()
+    assert.equal(empty.coordinator.isHostedAccount(), true)
+    assert.equal((await empty.coordinator.listCompanions()).length, 1)
+})
+
+test('the connect reconcile reads past a stale device-list cache before it unpairs', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        staleDeviceJids: [ME_JID],
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
+
+    const removed = await harness.coordinator.reconcileCompanions()
+    await idle()
+
+    assert.deepEqual(removed, [])
+    assert.deepEqual(harness.contexts(), [])
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal((await harness.coordinator.listCompanions()).length, 1)
+})
+
+test('the connect reconcile unpairs when the lookup past the cache confirms the hosted device is gone', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        staleDeviceJids: [ME_JID, HOSTED_JID],
+        serverDeviceJids: [ME_JID]
+    })
+
+    const removed = await harness.coordinator.reconcileCompanions()
+    await until(() => !harness.coordinator.isHostedAccount())
+
+    assert.deepEqual(removed, [HOSTED_JID])
+    assert.deepEqual(harness.contexts(), ['coex.prekeys-upload'])
+})
+
+test('an account_sync from the own hosted device with the coex_token unpairs whatever a lookup would say', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
+
+    await harness.incomingHandlers[0](accountSyncDroppingHosted())
+    await until(() => !harness.coordinator.isHostedAccount())
+
+    assert.equal(
+        opToken(uploadOp(harness.query('coex.prekeys-upload')[0].node)),
+        ACCOUNT_SYNC_TOKEN
+    )
+})
+
+test('an account_sync from another sender with the coex_token still needs the lookup to agree', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_RECORDED_EPOCH,
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
+    const sync = accountSyncDroppingHosted()
+
+    await harness.incomingHandlers[0]({ ...sync, attrs: { ...sync.attrs, from: ME_JID } })
+    await idle()
+
+    assert.equal(harness.syncCalls.length, 1)
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.deepEqual(harness.contexts(), [])
+})
+
+for (const label of ['hosted', 'plain'] as const) {
+    test(`a ${label} pairing drops the cached device list of the account`, async () => {
+        let repopulate = (): Promise<void> => Promise.resolve()
+        const harness = await createHarness({
+            lid: true,
+            epoch: { rawId: 5, currentKeyIndex: 0, companions: [] },
+            // The login that follows a transition syncs the own device list again.
+            reconnect: () => repopulate()
+        })
+        const seed = () =>
+            harness.stores.deviceList.upsertUserDevicesBatch([
+                { userJid: ME_JID, deviceJids: [ME_JID], updatedAtMs: Date.now() },
+                { userJid: ME_LID, deviceJids: [ME_LID], updatedAtMs: Date.now() }
+            ])
+        repopulate = seed
+        await seed()
+
+        if (label === 'hosted') {
+            const { info } = await makeHostedInfo()
+            await harness.coordinator.linkHostedDevice(info)
+        } else {
+            const { qr } = await makePlainQr()
+            await harness.coordinator.linkCompanion(qr)
+        }
+
+        const cached = await harness.stores.deviceList.getUserDevicesBatch([ME_JID, ME_LID])
+        assert.deepEqual(cached, [null, null])
+    })
+}
 
 interface GraphBehaviour {
     readonly pairingInfo?: readonly string[]

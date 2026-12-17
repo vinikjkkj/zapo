@@ -558,33 +558,32 @@ export class WaMobileCoordinator {
 
     /**
      * Reconciles the tracked companion set against the account's live device list
-     * on the server (`usync`). Drops companions the server no longer lists - one
-     * the user unlinked, or one that self-removed while the primary was offline -
-     * then persists and emits `companion_host_revoked` for each. Runs on connect
-     * and on `account_sync`; safe to call manually. A no-op (no server query, no
-     * epoch created) when no companions are tracked. Returns the removed jids.
+     * on the server (`usync`, read past the device-list cache). Drops companions
+     * the server no longer lists - one the user unlinked, or one that self-removed
+     * while the primary was offline - then persists and emits `companion_host_revoked`
+     * for each. Runs on connect and on `account_sync`; safe to call manually. A no-op
+     * (no server query, no epoch created) when no companions are tracked. Returns the
+     * removed jids.
      */
     async reconcileCompanions(): Promise<readonly string[]> {
         if (!this.isMobilePrimary()) {
             return []
         }
-        const meJid = this.authClient.getCurrentCredentials()?.meJid
-        if (!meJid) {
+        if (!this.authClient.getCurrentCredentials()?.meJid) {
             return []
         }
-        const epoch = this.epoch ?? (this.persistence ? await this.persistence.load() : null)
+        const epoch = await this.loadTrackedEpoch()
         if (!epoch || epoch.companions.length === 0) {
             return []
         }
-        this.epoch = epoch
-        const [synced] = await this.deviceSync.syncDeviceList([meJid])
-        const serverJids = synced?.deviceJids
+        const serverJids = await this.queryOwnDeviceJids()
         if (!serverJids || serverJids.length === 0) {
             return []
         }
         return this.pruneCompanionsToDevices(
             epoch,
-            new Set(serverJids.map((jid) => parseSignalAddressFromJid(jid).device))
+            new Set(serverJids.map((jid) => parseSignalAddressFromJid(jid).device)),
+            true
         )
     }
 
@@ -592,23 +591,35 @@ export class WaMobileCoordinator {
      * Prunes tracked companions to those whose device slot is still in
      * `serverDeviceIndexes`, persisting + emitting `companion_host_revoked` for
      * each drop. Shared by the connect-time (`usync`) and `account_sync` paths.
+     * The hosted device missing from the list takes the account back to `E2EE`, so
+     * it only goes when `hostedAbsenceConfirmed`, or a fresh lookup agrees it is gone.
      */
     private async pruneCompanionsToDevices(
         epoch: CompanionHostEpochState,
-        serverDeviceIndexes: ReadonlySet<number>
+        serverDeviceIndexes: ReadonlySet<number>,
+        hostedAbsenceConfirmed: boolean
     ): Promise<readonly string[]> {
-        const kept = epoch.companions.filter((companion) =>
-            serverDeviceIndexes.has(parseSignalAddressFromJid(companion.deviceJid).device)
+        const isGone = (companion: CompanionRecord): boolean =>
+            !serverDeviceIndexes.has(parseSignalAddressFromJid(companion.deviceJid).device)
+        let confirmed = hostedAbsenceConfirmed
+        if (
+            !confirmed &&
+            epoch.companions.some((companion) => isHostedCompanion(companion) && isGone(companion))
+        ) {
+            confirmed = await this.hostedDeviceAbsentOnServer()
+        }
+        const current = this.epoch ?? epoch
+        const removedCompanions = current.companions.filter(
+            (companion) => isGone(companion) && (confirmed || !isHostedCompanion(companion))
         )
-        if (kept.length === epoch.companions.length) {
+        if (removedCompanions.length === 0) {
             return []
         }
-        const removedCompanions = epoch.companions.filter(
-            (companion) =>
-                !serverDeviceIndexes.has(parseSignalAddressFromJid(companion.deviceJid).device)
+        const kept = current.companions.filter(
+            (companion) => !removedCompanions.includes(companion)
         )
         const removed = removedCompanions.map((companion) => companion.deviceJid)
-        this.epoch = { ...epoch, companions: kept }
+        this.epoch = { ...current, companions: kept }
         await this.persist(this.epoch)
         this.logger.info('reconciled companions with server device list', {
             kept: kept.length,
@@ -621,6 +632,18 @@ export class WaMobileCoordinator {
             this.unpairAfterHostedDeviceRemoval()
         }
         return removed
+    }
+
+    /**
+     * `true` when a lookup that skips the device-list cache lists the account's devices
+     * without a hosted one. A failed or empty lookup proves nothing and reads `false`.
+     */
+    private async hostedDeviceAbsentOnServer(): Promise<boolean> {
+        const serverJids = await this.queryOwnDeviceJids()
+        if (!serverJids || serverJids.length === 0) {
+            return false
+        }
+        return !serverJids.some((jid) => isHostedDeviceId(parseSignalAddressFromJid(jid).device))
     }
 
     /**
@@ -676,9 +699,11 @@ export class WaMobileCoordinator {
     }
 
     /**
-     * Reconciles from an `account_sync` notification's `<devices>` payload - the
-     * fresh, authoritative device set - so a companion the user just unlinked is
-     * pruned immediately (no `usync` round-trip, which would read a stale cache).
+     * Reconciles from an `account_sync` notification's `<devices>` payload so a
+     * companion the user just unlinked is pruned immediately. The payload may have
+     * been built before a pairing that finished since, so its omission of the hosted
+     * device only ends the coexistence when the hosted device itself says so
+     * ({@link isOwnHostedRemovalSync}) or a fresh lookup agrees.
      */
     private async reconcileFromAccountSync(node: BinaryNode): Promise<void> {
         if (!this.isMobilePrimary()) {
@@ -688,11 +713,10 @@ export class WaMobileCoordinator {
         if (!devices) {
             return
         }
-        const epoch = this.epoch ?? (this.persistence ? await this.persistence.load() : null)
+        const epoch = await this.loadTrackedEpoch()
         if (!epoch || epoch.companions.length === 0) {
             return
         }
-        this.epoch = epoch
         const serverDeviceIndexes = new Set<number>([0])
         for (const child of getNodeChildren(devices)) {
             if (child.tag !== WA_NODE_TAGS.DEVICE) {
@@ -703,7 +727,33 @@ export class WaMobileCoordinator {
                 serverDeviceIndexes.add(parseSignalAddressFromJid(jid).device)
             }
         }
-        await this.pruneCompanionsToDevices(epoch, serverDeviceIndexes)
+        await this.pruneCompanionsToDevices(
+            epoch,
+            serverDeviceIndexes,
+            this.isOwnHostedRemovalSync(node)
+        )
+    }
+
+    /**
+     * `true` for the `account_sync` the provider's removal makes the hosted device itself
+     * send: it comes from the account's own hosted device and carries the `<coex_token>`
+     * the return to `E2EE` needs. A sync from anyone else cannot stand for that removal.
+     */
+    private isOwnHostedRemovalSync(node: BinaryNode): boolean {
+        const from = node.attrs.from
+        if (!from || !isHostedDeviceJid(from) || parseCoexToken(node) === null) {
+            return false
+        }
+        const credentials = this.authClient.getCurrentCredentials()
+        return isOwnAccountJid(from, credentials?.meJid, credentials?.meLid)
+    }
+
+    /** The epoch in memory or on the persistence; `null` when the primary tracks none yet. */
+    private async loadTrackedEpoch(): Promise<CompanionHostEpochState | null> {
+        if (!this.epoch && this.persistence) {
+            this.epoch = await this.persistence.load()
+        }
+        return this.epoch
     }
 
     /**
@@ -982,6 +1032,11 @@ export class WaMobileCoordinator {
             ]
         }
         await this.persist(this.epoch)
+        await this.invalidateOwnDeviceList().catch((error) => {
+            this.logger.debug('own device list invalidation failed after pairing', {
+                message: toError(error).message
+            })
+        })
         const linked: LinkCompanionResult = { deviceJid, keyIndex, ...(hosted ? { hosted } : {}) }
         this.logger.info('companion linked', { deviceJid, keyIndex, hosted })
         this.emitEvent('companion_host_linked', linked)
@@ -1505,21 +1560,32 @@ export class WaMobileCoordinator {
 
     /** Device jids of this account as the server lists them now, bypassing the cache. */
     private async listServerDeviceJids(): Promise<readonly string[]> {
-        const credentials = this.authClient.getCurrentCredentials()
-        if (!credentials?.meJid) {
-            return []
+        return (await this.queryOwnDeviceJids()) ?? []
+    }
+
+    /** Like {@link listServerDeviceJids}, but a failed lookup is `null`, not an empty list. */
+    private async queryOwnDeviceJids(): Promise<readonly string[] | null> {
+        const meJid = this.authClient.getCurrentCredentials()?.meJid
+        if (!meJid) {
+            return null
         }
         try {
-            for (const jid of [credentials.meJid, credentials.meLid]) {
-                if (jid) {
-                    await this.stores.deviceList.deleteUserDevices(toUserJid(jid))
-                }
-            }
-            const [synced] = await this.deviceSync.syncDeviceList([credentials.meJid])
+            await this.invalidateOwnDeviceList()
+            const [synced] = await this.deviceSync.syncDeviceList([meJid])
             return synced?.deviceJids ?? []
         } catch (error) {
             this.logger.debug('own device list lookup failed', { message: toError(error).message })
-            return []
+            return null
+        }
+    }
+
+    /** Drops the cached device list of the account's own users, so the next read asks the server. */
+    private async invalidateOwnDeviceList(): Promise<void> {
+        const credentials = this.authClient.getCurrentCredentials()
+        for (const jid of [credentials?.meJid, credentials?.meLid]) {
+            if (jid) {
+                await this.stores.deviceList.deleteUserDevices(toUserJid(jid))
+            }
         }
     }
 
