@@ -307,6 +307,8 @@ export type BuildReceiptNodeInput =
           readonly isStatus?: boolean
           /** Authored by another device of this account: the receipt is `type="sender"`. */
           readonly fromOwnDevice?: boolean
+          /** `recipient` of a sender receipt in 1:1; defaults to the one on the message. */
+          readonly recipient?: string
       }
     | {
           readonly kind: 'retry_custom'
@@ -369,8 +371,9 @@ export function buildReceiptNode(input: BuildReceiptNodeInput): BinaryNode {
         } else if (input.fromOwnDevice) {
             attrs.type = WA_MESSAGE_TYPES.RECEIPT_TYPE_SENDER
             // A group names the author in `participant`; a 1:1 names the chat in `recipient`.
-            if (input.node.attrs.recipient && !isGroupOrBroadcastJid(input.to)) {
-                attrs.recipient = input.node.attrs.recipient
+            const recipient = input.recipient ?? input.node.attrs.recipient
+            if (recipient && !isGroupOrBroadcastJid(input.to)) {
+                attrs.recipient = recipient
             }
         }
         if (input.isStatus) {

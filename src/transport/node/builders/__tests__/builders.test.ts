@@ -1381,6 +1381,19 @@ test('delivery receipt of a message from another own device is a sender receipt'
         }
     )
 
+    // A recipient given by the caller replaces the one on the message.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: '551100000000@s.whatsapp.net' } },
+            id: 'm2b',
+            to: ownHosted,
+            fromOwnDevice: true,
+            recipient: chat
+        }),
+        { tag: 'receipt', attrs: { id: 'm2b', to: ownHosted, type: 'sender', recipient: chat } }
+    )
+
     // A stanza with no recipient attr leaves the attr out instead of inventing one.
     assert.deepEqual(
         buildReceiptNode({

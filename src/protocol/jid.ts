@@ -330,6 +330,70 @@ export function canonicalizeOwnAccountJid(
         : `${meLidUser}:${address.device}@${WA_DEFAULTS.LID_SERVER}`
 }
 
+/** The addressing mode of a jid: phone number (`@s.whatsapp.net`, `@hosted`), LID, or neither. */
+function addressingModeOf(jid: string): 'pn' | 'lid' | null {
+    try {
+        const server = parseSignalAddressFromJid(jid).server
+        if (server === WA_DEFAULTS.HOST_DOMAIN || server === WA_DEFAULTS.HOSTED_SERVER) return 'pn'
+        if (server === WA_DEFAULTS.LID_SERVER || server === WA_DEFAULTS.HOSTED_LID_SERVER) {
+            return 'lid'
+        }
+    } catch {
+        // an unparseable jid has no mode and is left as it is
+    }
+    return null
+}
+
+/**
+ * Addressing of the `to` and `recipient` of a `type="sender"` receipt, as WhatsApp Web
+ * writes them: the account's own phone number becomes its LID when that is known, and so
+ * does the peer's when the caller has the mapping (`recipientLid`). When the two ends then
+ * sit in different addressing modes (one phone number, one LID) the receipt keeps the
+ * addressing the message came with. `to` is the author device, an own one.
+ */
+export function resolveSelfLidReceiptJids(input: {
+    readonly to: string
+    readonly recipient?: string
+    readonly meJid: string | null | undefined
+    readonly meLid: string | null | undefined
+    /** The LID user jid of `recipient` when `recipient` is a phone number whose LID is known. */
+    readonly recipientLid?: string | null
+}): { readonly to: string; readonly recipient: string | undefined } {
+    const original = { to: input.to, recipient: input.recipient }
+    const to = canonicalizeOwnAccountJid(input.to, input.meJid, input.meLid)
+    const recipient = input.recipient
+        ? resolveSelfLidReceiptRecipient(input.recipient, input)
+        : input.recipient
+    if (recipient === undefined) {
+        return { to, recipient }
+    }
+    const toMode = addressingModeOf(to)
+    const recipientMode = addressingModeOf(recipient)
+    return toMode !== null && recipientMode !== null && toMode !== recipientMode
+        ? original
+        : { to, recipient }
+}
+
+function resolveSelfLidReceiptRecipient(
+    recipient: string,
+    input: {
+        readonly to: string
+        readonly meJid: string | null | undefined
+        readonly meLid: string | null | undefined
+        readonly recipientLid?: string | null
+    }
+): string {
+    if (addressingModeOf(recipient) !== 'pn') return recipient
+    if (input.meJid && isOwnAccountJid(recipient, input.meJid, null)) {
+        return input.meLid ? toUserJid(input.meLid) : recipient
+    }
+    const isRegularPn = parseSignalAddressFromJid(recipient).server === WA_DEFAULTS.HOST_DOMAIN
+    if (isRegularPn && isOwnAccountJid(input.to, input.meJid, input.meLid)) {
+        return input.recipientLid ?? recipient
+    }
+    return recipient
+}
+
 /**
  * Returns the JID in its full device form. JIDs with `device === 0` lose the
  * device segment (`user@server`); all others keep `user:device@server`.

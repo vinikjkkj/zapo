@@ -1070,10 +1070,14 @@ const OWN_LID = '133300000000000@lid'
 const PEER_LID = '144400000000000@lid'
 const PEER_PN = '5511888888888@s.whatsapp.net'
 
-async function receiptFor(node: BinaryNode): Promise<BinaryNode> {
+async function receiptFor(
+    node: BinaryNode,
+    resolvePeerLidUserJid?: (pnUserJid: string) => Promise<string | null>
+): Promise<BinaryNode> {
     const sentNodes: BinaryNode[] = []
     await handleIncomingMessageAck(node, {
         ...createDecryptingOptions([], { getMeJid: () => OWN_PN, getMeLid: () => OWN_LID }),
+        resolvePeerLidUserJid,
         sendNode: async (sent) => {
             sentNodes.push(sent)
         },
@@ -1111,16 +1115,68 @@ test('1:1 message from my hosted device gets a sender receipt to that device wit
     })
 })
 
-test('1:1 message from my phone in pn addressing gets a sender receipt', async () => {
+test('1:1 message from my phone in pn addressing gets a sender receipt in lid addressing when the peer lid is known', async () => {
+    const asked: string[] = []
     const receipt = await receiptFor(
-        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_PN })
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_PN }),
+        async (pnUserJid) => {
+            asked.push(pnUserJid)
+            return PEER_LID
+        }
+    )
+
+    assert.deepEqual(asked, [PEER_PN])
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '133300000000000:12@lid',
+        type: 'sender',
+        recipient: PEER_LID
+    })
+})
+
+test('1:1 message from my phone in pn addressing keeps the pn receipt when the peer lid is unknown', async () => {
+    for (const resolve of [
+        undefined,
+        async () => null,
+        async () => Promise.reject(new Error('x'))
+    ]) {
+        const receipt = await receiptFor(
+            encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_PN }),
+            resolve
+        )
+
+        assert.deepEqual(receipt.attrs, {
+            id: 'msg-rcpt',
+            to: '5511999999999:12@s.whatsapp.net',
+            type: 'sender',
+            recipient: PEER_PN
+        })
+    }
+})
+
+test('a sender receipt to my own phone number chat names my lid', async () => {
+    const receipt = await receiptFor(
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: OWN_PN })
     )
 
     assert.deepEqual(receipt.attrs, {
         id: 'msg-rcpt',
-        to: '5511999999999:12@s.whatsapp.net',
+        to: '133300000000000:12@lid',
         type: 'sender',
-        recipient: PEER_PN
+        recipient: OWN_LID
+    })
+})
+
+test('a sender receipt for a message addressed in lid keeps both ends in lid', async () => {
+    const receipt = await receiptFor(
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_LID })
+    )
+
+    assert.deepEqual(receipt.attrs, {
+        id: 'msg-rcpt',
+        to: '133300000000000:12@lid',
+        type: 'sender',
+        recipient: PEER_LID
     })
 })
 
@@ -1144,7 +1200,7 @@ test('peer category message from my device keeps the peer receipt', async () => 
 
     assert.deepEqual(receipt.attrs, {
         id: 'msg-rcpt',
-        to: '5511999999999:12@s.whatsapp.net',
+        to: '133300000000000:12@lid',
         type: 'peer_msg'
     })
 })

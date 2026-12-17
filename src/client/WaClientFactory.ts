@@ -114,6 +114,7 @@ import {
     WA_PRIVACY_TOKEN_NOTIFICATION_TYPE
 } from '@protocol/constants'
 import {
+    isLidJid,
     isNewsletterJid,
     isOwnAccountJid,
     parseSignalAddressFromJid,
@@ -1099,6 +1100,13 @@ export function buildWaClientDependencies(input: {
         sendNode: runtime.sendNode,
         getMeJid: () => getCurrentCredentials()?.meJid,
         getMeLid: () => getCurrentCredentials()?.meLid,
+        resolvePeerLidUserJid: async (pnUserJid) => {
+            const snapshot = await sessionStore.deviceList.findByAnyUserJid(pnUserJid)
+            const lidUserJid = [snapshot?.userJid, snapshot?.altUserJid].find(
+                (candidate) => candidate !== undefined && isLidJid(candidate)
+            )
+            return lidUserJid ?? null
+        },
         signalProtocol,
         senderKeyManager,
         onDecryptFailure: (context: WaRetryDecryptFailureContext, error: unknown) =>

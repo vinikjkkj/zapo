@@ -39,6 +39,7 @@ import {
     normalizeRecipientJid,
     parsePhoneJid,
     parseSignalAddressFromJid,
+    resolveSelfLidReceiptJids,
     splitJid,
     toUserJid
 } from '@protocol/jid'
@@ -84,6 +85,83 @@ test('canonicalizeOwnAccountJid maps own PN device JIDs to LID', () => {
     assert.equal(
         canonicalizeOwnAccountJid('5512988950329@s.whatsapp.net', meJid, null),
         '5512988950329@s.whatsapp.net'
+    )
+})
+
+test('resolveSelfLidReceiptJids moves the own phone number to the lid and the peer with it when known', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const peerLid = '999988887777666@lid'
+
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:12@s.whatsapp.net',
+            recipient: peerPn,
+            meJid,
+            meLid,
+            recipientLid: peerLid
+        }),
+        { to: '111122223333444:12@lid', recipient: peerLid }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:99@hosted',
+            recipient: peerPn,
+            meJid,
+            meLid,
+            recipientLid: peerLid
+        }),
+        { to: '111122223333444:99@hosted.lid', recipient: peerLid }
+    )
+})
+
+test('resolveSelfLidReceiptJids keeps the addressing the message came with when the two ends would differ', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const phone = '5511900001111:12@s.whatsapp.net'
+
+    assert.deepEqual(resolveSelfLidReceiptJids({ to: phone, recipient: peerPn, meJid, meLid }), {
+        to: phone,
+        recipient: peerPn
+    })
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '111122223333444:3@lid',
+            recipient: peerPn,
+            meJid,
+            meLid
+        }),
+        { to: '111122223333444:3@lid', recipient: peerPn }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: phone,
+            recipient: '999988887777666@lid',
+            meJid,
+            meLid: null
+        }),
+        { to: phone, recipient: '999988887777666@lid' }
+    )
+})
+
+test('resolveSelfLidReceiptJids rewrites the own phone number as the recipient and tolerates no recipient', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:12@s.whatsapp.net',
+            recipient: '5511900001111@s.whatsapp.net',
+            meJid,
+            meLid
+        }),
+        { to: '111122223333444:12@lid', recipient: '111122223333444@lid' }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({ to: '5511900001111:12@s.whatsapp.net', meJid, meLid }),
+        { to: '111122223333444:12@lid', recipient: undefined }
     )
 })
 
