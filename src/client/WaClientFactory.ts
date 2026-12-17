@@ -917,8 +917,6 @@ export function buildWaClientDependencies(input: {
         },
         isMobilePrimary,
         isHostedPrimary,
-        isCoexSenderIntentEnabled: () =>
-            abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
         pqPolicy
     })

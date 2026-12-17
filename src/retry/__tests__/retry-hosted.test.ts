@@ -25,7 +25,7 @@ interface SentEncrypted {
     readonly metaNode?: BinaryNode
 }
 
-function createService(options: { readonly hostedPrimary: boolean; readonly coexAb?: boolean }) {
+function createService(options: { readonly hostedPrimary: boolean }) {
     const sentEncrypted: SentEncrypted[] = []
     const sentNodes: BinaryNode[] = []
     const encryptedPlaintexts: Uint8Array[] = []
@@ -49,22 +49,23 @@ function createService(options: { readonly hostedPrimary: boolean; readonly coex
             ({ meJid: '5511000000000:0@s.whatsapp.net', meLid: '6116570308000:0@lid' }) as never,
         sessionResolver: SESSION_RESOLVER,
         resolveUserIcdc: async () => ({ keyHash: new Uint8Array(8).fill(1), timestamp: 1_000 }),
-        isHostedPrimary: () => options.hostedPrimary,
-        isCoexSenderIntentEnabled: () => options.coexAb === true
+        isHostedPrimary: () => options.hostedPrimary
     })
     return { service, sentEncrypted, sentNodes, encryptedPlaintexts }
 }
 
 async function outboundFor(
     to: string,
-    message: Proto.IMessage
+    message: Proto.IMessage,
+    options: { readonly senderIntentHosted?: boolean } = {}
 ): Promise<WaRetryOutboundMessageRecord> {
     const now = Date.now()
     const payload = {
         mode: 'plaintext' as const,
         to,
         type: 'text',
-        plaintext: await writeRandomPadMax16(proto.Message.encode(message).finish())
+        plaintext: await writeRandomPadMax16(proto.Message.encode(message).finish()),
+        ...(options.senderIntentHosted ? { senderIntentHosted: true } : {})
     }
     return {
         messageId: 'm1',
@@ -86,7 +87,7 @@ test('a hosted primary resends a 1:1 message to a peer device tagged sender_inte
     const { service, sentEncrypted, encryptedPlaintexts } = createService({ hostedPrimary: true })
 
     const result = await service.resendOutboundMessage(
-        await outboundFor(PEER_USER, TEXT),
+        await outboundFor(PEER_USER, TEXT, { senderIntentHosted: true }),
         PEER_DEVICE,
         1
     )
@@ -97,6 +98,20 @@ test('a hosted primary resends a 1:1 message to a peer device tagged sender_inte
     assert.equal(
         resent.messageContextInfo?.deviceListMetadata?.senderAccountType,
         proto.ADVEncryptionType.HOSTED
+    )
+})
+
+test('a resend repeats the decision of the original send: no mark when the send had none', async () => {
+    const { service, sentEncrypted, encryptedPlaintexts } = createService({ hostedPrimary: true })
+
+    await service.resendOutboundMessage(await outboundFor(PEER_USER, TEXT), PEER_DEVICE, 1)
+
+    assert.equal(sentEncrypted[0].metaNode, undefined)
+    const resent = proto.Message.decode(unpadPkcs7(encryptedPlaintexts[0]))
+    assert.equal(
+        resent.messageContextInfo?.deviceListMetadata?.senderAccountType,
+        proto.ADVEncryptionType.HOSTED,
+        'the account type of the message is a separate matter'
     )
 })
 
@@ -154,28 +169,28 @@ test('a hosted primary does not resend a live location to its own hosted device'
     assert.equal(sentEncrypted.length, 0)
 })
 
-test('a live location resend to a peer device carries sender_intent only while the coex AB is on', async () => {
-    const off = createService({ hostedPrimary: true })
+test('a live location resend to a peer device carries sender_intent only when the original send did', async () => {
+    const unmarked = createService({ hostedPrimary: true })
     assert.equal(
-        await off.service.resendOutboundMessage(
+        await unmarked.service.resendOutboundMessage(
             await outboundFor(PEER_USER, LIVE_LOCATION),
             PEER_DEVICE,
             1
         ),
         'resent'
     )
-    assert.equal(off.sentEncrypted[0].metaNode, undefined)
+    assert.equal(unmarked.sentEncrypted[0].metaNode, undefined)
 
-    const on = createService({ hostedPrimary: true, coexAb: true })
+    const marked = createService({ hostedPrimary: true })
     assert.equal(
-        await on.service.resendOutboundMessage(
-            await outboundFor(PEER_USER, LIVE_LOCATION),
+        await marked.service.resendOutboundMessage(
+            await outboundFor(PEER_USER, LIVE_LOCATION, { senderIntentHosted: true }),
             PEER_DEVICE,
             1
         ),
         'resent'
     )
-    assert.deepEqual(on.sentEncrypted[0].metaNode?.attrs, { sender_intent: 'hosted' })
+    assert.deepEqual(marked.sentEncrypted[0].metaNode?.attrs, { sender_intent: 'hosted' })
 })
 
 test('a session that is not a hosted primary resends a group message to a hosted device unchanged', async () => {
@@ -193,8 +208,7 @@ test('a session that is not a hosted primary resends a group message to a hosted
 
 test('a session that is not a hosted primary adds no sender_intent for a peer device', async () => {
     const { service, sentEncrypted, encryptedPlaintexts } = createService({
-        hostedPrimary: false,
-        coexAb: true
+        hostedPrimary: false
     })
 
     await service.resendOutboundMessage(await outboundFor(PEER_USER, TEXT), PEER_DEVICE, 1)

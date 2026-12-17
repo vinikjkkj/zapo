@@ -7,6 +7,7 @@ import { createNoopLogger } from '@infra/log/types'
 import { unpadPkcs7 } from '@message/encode/padding'
 import { proto, type Proto } from '@proto'
 import { parseSignalAddressFromJid } from '@protocol/jid'
+import type { WaRetryReplayPayload } from '@retry/types'
 import { WaChatMetadataMemoryStore } from '@store/memory/chat-metadata.store'
 import { WaGroupMetadataMemoryStore } from '@store/memory/group-metadata.store'
 import type { BinaryNode } from '@transport/types'
@@ -31,6 +32,8 @@ interface Harness {
         readonly liveLocation: boolean | undefined
     }[]
     readonly plaintextsByJid: Map<string, Uint8Array>
+    /** Replay payloads the send handed to the retry tracker. */
+    readonly replayPayloads: WaRetryReplayPayload[]
 }
 
 function createHarness(options: {
@@ -47,6 +50,7 @@ function createHarness(options: {
     let eligible: readonly string[] | undefined
     const fanoutCalls: { liveLocation: boolean | undefined }[] = []
     const plaintextsByJid = new Map<string, Uint8Array>()
+    const replayPayloads: WaRetryReplayPayload[] = []
     const groupMetadataCache = createGroupMetadataCache({
         groupMetadataStore: new WaGroupMetadataMemoryStore(60_000),
         queryGroupMetadata: async () => ({ participants: [] }),
@@ -71,10 +75,14 @@ function createHarness(options: {
         } as never,
         retryTracker: {
             track: async (
-                hint: { readonly eligibleRequesterDeviceJids?: readonly string[] },
+                hint: {
+                    readonly eligibleRequesterDeviceJids?: readonly string[]
+                    readonly replayPayload: WaRetryReplayPayload
+                },
                 publish: () => unknown
             ) => {
                 eligible = hint.eligibleRequesterDeviceJids
+                replayPayloads.push(hint.replayPayload)
                 return publish()
             }
         } as never,
@@ -145,11 +153,15 @@ function createHarness(options: {
         isCoexSenderIntentEnabled: () => options.coexAb === true,
         serverClock: { nowMs: () => Date.now(), nowSeconds: () => Math.floor(Date.now() / 1000) }
     })
-    return { coordinator, nodes, signalSends, fanoutCalls, plaintextsByJid }
+    return { coordinator, nodes, signalSends, fanoutCalls, plaintextsByJid, replayPayloads }
 }
 
 function metaNodes(node: BinaryNode): BinaryNode[] {
     return Array.isArray(node.content) ? node.content.filter((child) => child.tag === 'meta') : []
+}
+
+function senderIntentOf(payload: WaRetryReplayPayload): boolean {
+    return payload.mode === 'plaintext' && payload.senderIntentHosted === true
 }
 
 function recipientMessage(harness: Harness): Proto.IMessage {
@@ -170,6 +182,7 @@ test('hosted primary tags a 1:1 send that reaches its hosted device with sender_
     assert.equal(metas.length, 1)
     assert.deepEqual(metas[0].attrs, { sender_intent: 'hosted' })
     assert.deepEqual(harness.fanoutCalls, [{ liveLocation: false }])
+    assert.deepEqual(harness.replayPayloads.map(senderIntentOf), [true], 'the retry record says it')
 })
 
 test('hosted primary stamps senderAccountType=HOSTED and leaves receiverAccountType unset', async () => {
@@ -199,6 +212,7 @@ test('a session that is not a hosted primary sends no sender_intent and no accou
         undefined
     )
     assert.deepEqual(harness.fanoutCalls, [{ liveLocation: false }])
+    assert.deepEqual(harness.replayPayloads.map(senderIntentOf), [false])
 })
 
 test('hosted primary sends no sender_intent when no hosted device is in the fanout and the AB is off', async () => {
@@ -209,6 +223,7 @@ test('hosted primary sends no sender_intent when no hosted device is in the fano
     await harness.coordinator.sendMessage(PEER_JID, { text: 'oi' } as never, {})
 
     assert.equal(metaNodes(harness.nodes[0]).length, 0)
+    assert.deepEqual(harness.replayPayloads.map(senderIntentOf), [false])
 })
 
 test('hosted primary tags a 1:1 send without a hosted target when the coex AB is on', async () => {
@@ -223,6 +238,7 @@ test('hosted primary tags a 1:1 send without a hosted target when the coex AB is
         metaNodes(harness.nodes[0]).map((meta) => meta.attrs),
         [{ sender_intent: 'hosted' }]
     )
+    assert.deepEqual(harness.replayPayloads.map(senderIntentOf), [true])
 })
 
 test('hosted primary also tags a send that only reaches the peer hosted device', async () => {

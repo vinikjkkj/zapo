@@ -8,6 +8,10 @@ const RETRY_PAYLOAD_MODE = Object.freeze({
     encrypted: 2,
     opaque_node: 3
 } as const)
+/** Optional trailing byte of a plaintext payload; a payload with no flag set omits it. */
+const RETRY_PLAINTEXT_FLAG = Object.freeze({
+    senderIntentHosted: 1
+} as const)
 const RETRY_PAYLOAD_ENC_TYPE = Object.freeze({
     msg: 1,
     pkmsg: 2,
@@ -34,6 +38,9 @@ export function encodeRetryReplayPayload(payload: WaRetryReplayPayload): Uint8Ar
         pushStringField(chunks, payload.to, 'to')
         pushStringField(chunks, payload.type, 'type')
         pushBytesField(chunks, payload.plaintext, 'plaintext')
+        if (payload.senderIntentHosted) {
+            chunks.push(Uint8Array.of(RETRY_PLAINTEXT_FLAG.senderIntentHosted))
+        }
         return concatBytes(chunks)
     }
     if (payload.mode === 'encrypted') {
@@ -187,12 +194,19 @@ function decodeCompactRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
         ;[to, offset] = readString(raw, offset, 'to')
         ;[type, offset] = readString(raw, offset, 'type')
         ;[plaintext, offset] = readBytes(raw, offset, 'plaintext')
+        let flags = 0
+        if (offset < raw.byteLength) {
+            ;[flags, offset] = readUint8(raw, offset, 'flags')
+        }
         assertNoTrailingData(raw, offset)
         return {
             mode: 'plaintext',
             to,
             type,
-            plaintext
+            plaintext,
+            ...((flags & RETRY_PLAINTEXT_FLAG.senderIntentHosted) !== 0
+                ? { senderIntentHosted: true }
+                : {})
         }
     }
     if (mode === RETRY_PAYLOAD_MODE.encrypted) {

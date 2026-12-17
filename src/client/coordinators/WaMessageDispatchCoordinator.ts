@@ -1953,7 +1953,8 @@ export class WaMessageDispatchCoordinator {
             }
         }
         let customNodes: BinaryNode[] = envelope.customNodes ? [...envelope.customNodes] : []
-        if (this.shouldTagHostedSenderIntent(liveTargets)) {
+        const senderIntentHosted = this.shouldTagHostedSenderIntent(liveTargets)
+        if (senderIntentHosted) {
             customNodes = mergeMetaNodeAttrs(customNodes, { sender_intent: 'hosted' })
         }
         if (reportingArtifacts?.node) customNodes.push(reportingArtifacts.node)
@@ -1976,7 +1977,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: recipientJid,
             type,
-            plaintext
+            plaintext,
+            ...(senderIntentHosted ? { senderIntentHosted: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {

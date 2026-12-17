@@ -87,6 +87,29 @@ test('retry replay payload codec round-trips supported modes', () => {
     )
 })
 
+test('retry replay payload codec keeps the sender intent flag and the layout of an unflagged payload', () => {
+    const unflagged = {
+        mode: 'plaintext' as const,
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    }
+    const flagged = { ...unflagged, senderIntentHosted: true }
+
+    const unflaggedBytes = encodeRetryReplayPayload(unflagged)
+    const flaggedBytes = encodeRetryReplayPayload(flagged)
+
+    assert.deepEqual(decodeRetryReplayPayload(flaggedBytes), flagged)
+    assert.deepEqual(decodeRetryReplayPayload(unflaggedBytes), unflagged)
+    assert.equal('senderIntentHosted' in decodeRetryReplayPayload(unflaggedBytes), false)
+    assert.deepEqual(
+        [...flaggedBytes.subarray(0, unflaggedBytes.length)],
+        [...unflaggedBytes],
+        'a payload saved before the flag existed decodes as before'
+    )
+    assert.equal(flaggedBytes.length, unflaggedBytes.length + 1)
+})
+
 test('retry replay payload rejects legacy json format', () => {
     const legacyEncoded = TEXT_ENCODER.encode(
         JSON.stringify({

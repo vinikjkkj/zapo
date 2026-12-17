@@ -94,8 +94,6 @@ interface WaRetryCoordinatorOptions {
     readonly isMobilePrimary?: () => boolean
     /** `true` when this session is a mobile primary whose account is flagged hosted. */
     readonly isHostedPrimary?: () => boolean
-    /** Server-synced `backfill_supports_coex_companion` AB prop, read by the retry replay. */
-    readonly isCoexSenderIntentEnabled?: () => boolean
     /**
      * Resolves the trusted-contact (privacy) token node for a recipient user
      * jid: retry resends must carry the same `<tctoken>` the original send did,
@@ -231,7 +229,6 @@ export class WaRetryCoordinator {
             getCurrentCredentials: options.getCurrentCredentials,
             isMobilePrimary: options.isMobilePrimary,
             isHostedPrimary: options.isHostedPrimary,
-            isCoexSenderIntentEnabled: options.isCoexSenderIntentEnabled,
             resolveUserIcdc: options.resolveUserIcdc,
             resolvePrivacyTokenNode: options.resolvePrivacyTokenNode,
             sessionStore: options.sessionStore,

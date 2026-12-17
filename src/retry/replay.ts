@@ -45,12 +45,6 @@ export interface WaRetryReplayServiceOptions {
     readonly isMobilePrimary?: () => boolean
     /** `true` when this session is a mobile primary whose account is flagged hosted. */
     readonly isHostedPrimary?: () => boolean
-    /**
-     * Server-synced `backfill_supports_coex_companion` AB prop: while on, a
-     * resend of a 1:1 message from a hosted primary always carries
-     * `sender_intent="hosted"`.
-     */
-    readonly isCoexSenderIntentEnabled?: () => boolean
     readonly resolveUserIcdc?: (userJid: string) => Promise<IcdcMeta | null>
     /**
      * Resolves the trusted-contact (privacy) token node for a recipient user
@@ -178,10 +172,9 @@ export class WaRetryReplayService {
         )
         const deviceIdentity =
             encrypted.type === 'pkmsg' ? this.resolveSignedDeviceIdentity('direct') : undefined
+        // The resend repeats what the original send decided: it marked the message or it did not.
         const tagHostedIntent =
-            isHostedDeviceJid(requesterJid) ||
-            (hostedPrimary &&
-                (this.options.isCoexSenderIntentEnabled?.() === true || !liveLocation))
+            isHostedDeviceJid(requesterJid) || payload.senderIntentHosted === true
         const metaNode = tagHostedIntent ? buildMetaNode({ sender_intent: 'hosted' }) : undefined
         const privacyTokenNode = requesterIsSelf
             ? undefined
