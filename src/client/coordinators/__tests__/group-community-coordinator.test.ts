@@ -735,7 +735,8 @@ test('queryGroupMetadata and queryAllGroups store the creator and participant ha
             id: '120363000000000000',
             subject: 'g',
             creator: '1@lid',
-            creator_username: '@owner'
+            creator_username: '@owner',
+            creator_pn: '5511@s.whatsapp.net'
         },
         content: [
             { tag: 'participant', attrs: { jid: '2@lid', username: 'bob' } },
@@ -765,7 +766,7 @@ test('queryGroupMetadata and queryAllGroups store the creator and participant ha
     await coordinator.queryAllGroups()
 
     const expected = [
-        { jid: '1@lid', username: 'owner' },
+        { jid: '1@lid', username: 'owner', phoneNumber: '5511@s.whatsapp.net' },
         { jid: '2@lid', username: 'bob' },
         { jid: '3@lid', username: 'carol', phoneNumber: '5533@s.whatsapp.net' },
         { jid: '6@lid', username: 'dave', phoneNumber: '5566@s.whatsapp.net' }

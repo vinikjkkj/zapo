@@ -562,6 +562,7 @@ class WaClientImpl extends EventEmitter {
     public async disconnect(): Promise<void> {
         this.deps.privacyCoordinator.stopAccountSyncRefresh()
         await this.pauseIncomingEventsAndWaitDrain()
+        await this.deps.contactUsernames.drain(this.options.writeBehind?.flushTimeoutMs ?? 5_000)
         const writeBehindFlush = await this.writeBehind.flush(
             this.options.writeBehind?.flushTimeoutMs
         )
@@ -721,6 +722,7 @@ class WaClientImpl extends EventEmitter {
 
     private async clearStoredState(): Promise<void> {
         await this.pauseIncomingEventsAndWaitDrain()
+        await this.deps.contactUsernames.drain(this.options.writeBehind?.flushTimeoutMs ?? 5_000)
         const writeBehindDestroy = await this.writeBehind.destroy(
             this.options.writeBehind?.flushTimeoutMs
         )

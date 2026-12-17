@@ -1369,23 +1369,29 @@ test('profile coordinator resolves a username handle to its lid', async () => {
         pnJid: '5511999999999@s.whatsapp.net'
     })
     assert.deepEqual(calls[0].contextData, { username: 'joao', withKey: true })
-    assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
+    assert.deepEqual(stored, [
+        { jid: '88880000@lid', username: 'joao', phoneNumber: '5511999999999@s.whatsapp.net' }
+    ])
 })
 
 test('profile coordinator stores the searched handle when the reply leaves it out', async () => {
-    const stored: unknown[] = []
-    await createResolveUsernameCoordinator(
-        createUsyncListResult([
-            {
-                tag: 'user',
-                attrs: { jid: '88880000@lid' },
-                content: [{ tag: 'contact', attrs: { type: 'in' } }]
-            }
-        ]),
-        [],
-        stored
-    ).resolveUsername({ username: '@joao' })
-    assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
+    const attrsList: Array<Record<string, string>> = [{ type: 'in' }, { type: 'in', username: '@' }]
+    for (const contactAttrs of attrsList) {
+        const stored: unknown[] = []
+        const result = await createResolveUsernameCoordinator(
+            createUsyncListResult([
+                {
+                    tag: 'user',
+                    attrs: { jid: '88880000@lid' },
+                    content: [{ tag: 'contact', attrs: contactAttrs }]
+                }
+            ]),
+            [],
+            stored
+        ).resolveUsername({ username: '@joao' })
+        assert.equal(result.status === 'found' ? result.username : undefined, null)
+        assert.deepEqual(stored, [{ jid: '88880000@lid', username: 'joao' }])
+    }
 })
 
 test('profile coordinator reports key-required and unreachable username lookups', async () => {

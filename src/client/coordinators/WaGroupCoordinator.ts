@@ -261,7 +261,12 @@ function collectGroupUsernames(metadata: WaGroupMetadata): WaContactUsernameUpda
     const updates: WaContactUsernameUpdate[] = []
     const ownerUsername = metadata.ownerUsername ? normalizeUsername(metadata.ownerUsername) : ''
     if (metadata.owner && ownerUsername) {
-        updates.push({ jid: metadata.owner, username: ownerUsername })
+        const phoneNumber = isLidJid(metadata.owner) ? metadata.ownerPhoneNumber : undefined
+        updates.push({
+            jid: metadata.owner,
+            username: ownerUsername,
+            ...(phoneNumber ? { phoneNumber } : {})
+        })
     }
     for (const participant of metadata.participants) {
         const username = participant.username ? normalizeUsername(participant.username) : ''

@@ -74,9 +74,11 @@ import {
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import {
-    applyContactUsernames,
     collectMexUsernameUpdates,
-    type WaContactUsernameUpdate
+    createContactUsernameWriter,
+    type WaContactFlushResult,
+    type WaContactUsernameUpdate,
+    type WaContactUsernameWriter
 } from '@client/persistence/username'
 import type {
     WaClientEventMap,
@@ -191,7 +193,7 @@ interface WaClientBuildRuntime {
      */
     readonly persistContact: (record: WaContactUpsert) => void
     /** Waits for the queued contact writes to reach the contact store. */
-    readonly flushContacts?: () => Promise<unknown>
+    readonly flushContacts?: () => Promise<WaContactFlushResult>
 }
 
 /**
@@ -200,6 +202,8 @@ interface WaClientBuildRuntime {
  * coordinators may appear in minor releases.
  */
 export interface WaClientDependencies {
+    /** Applies contact username changes in order; drained before write-behind shuts down. */
+    readonly contactUsernames: WaContactUsernameWriter
     readonly nodeTransport: WaNodeTransport
     readonly nodeOrchestrator: WaNodeOrchestrator
     readonly keepAlive: WaKeepAlive
@@ -680,29 +684,13 @@ export function buildWaClientDependencies(input: {
     const isMobilePrimary = (): boolean =>
         options.mobileTransport !== undefined || Boolean(getCurrentCredentials()?.deviceInfo)
 
-    // Applied one batch at a time, in arrival order: a batch can wait on a
-    // store read, and a later one must not overtake it.
-    let contactUsernamesChain: Promise<void> = Promise.resolve()
-    const storeContactUsernames = (updates: readonly WaContactUsernameUpdate[]): void => {
-        if (updates.length === 0) return
-        contactUsernamesChain = contactUsernamesChain
-            .then(() =>
-                applyContactUsernames(
-                    {
-                        contactStore: sessionStore.contacts,
-                        persistContact: runtime.persistContact,
-                        flushContacts: runtime.flushContacts
-                    },
-                    updates
-                )
-            )
-            .catch((error) => {
-                logger.warn('failed to store contact usernames', {
-                    count: updates.length,
-                    message: toError(error).message
-                })
-            })
-    }
+    const contactUsernames = createContactUsernameWriter({
+        contactStore: sessionStore.contacts,
+        persistContact: runtime.persistContact,
+        flushContacts: runtime.flushContacts,
+        logger
+    })
+    const storeContactUsernames = contactUsernames.write
 
     const groupCoordinator = createGroupCoordinator({
         queryWithContext: runtime.queryWithContext,
@@ -1634,6 +1622,7 @@ export function buildWaClientDependencies(input: {
         abPropsCoordinator,
         peerDataOperation,
         mobileCoordinator,
-        isMobilePrimary
+        isMobilePrimary,
+        contactUsernames
     }
 }

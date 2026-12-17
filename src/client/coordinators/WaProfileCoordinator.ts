@@ -473,7 +473,7 @@ function parseUsernameLookup(result: BinaryNode): WaUsernameLookupResult {
         return { status: 'not-found' }
     }
     const rawUsername = contactNode?.attrs.username
-    const username = rawUsername !== undefined ? normalizeUsername(rawUsername) : null
+    const username = rawUsername !== undefined ? normalizeUsername(rawUsername) || null : null
     if (contactNode?.attrs.type === 'out') return { status: 'not-found' }
 
     const jid = userNode.attrs.jid as string | undefined
@@ -772,7 +772,11 @@ export function createProfileCoordinator(
                 // The server resolved the searched handle to this account, so it
                 // stands in when the reply leaves the contact's `username` out.
                 storeContactUsernames?.([
-                    { jid: lookup.jid, username: lookup.username || parsed.username }
+                    {
+                        jid: lookup.jid,
+                        username: lookup.username ?? parsed.username,
+                        ...(lookup.pnJid ? { phoneNumber: lookup.pnJid } : {})
+                    }
                 ])
             }
             return lookup

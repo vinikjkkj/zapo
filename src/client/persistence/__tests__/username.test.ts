@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { applyContactUsernames, collectMexUsernameUpdates } from '@client/persistence/username'
+import {
+    applyContactUsernames,
+    collectMexUsernameUpdates,
+    createContactUsernameWriter,
+    type WaContactUsernameUpdate
+} from '@client/persistence/username'
 import type { WaMexNotificationEvent } from '@client/types'
+import { createNoopLogger } from '@infra/log/types'
 import type { WaContactUpsert, WaStoredContactRecord } from '@store/contracts/contact.store'
 import { WaContactMemoryStore } from '@store/memory/contact.store'
 
@@ -24,6 +30,7 @@ async function applyTo(
             persistContact: (record) => writes.push(record),
             flushContacts: async () => {
                 writes.flushes += 1
+                return { remaining: 0 }
             }
         },
         updates
@@ -50,40 +57,175 @@ test('applyContactUsernames sets a handle on a lid without reading the store', a
     assert.equal(writes.flushes, 0)
 })
 
-test('applyContactUsernames flushes queued contact writes once before reading', async () => {
+/**
+ * A contact store behind a write-behind queue: writes wait in `queued` until a
+ * flush, and a stalled queue keeps them there.
+ */
+function queuedStore() {
     const contactStore = new WaContactMemoryStore()
-    const queued: WaContactUpsert[] = []
-    const writes: WaContactUpsert[] = []
+    const state = { queued: [] as WaContactUpsert[], stalled: false, flushes: 0 }
+    return {
+        contactStore,
+        state,
+        options: {
+            contactStore,
+            persistContact: (record: WaContactUpsert) => {
+                state.queued.push(record)
+            },
+            flushContacts: async () => {
+                state.flushes += 1
+                if (state.stalled) return { remaining: state.queued.length }
+                await contactStore.upsertBatch(state.queued.splice(0))
+                return { remaining: 0 }
+            }
+        }
+    }
+}
+
+test('applyContactUsernames reads after the queued writes, its own included', async () => {
+    const { contactStore, state, options } = queuedStore()
     // A handle still in the write-behind queue: the store only sees it after a flush.
-    queued.push({
+    state.queued.push({
         jid: '1@lid',
         phoneNumber: '5511@s.whatsapp.net',
         username: 'a',
         lastUpdatedMs: 1
     })
-    let flushes = 0
-    await applyContactUsernames(
-        {
-            contactStore,
-            persistContact: (record) => writes.push(record),
-            flushContacts: async () => {
-                flushes += 1
-                await contactStore.upsertBatch(queued.splice(0))
-            }
-        },
-        [
-            { jid: '1@lid', username: null },
-            { jid: '5511@s.whatsapp.net', username: 'b' }
-        ]
-    )
-    assert.equal(flushes, 1)
+    const deferred = await applyContactUsernames(options, [
+        { jid: '5511@s.whatsapp.net', username: 'b' },
+        { jid: '1@lid', username: null }
+    ])
+    assert.deepEqual(deferred, [])
+    assert.equal(state.flushes, 2)
     assert.deepEqual(
-        writes.map((record) => [record.jid, record.username]),
-        [
-            ['1@lid', null],
-            ['1@lid', 'b']
-        ]
+        state.queued.map((record) => [record.jid, record.username]),
+        [['1@lid', null]]
     )
+    await options.flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
+})
+
+test('applyContactUsernames defers a delete while the contact queue is stalled', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    let reads = 0
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    contactStore.getByJid = async (jid) => {
+        reads += 1
+        return getByJid(jid)
+    }
+    const deferred = await applyContactUsernames(options, [{ jid: '1@lid', username: null }])
+    assert.deepEqual(deferred, [{ jid: '1@lid', username: null }])
+    assert.equal(reads, 0)
+    assert.equal(state.queued.length, 1)
+})
+
+test('contact username writer retries a deferred delete once the queue drains', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    const flushContacts = options.flushContacts
+    let calls = 0
+    const writer = createContactUsernameWriter({
+        ...options,
+        flushContacts: async () => {
+            calls += 1
+            // The first batch cannot decide; the queue drains before the retry.
+            if (calls > 2) state.stalled = false
+            return flushContacts()
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([{ jid: '1@lid', username: null }])
+    await writer.drain(1_000)
+    assert.ok(calls > 2)
+    await flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
+})
+
+test('contact username writer drops a deferred delete superseded by a newer update', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    const flushContacts = options.flushContacts
+    let calls = 0
+    const writer = createContactUsernameWriter({
+        ...options,
+        flushContacts: async () => {
+            calls += 1
+            return flushContacts()
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([{ jid: '1@lid', username: null }])
+    writer.write([{ jid: '1@lid', username: 'new' }])
+    await writer.drain(1_000)
+    // Only the first batch read: the retry was dropped, not run.
+    assert.equal(calls, 2)
+    state.stalled = false
+    await flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, 'new')
+})
+
+test('contact username writer applies batches in arrival order', async () => {
+    const { contactStore, options } = queuedStore()
+    await contactStore.upsert({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
+    })
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    contactStore.getByJid = async (jid) => {
+        await readGate
+        return getByJid(jid)
+    }
+    const writer = createContactUsernameWriter({ ...options, logger: createNoopLogger() })
+    writer.write([{ jid: '1@lid', username: null }])
+    writer.write([{ jid: '1@lid', username: 'later' }])
+    releaseRead()
+    await writer.drain(1_000)
+    await options.flushContacts()
+    assert.equal((await getByJid('1@lid'))?.username, 'later')
+})
+
+test('contact username writer moves on after a batch times out', async () => {
+    const { contactStore, options } = queuedStore()
+    await contactStore.upsert({ jid: '5511@s.whatsapp.net', lastUpdatedMs: 1 })
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    contactStore.getByJid = (jid) =>
+        jid === '5599@s.whatsapp.net' ? new Promise(() => undefined) : getByJid(jid)
+    const writer = createContactUsernameWriter({
+        ...options,
+        logger: createNoopLogger(),
+        batchTimeoutMs: 10
+    })
+    const updates: WaContactUsernameUpdate[] = [{ jid: '5599@s.whatsapp.net', username: 'x' }]
+    writer.write(updates)
+    writer.write([{ jid: '5511@s.whatsapp.net', username: 'y' }])
+    await writer.drain(1_000)
+    await options.flushContacts()
+    assert.equal((await getByJid('5511@s.whatsapp.net'))?.username, 'y')
 })
 
 test('applyContactUsernames writes a phone-number update to its lid-canonical row', async () => {
@@ -96,10 +238,8 @@ test('applyContactUsernames writes a phone-number update to its lid-canonical ro
     )
     assert.deepEqual(
         writes.map((record) => [record.jid, record.username]),
-        [
-            ['1@lid', 'alice'],
-            ['5522@s.whatsapp.net', 'bob']
-        ]
+        // A phone number with no stored contact creates no row.
+        [['1@lid', 'alice']]
     )
 })
 
