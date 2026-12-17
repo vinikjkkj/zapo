@@ -1934,7 +1934,7 @@ test('connectBusinessPlatform parses the bare pairing string the Graph answers',
 })
 
 interface LogRecord {
-    readonly level: 'warn' | 'error'
+    readonly level: 'debug' | 'warn' | 'error'
     readonly message: string
     readonly context: Record<string, unknown> | undefined
 }
@@ -1943,6 +1943,7 @@ function recordingLogger() {
     const records: LogRecord[] = []
     const logger: Logger = {
         ...createNoopLogger(),
+        debug: (message, context) => void records.push({ level: 'debug', message, context }),
         warn: (message, context) => void records.push({ level: 'warn', message, context }),
         error: (message, context) => void records.push({ level: 'error', message, context }),
         child: () => logger
@@ -2032,11 +2033,14 @@ test('a transient upload failure is retried with the same keys and the unpairing
     }
     assert.equal(harness.credentials().serverHasPreKeys, true)
     assert.equal(records.filter((entry) => entry.level === 'error').length, 0)
+    assert.equal(records.filter((entry) => entry.level === 'warn').length, 0)
     assert.deepEqual(
-        records.map((entry) => [entry.message, entry.context?.attempt]),
+        records
+            .filter((entry) => entry.message === 'coex prekey upload failed, retrying')
+            .map((entry) => [entry.level, entry.context?.attempt]),
         [
-            ['coex prekey upload failed, retrying', 1],
-            ['coex prekey upload failed, retrying', 2]
+            ['debug', 1],
+            ['debug', 2]
         ]
     )
 })
@@ -2092,9 +2096,11 @@ test('an upload that keeps failing reports the diverged identity and keeps the a
     assert.equal(errors.length, 1)
     assert.equal(errors[0].context?.attempts, RETRY.attempts)
     assert.equal(errors[0].context?.iqCode, 503)
-    assert.equal(
-        records.filter((entry) => entry.message === 'coex prekey upload failed, retrying').length,
-        RETRY.attempts - 1
+    assert.deepEqual(
+        records
+            .filter((entry) => entry.message === 'coex prekey upload failed, retrying')
+            .map((entry) => entry.level),
+        new Array(RETRY.attempts - 1).fill('debug')
     )
     assert.ok(harness.emitted.some(([event]) => event === 'companion_host_error'))
 })

@@ -502,7 +502,7 @@ export class WaCoexEnrollment {
             } catch (error) {
                 const failure = toError(error)
                 if (attempt < attempts && isTransientUploadFailure(failure)) {
-                    this.logger.warn('coex prekey upload failed, retrying', {
+                    this.logger.debug('coex prekey upload failed, retrying', {
                         reason,
                         attempt,
                         attempts,
