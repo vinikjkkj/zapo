@@ -380,6 +380,12 @@ test('username key and handle parsing', () => {
     assert.equal(isUsernameKey('1234'), true)
     assert.equal(isUsernameKey('123'), false)
     assert.equal(isUsernameKey('12a4'), false)
+    assert.equal(isUsernameKey('AB12CD'), true)
+    assert.equal(isUsernameKey('123456'), true)
+    assert.equal(isUsernameKey('ab12cd'), false)
+    assert.equal(isUsernameKey('12345'), false)
+    assert.equal(isUsernameKey('ABCD'), false)
+    assert.equal(isUsernameKey('AB12CD7'), false)
     assert.equal(normalizeUsername('@joao'), 'joao')
     assert.equal(normalizeUsername('joao'), 'joao')
     assert.equal(displayUsername('joao'), '@joao')
@@ -387,6 +393,10 @@ test('username key and handle parsing', () => {
     assert.deepEqual(parseUsernameHandle('@joao'), { username: 'joao', usernameKey: null })
     assert.deepEqual(parseUsernameHandle('  joao  '), { username: 'joao', usernameKey: null })
     assert.deepEqual(parseUsernameHandle('@joao:1234'), { username: 'joao', usernameKey: '1234' })
+    assert.deepEqual(parseUsernameHandle('@joao:AB12CD'), {
+        username: 'joao',
+        usernameKey: 'AB12CD'
+    })
     assert.equal(parseUsernameHandle('@joao:12'), null)
     assert.equal(parseUsernameHandle('@ab'), null)
     assert.equal(parseUsernameHandle('   '), null)
