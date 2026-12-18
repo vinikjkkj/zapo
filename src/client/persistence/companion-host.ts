@@ -52,8 +52,12 @@ export interface CoexPendingTransition {
     readonly unpairReason?: 'user_initiated' | 'server_initiated' | 'pair_request_failure'
     /** The removal of every companion is still owed; the answer of the server carries the token. */
     readonly removalPending?: boolean
-    /** `login`: the upload is accepted and the account type flipped, only the fresh login is left. */
-    readonly phase?: 'login'
+    /**
+     * How far the transition got; it only moves forward. Absent: the rotation, the removal and the
+     * upload are still open. `uploaded`: the server took the upload. `login`: the account type
+     * flipped and the epoch restarted, only the fresh login is left.
+     */
+    readonly phase?: 'uploaded' | 'login'
 }
 
 /**

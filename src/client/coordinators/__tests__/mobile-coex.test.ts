@@ -23,6 +23,8 @@ import {
     ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE,
     computeAdvIdentityHmac,
     generatePreKeyPair,
+    generateRegistrationInfo,
+    generateSignedPreKey,
     verifyDeviceIdentityAccountSignature,
     verifyKeyIndexListSignature
 } from '@signal'
@@ -144,6 +146,14 @@ interface HarnessConfig {
     readonly hold?: { readonly context: string; readonly until: Promise<void> }
     /** Makes the next `failingSaves.count` saves of the epoch throw. */
     readonly failingSaves?: { count: number }
+    /** Keeps the first own-device lookup pending until `until` settles. */
+    readonly holdSync?: { readonly until: Promise<void> }
+    /** Makes the own-device lookup fail while `fail` is set. */
+    readonly syncFailure?: { fail: boolean }
+    /** Keeps the first save of the epoch pending until `until` settles; the list `saved` keeps completion order. */
+    readonly slowFirstSave?: { readonly until: Promise<void> }
+    /** Runs while a save of the epoch is in flight, before it completes. */
+    readonly onSave?: (state: CompanionHostEpochState) => Promise<void>
 }
 
 interface PeerMessageLog {
@@ -178,6 +188,10 @@ async function createHarness(config: HarnessConfig = {}) {
         ])
     }
     const syncCalls: Array<readonly string[]> = []
+    /** Whether each own-device lookup asked to skip the cache. */
+    const syncFresh: boolean[] = []
+    let syncHeld = false
+    let firstSaveSeen = false
     let held = false
     const queries: Array<{ context: string; node: BinaryNode }> = []
     const emitted: Array<[string, unknown[]]> = []
@@ -207,10 +221,24 @@ async function createHarness(config: HarnessConfig = {}) {
         },
         chatCoordinator: { set: () => Promise.resolve() },
         deviceSync: {
-            // Answers from the device-list cache when it holds the user, as the real sync does.
-            syncDeviceList: async (userJids: readonly string[]) => {
+            // Answers from the device-list cache when it holds the user, as the real sync does, unless asked fresh.
+            syncDeviceList: async (
+                userJids: readonly string[],
+                _timeoutMs?: number,
+                options?: { readonly fresh?: boolean }
+            ) => {
                 syncCalls.push([...userJids])
-                const [cached] = await stores.deviceList.getUserDevicesBatch([ME_JID])
+                syncFresh.push(options?.fresh === true)
+                if (config.holdSync && !syncHeld) {
+                    syncHeld = true
+                    await config.holdSync.until
+                }
+                if (config.syncFailure?.fail) {
+                    throw new Error('usync timed out')
+                }
+                const [cached] = options?.fresh
+                    ? []
+                    : await stores.deviceList.getUserDevicesBatch([ME_JID])
                 return [{ deviceJids: [...(cached?.deviceJids ?? config.serverDeviceJids ?? [])] }]
             }
         },
@@ -254,11 +282,16 @@ async function createHarness(config: HarnessConfig = {}) {
                               .pubKey
                       )
                     : (config.epoch ?? null),
-            save: (state: CompanionHostEpochState) => {
+            save: async (state: CompanionHostEpochState) => {
                 if (config.failingSaves && config.failingSaves.count > 0) {
                     config.failingSaves.count -= 1
                     throw new Error('disk full')
                 }
+                if (config.slowFirstSave && !firstSaveSeen) {
+                    firstSaveSeen = true
+                    await config.slowFirstSave.until
+                }
+                await config.onSave?.(state)
                 saved.push(state)
                 identityAtSave.push(
                     authClient.getCurrentCredentials()!.registrationInfo.identityKeyPair.pubKey
@@ -289,6 +322,7 @@ async function createHarness(config: HarnessConfig = {}) {
         log,
         /** Own-device lookups the coordinator asked the device sync for. */
         syncCalls,
+        syncFresh,
         /** Queries, reconnects and passive-task waits in the order they happened. */
         order,
         epoch: () => saved.at(-1),
@@ -1002,6 +1036,30 @@ test('the connect reconcile reads past a stale device-list cache before it unpai
     assert.deepEqual(harness.contexts(), [])
     assert.equal(harness.coordinator.isHostedAccount(), true)
     assert.equal((await harness.coordinator.listCompanions()).length, 1)
+})
+
+test('the connect reconcile skips the cache only when the account is hosted or tracks a hosted device', async () => {
+    const plain = await createHarness({
+        serverDeviceJids: [ME_JID, PLAIN_JID],
+        epoch: { rawId: 5, currentKeyIndex: 2, companions: [record(PLAIN_JID, 2)] }
+    })
+    await plain.coordinator.reconcileCompanions()
+    assert.deepEqual(plain.syncFresh, [false])
+
+    const hostedAccount = await createHarness({
+        hosted: true,
+        serverDeviceJids: [ME_JID, PLAIN_JID],
+        epoch: { rawId: 5, currentKeyIndex: 2, companions: [record(PLAIN_JID, 2)] }
+    })
+    await hostedAccount.coordinator.reconcileCompanions()
+    assert.deepEqual(hostedAccount.syncFresh, [true])
+
+    const trackedHosted = await createHarness({
+        serverDeviceJids: [ME_JID, HOSTED_JID],
+        epoch: { rawId: 5, currentKeyIndex: 1, companions: [record(HOSTED_JID, 1, true)] }
+    })
+    await trackedHosted.coordinator.reconcileCompanions()
+    assert.deepEqual(trackedHosted.syncFresh, [true])
 })
 
 test('the connect reconcile unpairs when the lookup past the cache confirms the hosted device is gone', async () => {
@@ -2822,4 +2880,302 @@ test('a refused save of the epoch is saved again by the next change, even one th
     await harness.coordinator.declineCoexHistoryConsent(1)
 
     assert.equal(harness.saved.at(-1)?.coexProducts?.[0].chatHistorySharedTs, 0)
+})
+
+const OTHER_PLAIN_JID = `${PHONE}:13@s.whatsapp.net`
+
+function tokenSync(token: string): BinaryNode {
+    return {
+        tag: 'notification',
+        attrs: { type: 'account_sync', id: 'sync-late', t: '1700000000', from: HOSTED_JID },
+        content: [
+            {
+                tag: 'devices',
+                attrs: { dhash: '2:late' },
+                content: [
+                    { tag: 'coex_token', attrs: {}, content: TEXT_ENCODER.encode(token) },
+                    { tag: 'device', attrs: { jid: ME_JID } }
+                ]
+            }
+        ]
+    }
+}
+
+test('a retry after the account type failed to save finishes the transition without uploading again', async () => {
+    const harness = await createHarness({ hosted: true, epoch: HOSTED_EPOCH })
+    const persistType = harness.authClient.persistAdvAccountType.bind(harness.authClient)
+    let failOnce = true
+    harness.authClient.persistAdvAccountType = async (type) => {
+        await persistType(type)
+        if (failOnce) {
+            failOnce = false
+            throw new Error('disk full')
+        }
+    }
+
+    await assert.rejects(() => harness.coordinator.disconnectBusinessPlatform(), /disk full/)
+    assert.equal(harness.epoch()?.pendingTransition?.phase, 'uploaded')
+    const uploads = harness.query('coex.prekeys-upload').length
+
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    assert.equal(harness.query('coex.prekeys-upload').length, uploads, 'the upload is not repeated')
+    assert.equal(harness.order.filter((entry) => entry === 'reconnect').length, 1)
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a failed upload is finished by the next disconnect with the identity already rotated', async () => {
+    let failing = true
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        coex: { prekeyUploadRetry: RETRY },
+        respond: (context) =>
+            context === 'coex.prekeys-upload' && failing ? errorIq(503) : undefined
+    })
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'identity_diverged'
+    )
+    const rotated = harness.credentials().registrationInfo.identityKeyPair.pubKey
+
+    failing = false
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    assert.ok(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, rotated),
+        'the second call uploads the identity of the first, it does not rotate again'
+    )
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a token that arrives while an interrupted rotation resumes is kept for the upload', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: (identity) =>
+            pendingEpoch({
+                reason: 'e2ee_transition',
+                keepCoexProducts: false,
+                unpairReason: 'server_initiated',
+                replacesIdentity: bytesToBase64(identity)
+            })
+    })
+    harness.stores.session.clear = async () => {
+        await harness.incomingHandlers[0](tokenSync(ACCOUNT_SYNC_TOKEN))
+    }
+
+    await harness.coordinator.handleConnectionOpen()
+
+    const upload = uploadOp(harness.query('coex.prekeys-upload')[0].node)
+    assert.equal(opToken(upload), ACCOUNT_SYNC_TOKEN)
+})
+
+test('a token noted while the login checkpoint is being saved never moves the record back', async () => {
+    let injected = false
+    const harness = await createHarness({
+        hosted: true,
+        epoch: HOSTED_EPOCH,
+        reconnect: () => Promise.reject(new Error('socket down')),
+        onSave: async (state) => {
+            if (state.pendingTransition?.phase === 'login' && !injected) {
+                injected = true
+                await harness.incomingHandlers[0](tokenSync(ACCOUNT_SYNC_TOKEN))
+            }
+        }
+    })
+
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'reconnect_failed'
+    )
+    await idle(30)
+
+    assert.equal(harness.epoch()?.pendingTransition?.phase, 'login')
+    assert.equal(harness.query('coex.prekeys-upload').length, 1)
+})
+
+test('a consent given while the first save of the epoch is pending is not overwritten by it', async () => {
+    const gate = deferred()
+    const harness = await createHarness({ slowFirstSave: { until: gate.promise } })
+
+    const listing = harness.coordinator.listCompanions()
+    await idle(10)
+    const granting = harness.coordinator.grantCoexHistoryConsent(1)
+    await idle(10)
+    gate.release()
+    await Promise.all([listing, granting])
+
+    assert.equal(harness.epoch()?.coexProducts?.[0]?.chatHistorySharedTs, NOW_MS)
+})
+
+test('a roster save that fails keeps its revocations for the retry, each emitted once', async () => {
+    const failingSaves = { count: 1 }
+    const harness = await createHarness({
+        failingSaves,
+        serverDeviceJids: [ME_JID, PLAIN_JID],
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 13,
+            companions: [record(PLAIN_JID, 12), record(OTHER_PLAIN_JID, 13)]
+        }
+    })
+    const revoked = () => harness.emitted.filter(([event]) => event === 'companion_host_revoked')
+
+    await assert.rejects(() => harness.coordinator.reconcileCompanions(), /disk full/)
+    assert.equal(revoked().length, 0, 'nothing is reported before it is saved')
+
+    assert.deepEqual(await harness.coordinator.reconcileCompanions(), [])
+    assert.deepEqual(
+        revoked().map(([, [event]]) => event),
+        [{ deviceJid: OTHER_PLAIN_JID }]
+    )
+
+    await harness.coordinator.reconcileCompanions()
+    assert.equal(revoked().length, 1, 'and only once')
+})
+
+test('a lookup that cannot read the device list stops the transition before anything is undone', async () => {
+    const syncFailure = { fail: true }
+    const harness = await createHarness({
+        hosted: true,
+        syncFailure,
+        epoch: { rawId: 5, currentKeyIndex: 0, companions: [] }
+    })
+    const identityBefore = harness.credentials().registrationInfo.identityKeyPair.pubKey
+
+    await assert.rejects(
+        () => harness.coordinator.disconnectBusinessPlatform(),
+        /device list could not be read/
+    )
+
+    assert.deepEqual(harness.contexts(), [])
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.ok(
+        uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore)
+    )
+    const { info } = await makeHostedInfo()
+    await assert.rejects(
+        () => harness.coordinator.linkHostedDevice(info),
+        /device list could not be read/
+    )
+    assert.equal(harness.query('companion-host.pair-device').length, 0)
+})
+
+test('the removal token survives a roster save that fails right after the server took the removal', async () => {
+    const failingSaves = { count: 0 }
+    const harness = await createHarness({
+        hosted: true,
+        failingSaves,
+        epoch: {
+            rawId: 5,
+            currentKeyIndex: 2,
+            companions: [record(HOSTED_JID, 1, true), record(PLAIN_JID, 2)]
+        },
+        respond: (context) => {
+            if (context === 'companion-host.remove-all-devices') {
+                failingSaves.count = 1
+                return result([{ tag: 'coex_token', attrs: {}, content: 'token-out' }])
+            }
+            return undefined
+        }
+    })
+
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    assert.equal(opToken(uploadOp(harness.query('coex.prekeys-upload')[0].node)), 'token-out')
+    assert.equal(harness.coordinator.isHostedAccount(), false)
+    assert.deepEqual(await harness.coordinator.listCompanions(), [])
+})
+
+test('a link made while the lookup is pending is not pruned by a list that predates it', async () => {
+    const gate = deferred()
+    const harness = await createHarness({
+        holdSync: { until: gate.promise },
+        serverDeviceJids: [ME_JID],
+        epoch: { rawId: 5, currentKeyIndex: 13, companions: [record(OTHER_PLAIN_JID, 13)] }
+    })
+    const { qr } = await makePlainQr()
+
+    const reconciling = harness.coordinator.reconcileCompanions()
+    await idle(10)
+    await harness.coordinator.linkCompanion(qr)
+    gate.release()
+
+    assert.deepEqual(await reconciling, [OTHER_PLAIN_JID])
+    assert.deepEqual(
+        (await harness.coordinator.listCompanions()).map((companion) => companion.deviceJid),
+        [PLAIN_JID]
+    )
+})
+
+test('a hosted link made while the orphan lookup is pending is not unpaired by a list that predates it', async () => {
+    const gate = deferred()
+    const harness = await createHarness({
+        hosted: true,
+        holdSync: { until: gate.promise },
+        serverDeviceJids: [ME_JID],
+        epoch: { rawId: 5, currentKeyIndex: 0, companions: [] }
+    })
+    const { info } = await makeHostedInfo()
+
+    const opening = harness.coordinator.handleConnectionOpen()
+    await idle(10)
+    await harness.coordinator.linkHostedDevice(info)
+    gate.release()
+    await opening
+    await idle(150)
+
+    assert.deepEqual(harness.query('companion-host.remove-all-devices'), [], 'no way back started')
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+    assert.equal(
+        harness.query('coex.prekeys-upload').length,
+        1,
+        'only the link transition uploaded'
+    )
+})
+
+test('a resumed upload repairs a signal store mirror that stayed on the previous identity', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: pendingEpoch({
+            reason: 'e2ee_transition',
+            coexToken: 'TK',
+            keepCoexProducts: false,
+            replacesIdentity: OLD_IDENTITY
+        })
+    })
+    const stale = await generateRegistrationInfo()
+    await harness.stores.signal.setSignedPreKey(
+        await generateSignedPreKey(1, stale.identityKeyPair.privKey)
+    )
+
+    await harness.coordinator.handleConnectionOpen()
+
+    const skey = getNodeChildren(harness.query('coex.prekeys-upload')[0].node).find(
+        (child) => child.tag === 'skey'
+    )
+    const signature = getNodeChildren(skey!).find((child) => child.tag === 'signature')?.content
+    assert.ok(signature instanceof Uint8Array)
+    assert.ok(uint8Equal(signature, harness.credentials().signedPreKey.signature))
+})
+
+test('the identity owes its upload until the transition record says the server took it', async () => {
+    const harness = await createHarness({
+        hosted: true,
+        epoch: pendingEpoch({
+            reason: 'e2ee_transition',
+            coexToken: 'TK',
+            keepCoexProducts: false,
+            replacesIdentity: OLD_IDENTITY
+        })
+    })
+
+    assert.equal(await harness.coordinator.isIdentityUploadOwed(), true)
+
+    await harness.coordinator.handleConnectionOpen()
+
+    assert.equal(await harness.coordinator.isIdentityUploadOwed(), false)
+    const plain = await createHarness({ epoch: { rawId: 1, currentKeyIndex: 0, companions: [] } })
+    assert.equal(await plain.coordinator.isIdentityUploadOwed(), false)
 })

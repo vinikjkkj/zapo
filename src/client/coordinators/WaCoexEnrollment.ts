@@ -116,17 +116,20 @@ export interface WaCoexHost {
     /** Unlinks every companion; resolves with the `coex_token` of the answer, if any. */
     removeAllCompanions(reason: string): Promise<string | null>
     /**
-     * Starts a fresh ADV epoch under the current identity; coex products go unless kept. The
-     * epoch carries `pendingTransition` when given, none otherwise.
+     * Starts a fresh ADV epoch under the current identity and moves the transition on record to
+     * its login phase in the same write; coex products go unless the record keeps them.
      */
-    resetAdvEpoch(options: {
-        readonly keepCoexProducts: boolean
-        readonly pendingTransition?: CoexPendingTransition
-    }): Promise<void>
-    /** The transition a restart cut short, if any. */
-    readPendingTransition(): Promise<CoexPendingTransition | null>
-    /** Records a transition durably, before the identity it rotates is written; `null` drops it. */
-    writePendingTransition(transition: CoexPendingTransition | null): Promise<void>
+    resetAdvEpoch(): Promise<void>
+    /** The transition on record as it stands, a restart's included; `null` when there is none. */
+    readTransition(): Promise<CoexPendingTransition | null>
+    /**
+     * The one write of the transition record: applies `update` to the record as it stands once
+     * earlier writes are persisted, so a stale copy never replaces a newer one. A phase never
+     * goes back, and `null` drops the record. Resolves with the record after the write.
+     */
+    updateTransition(
+        update: (current: CoexPendingTransition | null) => CoexPendingTransition | null
+    ): Promise<CoexPendingTransition | null>
     /** `false` when nothing outside the process keeps what `writePendingTransition` records. */
     isTransitionRecordDurable(): boolean
     /** Loads the tracked state, restoring the hosted flag a credentials store lost. */
@@ -146,6 +149,7 @@ export interface WaCoexEnrollmentDeps {
         | 'persistAdvAccountType'
         | 'persistSignalIdentity'
         | 'persistServerHasPreKeys'
+        | 'mirrorSignalIdentity'
     >
     readonly stores: Pick<
         WaStoreSession,
@@ -185,8 +189,6 @@ export class WaCoexEnrollment {
     private running = 0
     /** The `coex_token` the server handed out for the next return to `E2EE`: it sends it once. */
     private coexToken: string | null = null
-    /** The transition record in flight, as last written. */
-    private journal: CoexPendingTransition | null = null
 
     public constructor(deps: WaCoexEnrollmentDeps) {
         this.logger = deps.logger.child({ scope: 'coex' })
@@ -212,14 +214,22 @@ export class WaCoexEnrollment {
      */
     public noteCoexToken(token: string): void {
         this.coexToken = token
-        const journal = this.journal
-        if (journal && !journal.phase && journal.reason === 'e2ee_transition') {
-            void this.writeJournal({ ...journal, coexToken: token }).catch((error) => {
+        void this.host
+            .readTransition()
+            .then((record) =>
+                record
+                    ? this.host.updateTransition((current) =>
+                          current?.reason === 'e2ee_transition' && !current.phase
+                              ? { ...current, coexToken: token }
+                              : current
+                      )
+                    : undefined
+            )
+            .catch((error) => {
                 this.logger.warn('recording the coex token failed', {
                     message: toError(error).message
                 })
             })
-        }
     }
 
     /**
@@ -415,20 +425,20 @@ export class WaCoexEnrollment {
     }
 
     /**
-     * Takes a hosted account back to `E2EE`. A no-op for an account that is not
-     * hosted, so it can never rotate the identity of a plain one. A failed unpairing keeps
-     * the `coex_token`: the server sends it once, and the next attempt needs it.
+     * Takes a hosted account back to `E2EE`, finishing first a transition a failure left on
+     * record. A no-op for an account that is not hosted and has none, so it can never rotate
+     * the identity of a plain one. A failed unpairing keeps the `coex_token`: the server sends
+     * it once, and the next attempt needs it.
      *
      * @throws {WaCoexError} `identity_diverged` when the prekey upload failed after the rotation.
      */
     public disconnect(reason: WaCoexUnpairReason = 'user_initiated'): Promise<void> {
         return this.exclusive(async () => {
             await this.host.prepare()
+            if (await this.host.readTransition()) {
+                await this.continueTransition()
+            }
             if (!isHostedAdvAccount(this.authClient.getCurrentCredentials())) {
-                if ((await this.host.readPendingTransition())?.phase === 'login') {
-                    await this.resumeTransition()
-                    return
-                }
                 this.logger.debug('disconnect skipped: account is not hosted', { reason })
                 return
             }
@@ -437,57 +447,41 @@ export class WaCoexEnrollment {
     }
 
     /**
-     * Finishes a transition a restart cut short, from the step it was cut at: a rotation that
-     * never happened is completed on the way back to `E2EE` and dropped on the way into coex;
-     * the removal of the companions still owed is redone; the upload runs again with the
-     * reason and token recorded; a fresh login not yet done is done. Resolves `false` when
-     * there was none.
+     * Finishes a transition a restart cut short, from the step it was cut at. Resolves `false`
+     * when there was none.
      *
      * @throws {WaCoexError} `identity_diverged` when the upload kept failing; the record stays
      * for the next login.
      */
     public resumePendingTransition(): Promise<boolean> {
-        return this.exclusive(() => this.resumeTransition())
-    }
-
-    private async resumeTransition(): Promise<boolean> {
-        let pending = await this.host.readPendingTransition()
-        if (!pending) {
-            return false
-        }
-        this.logger.info('resuming an interrupted account transition', {
-            reason: pending.reason,
-            phase: pending.phase ?? 'upload',
-            withToken: pending.coexToken !== undefined
-        })
-        await this.waitForPassiveTasks()
-        this.journal = pending
-        if (!pending.phase) {
-            const settled = await this.settleRotation(pending)
-            if (!settled) {
-                return true
+        return this.exclusive(async () => {
+            const pending = await this.host.readTransition()
+            if (!pending) {
+                return false
             }
-            await this.removeOwedCompanions(settled)
-            pending = this.journal ?? settled
-        }
-        await this.finishTransition(pending)
-        this.coexToken = null
-        return true
+            this.logger.info('resuming an interrupted account transition', {
+                reason: pending.reason,
+                phase: pending.phase ?? 'start',
+                withToken: pending.coexToken !== undefined
+            })
+            await this.continueTransition()
+            return true
+        })
     }
 
     /**
      * The server dropped the hosted device: unpairs once the transition in flight is over,
-     * unless the account is no longer hosted or a hosted device was linked since.
+     * unless the account is no longer hosted or a hosted device was linked after
+     * `observedLinks`, the count of hosted links when the removal was seen.
      */
-    public async handleHostedDeviceRemovedByServer(): Promise<void> {
-        const linked = this.host.hostedLinkGeneration()
+    public async handleHostedDeviceRemovedByServer(observedLinks: number): Promise<void> {
         await this.exclusive(async () => {
             await this.host.prepare()
             if (!isHostedAdvAccount(this.authClient.getCurrentCredentials())) {
                 this.logger.debug('hosted device removal skipped: account is not hosted')
                 return
             }
-            if (this.host.hostedLinkGeneration() !== linked) {
+            if (this.host.hostedLinkGeneration() !== observedLinks) {
                 this.logger.debug('hosted device removal skipped: a hosted device was linked since')
                 return
             }
@@ -501,71 +495,68 @@ export class WaCoexEnrollment {
      */
     private async transitionToHosted(ref: string): Promise<void> {
         this.logger.info('transitioning account to hosted')
-        await this.waitForPassiveTasks()
         let coexToken = ref
         if (await this.host.hasCompanionDevices()) {
             coexToken = (await this.host.removeAllCompanions('user_initiated_pairing')) ?? coexToken
         }
-        const pending = await this.rotateRecordingTransition({
+        await this.rotateRecording({
             reason: 'hosted_transition',
             coexToken,
             keepCoexProducts: true
         })
-        await this.finishTransition(pending)
+        await this.continueTransition()
     }
 
     /**
      * Rolling back a failed pairing keeps the coex products; really leaving coex forgets them.
      * The way back starts without a token, as the app does: only the answer of its own
-     * removal, or one the server notified, fills it in.
+     * removal, or one the server notified, fills it in. A transition already on record is
+     * finished instead of started over.
      */
     private async unpair(reason: WaCoexUnpairReason): Promise<void> {
-        this.logger.info('transitioning account back to e2ee', { reason })
-        await this.waitForPassiveTasks()
-        if (reason === 'pair_request_failure') {
-            this.coexToken = null
+        if (!(await this.host.readTransition())) {
+            this.logger.info('transitioning account back to e2ee', { reason })
+            if (reason === 'pair_request_failure') {
+                this.coexToken = null
+            }
+            const removalPending = await this.host.hasCompanionDevices()
+            await this.rotateRecording({
+                reason: 'e2ee_transition',
+                ...(this.coexToken ? { coexToken: this.coexToken } : {}),
+                keepCoexProducts: reason === 'pair_request_failure',
+                unpairReason: reason,
+                ...(removalPending ? { removalPending } : {})
+            })
         }
-        const keepCoexProducts = reason === 'pair_request_failure'
-        const removalPending = await this.host.hasCompanionDevices()
-        const pending = await this.rotateRecordingTransition({
-            reason: 'e2ee_transition',
-            ...(this.coexToken ? { coexToken: this.coexToken } : {}),
-            keepCoexProducts,
-            unpairReason: reason,
-            removalPending
-        })
-        await this.removeOwedCompanions(pending)
-        await this.finishTransition(this.journal ?? pending)
-        this.coexToken = null
+        await this.continueTransition()
     }
 
     /**
-     * Uploads the rotated identity and closes the transition. The account type flips, and the
-     * record moves to its login phase in the epoch reset, before the fresh login: an
-     * interruption in between repeats the step it cut instead of leaving the account flagged
-     * for the other side or without the login that ends the transition.
+     * Takes the transition on record from the step it stands at to its end: rotation, removal of
+     * the companions, upload, account type and epoch, fresh login. Every path (a new transition,
+     * a restart, a retry) goes through here, and each step reads the record as it stands and
+     * moves its phase forward, so a retry never repeats a step that is done.
      */
-    private async finishTransition(pending: CoexPendingTransition): Promise<void> {
-        if (!pending.phase) {
-            await this.uploadPreKeys(pending.reason, pending.coexToken ?? null)
-            await this.authClient.persistAdvAccountType(
-                pending.reason === 'hosted_transition'
-                    ? proto.ADVEncryptionType.HOSTED
-                    : proto.ADVEncryptionType.E2EE
-            )
-            const logging: CoexPendingTransition = {
-                reason: pending.reason,
-                keepCoexProducts: pending.keepCoexProducts,
-                phase: 'login'
+    private async continueTransition(): Promise<void> {
+        const start = await this.host.readTransition()
+        if (!start) {
+            return
+        }
+        if (!start.phase) {
+            if (!(await this.settleRotation())) {
+                return
             }
-            await this.host.resetAdvEpoch({
-                keepCoexProducts: pending.keepCoexProducts,
-                pendingTransition: logging
-            })
-            this.journal = logging
+            await this.removeOwedCompanions()
+            await this.uploadPreKeys()
+        }
+        if (start.phase !== 'login') {
+            await this.commitUploaded()
         }
         await this.loginAgain()
-        await this.dropJournal()
+        await this.host.updateTransition(() => null)
+        if (start.reason === 'e2ee_transition') {
+            this.coexToken = null
+        }
     }
 
     /** The server stops acking messages on the socket whose identity was rotated. */
@@ -585,39 +576,36 @@ export class WaCoexEnrollment {
         return this.authClient.getCurrentCredentials()?.registrationInfo.identityKeyPair.pubKey
     }
 
-    private async writeJournal(transition: CoexPendingTransition): Promise<void> {
-        this.journal = transition
-        await this.host.writePendingTransition(transition)
-    }
-
-    private async dropJournal(): Promise<void> {
-        this.journal = null
-        await this.host.writePendingTransition(null)
-    }
-
     /**
-     * Records the transition with the identity it replaces, then rotates it, and resolves with
-     * the record. A rotation that fails before the new identity is saved changes nothing, so
-     * the record goes too: left behind, a later login would find a rotation to complete.
+     * Records the transition with the identity it replaces, then rotates that identity, both
+     * under the prekey hold. A rotation that fails before the new identity is saved changes
+     * nothing, so the record goes too: left behind, a later login would find a rotation to complete.
      */
-    private async rotateRecordingTransition(
-        pending: CoexPendingTransition
-    ): Promise<CoexPendingTransition> {
+    private async rotateRecording(record: CoexPendingTransition): Promise<void> {
         if (!this.host.isTransitionRecordDurable()) {
             this.logger.warn(
                 'no companionHost.persistence: a restart during this transition cannot be resumed'
             )
         }
+        await this.rotateHeld(record)
+    }
+
+    /** Rotates once the post-connect run, which works from the old identity, is done. */
+    private async rotateHeld(record?: CoexPendingTransition): Promise<void> {
+        await this.waitForPassiveTasks()
         const before = this.currentIdentity()
-        const recorded = before ? { ...pending, replacesIdentity: bytesToBase64(before) } : pending
         const release = await this.holdPrekeyWork()
         try {
-            await this.writeJournal(recorded)
+            if (record) {
+                await this.host.updateTransition(() =>
+                    before ? { ...record, replacesIdentity: bytesToBase64(before) } : record
+                )
+            }
             await this.rotateSignalIdentity()
         } catch (error) {
             const after = this.currentIdentity()
-            if (before && after && uint8Equal(before, after)) {
-                await this.dropJournal().catch((dropError) => {
+            if (record && before && after && uint8Equal(before, after)) {
+                await this.host.updateTransition(() => null).catch((dropError) => {
                     this.logger.warn('dropping the transition record failed', {
                         message: toError(dropError).message
                     })
@@ -627,49 +615,43 @@ export class WaCoexEnrollment {
         } finally {
             release()
         }
-        return recorded
     }
 
     /**
-     * Settles a record found after a restart: with the identity it replaces still in place the
-     * rotation never happened, so the way into coex is dropped (its pairing is gone) and the
-     * way back is rotated now. Resolves with the record to carry on from, `null` when dropped.
+     * With the identity the record replaces still in place the rotation never happened: the way
+     * into coex is dropped (its pairing is gone) and the way back is rotated now. Resolves
+     * `false` when the transition ended here.
      */
-    private async settleRotation(
-        pending: CoexPendingTransition
-    ): Promise<CoexPendingTransition | null> {
+    private async settleRotation(): Promise<boolean> {
+        const pending = await this.host.readTransition()
+        if (!pending) {
+            return false
+        }
         const current = this.currentIdentity()
         if (
             !pending.replacesIdentity ||
             !current ||
             bytesToBase64(current) !== pending.replacesIdentity
         ) {
-            return pending
+            return true
         }
         if (pending.reason === 'hosted_transition') {
             this.logger.warn('dropping a hosted transition cut before its identity rotated')
-            await this.dropJournal()
-            return null
+            await this.host.updateTransition(() => null)
+            return false
         }
         this.logger.info('completing the identity rotation an interruption cut short')
-        const release = await this.holdPrekeyWork()
-        try {
-            await this.rotateSignalIdentity()
-        } finally {
-            release()
-        }
-        const removalPending = await this.host.hasCompanionDevices()
-        const completed = { ...pending, removalPending }
-        await this.writeJournal(completed)
-        return completed
+        await this.rotateHeld()
+        return true
     }
 
     /**
      * Unlinks every companion when the record says it is still owed, and keeps the token the
      * answer carries in the record, since the server sends it once.
      */
-    private async removeOwedCompanions(pending: CoexPendingTransition): Promise<void> {
-        if (!pending.removalPending) {
+    private async removeOwedCompanions(): Promise<void> {
+        const pending = await this.host.readTransition()
+        if (!pending?.removalPending) {
             return
         }
         const token = await this.host.removeAllCompanions(
@@ -678,11 +660,29 @@ export class WaCoexEnrollment {
         if (token) {
             this.coexToken = token
         }
-        const current = this.journal ?? pending
-        const coexToken = token ?? this.coexToken ?? current.coexToken
-        const next = { ...current, ...(coexToken ? { coexToken } : {}) }
-        delete next.removalPending
-        await this.writeJournal(next)
+        await this.host.updateTransition((current) => {
+            if (!current) {
+                return current
+            }
+            const coexToken = token ?? current.coexToken ?? this.coexToken
+            const next = { ...current, ...(coexToken ? { coexToken } : {}) }
+            delete next.removalPending
+            return next
+        })
+    }
+
+    /** Flips the account type, then starts the new epoch and records that only the login is left. */
+    private async commitUploaded(): Promise<void> {
+        const pending = await this.host.readTransition()
+        if (!pending) {
+            return
+        }
+        await this.authClient.persistAdvAccountType(
+            pending.reason === 'hosted_transition'
+                ? proto.ADVEncryptionType.HOSTED
+                : proto.ADVEncryptionType.E2EE
+        )
+        await this.host.resetAdvEpoch()
     }
 
     /**
@@ -710,14 +710,19 @@ export class WaCoexEnrollment {
     }
 
     /**
-     * Uploads the rotated identity with fresh prekeys, retrying a transient failure. When the
-     * upload still fails the server keeps the previous identity while the local one is already
-     * new, which surfaces as `identity_diverged`.
+     * Uploads the rotated identity with fresh prekeys under the reason and token on record,
+     * retrying a transient failure, and records that the server took it. When the upload still
+     * fails the server keeps the previous identity while the local one is already new, which
+     * surfaces as `identity_diverged`.
      */
-    private async uploadPreKeys(
-        reason: CoexPendingTransition['reason'],
-        coexToken: string | null
-    ): Promise<void> {
+    private async uploadPreKeys(): Promise<void> {
+        const pending = await this.host.readTransition()
+        if (!pending) {
+            return
+        }
+        const { reason } = pending
+        const coexToken = pending.coexToken ?? null
+        await this.authClient.mirrorSignalIdentity()
         const { signal, preKey } = this.stores
         const [registrationInfo, signedPreKey] = await Promise.all([
             signal.getRegistrationInfo(),
@@ -767,6 +772,9 @@ export class WaCoexEnrollment {
                 )
             }
         }
+        await this.host.updateTransition((current) =>
+            current ? { ...current, phase: 'uploaded' } : current
+        )
         await preKey.markKeyAsUploaded(lastPreKeyId)
         await Promise.all([
             preKey.setServerHasPreKeys(true),

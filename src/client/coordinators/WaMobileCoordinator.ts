@@ -110,6 +110,23 @@ const COMPANION_PROVISION_RETRY_MS = 1500
 /** Epoch key index after a coexistence reset: the first device linked then takes index 1. */
 const ADV_EPOCH_RESET_KEY_INDEX = 0
 
+/** The companions tracked when a device list was asked for, and how many hosted links existed then. */
+interface RosterObservation {
+    readonly companions: readonly CompanionRecord[]
+    readonly hostedLinks: number
+}
+
+/** One link of a device: a later link of the same device slot takes another key index. */
+function linkKey(companion: CompanionRecord): string {
+    return `${companion.deviceJid}#${companion.keyIndex}`
+}
+
+const PHASE_RANK = { start: 0, uploaded: 1, login: 2 } as const
+
+function phaseRank(transition: CoexPendingTransition): number {
+    return PHASE_RANK[transition.phase ?? 'start']
+}
+
 function isHostedCompanion(companion: CompanionRecord): boolean {
     return (
         companion.hosted === true ||
@@ -240,6 +257,8 @@ export class WaMobileCoordinator {
     private epochCommits: Promise<void> = Promise.resolve()
     /** An epoch change the persistence has not taken yet; the next commit saves it again. */
     private epochUnsaved = false
+    /** Effects of epoch changes not saved yet: a refused save keeps them for the next one. */
+    private epochEffects: Array<() => void> = []
     private pendingCompanionHello: PendingCompanionHello | null = null
     private pendingFinish: {
         readonly ref: string
@@ -278,10 +297,9 @@ export class WaMobileCoordinator {
                 hasCompanionDevices: () => this.hasCompanionDevices(),
                 hasHostedDevice: () => this.hasHostedDevice(),
                 removeAllCompanions: (reason) => this.removeAllCompanionsForTransition(reason),
-                resetAdvEpoch: (options) => this.resetAdvEpoch(options),
-                readPendingTransition: async () =>
-                    (await this.loadTrackedEpoch())?.pendingTransition ?? null,
-                writePendingTransition: (transition) => this.writePendingTransition(transition),
+                resetAdvEpoch: () => this.resetAdvEpoch(),
+                readTransition: () => this.readTransition(),
+                updateTransition: (update) => this.updateTransition(update),
                 isTransitionRecordDurable: () => this.persistence !== undefined,
                 prepare: async () => {
                     await this.loadTrackedEpoch()
@@ -607,15 +625,23 @@ export class WaMobileCoordinator {
         if (!epoch || epoch.companions.length === 0) {
             return []
         }
-        const serverJids = await this.queryOwnDeviceJids()
+        const seen = this.observeRoster(epoch)
+        // Only a hosted account can have the lookup end coexistence, so only then it skips the cache.
+        const fresh = this.isHostedAccount() || epoch.companions.some(isHostedCompanion)
+        const serverJids = await this.queryOwnDeviceJids(fresh)
         if (!serverJids || serverJids.length === 0) {
             return []
         }
         return this.pruneCompanionsToDevices(
-            epoch,
+            seen,
             new Set(serverJids.map((jid) => parseSignalAddressFromJid(jid).device)),
             true
         )
+    }
+
+    /** What a lookup is about to be compared with: the tracked links and the hosted links so far. */
+    private observeRoster(epoch: CompanionHostEpochState): RosterObservation {
+        return { companions: epoch.companions, hostedLinks: this.hostedLinks }
     }
 
     /**
@@ -634,13 +660,27 @@ export class WaMobileCoordinator {
     /**
      * Finishes the transition a restart cut short before the client reports itself open, and
      * fails the connect when it cannot: a send must not start on an identity in doubt.
+     * Resolves to `null` at once for a session with nothing that could be pending.
      *
      * @throws when the recovery fails, `identity_diverged` once the upload retries are spent.
      */
-    async recoverBeforeOpen(): Promise<void> {
-        if (!this.isMobilePrimary() || !this.authClient.getCurrentCredentials()?.meJid) {
-            return
+    recoverBeforeOpen(): Promise<void> | null {
+        if (!this.isRecoverable()) {
+            return null
         }
+        return this.recover()
+    }
+
+    /** A mobile primary that tracks nothing yet and has nowhere to read a record from has none. */
+    private isRecoverable(): boolean {
+        return (
+            this.isMobilePrimary() &&
+            Boolean(this.authClient.getCurrentCredentials()?.meJid) &&
+            (this.persistence !== undefined || this.epoch?.pendingTransition !== undefined)
+        )
+    }
+
+    private async recover(): Promise<void> {
         try {
             await this.coex.resumePendingTransition()
         } catch (error) {
@@ -651,6 +691,23 @@ export class WaMobileCoordinator {
             this.emitEvent('companion_host_error', normalized)
             throw normalized
         }
+    }
+
+    /**
+     * `true` while a transition still owes the identity its own prekey upload, which the
+     * server refuses from an ordinary one: nothing else may upload prekeys meanwhile. Reads
+     * the record on the first call only.
+     */
+    isIdentityUploadOwed(): boolean | Promise<boolean> {
+        if (!this.isMobilePrimary()) {
+            return false
+        }
+        const owed = (epoch: CompanionHostEpochState | null): boolean =>
+            epoch?.pendingTransition !== undefined && !epoch.pendingTransition.phase
+        if (this.epoch || !this.persistence) {
+            return owed(this.epoch)
+        }
+        return this.loadTrackedEpoch().then(owed)
     }
 
     /**
@@ -666,8 +723,9 @@ export class WaMobileCoordinator {
         if (!epoch || epoch.companions.some(isHostedCompanion)) {
             return
         }
+        const { hostedLinks } = this.observeRoster(epoch)
         if (await this.hostedDeviceAbsentOnServer()) {
-            this.unpairAfterHostedDeviceRemoval()
+            this.unpairAfterHostedDeviceRemoval(hostedLinks)
         }
     }
 
@@ -683,27 +741,23 @@ export class WaMobileCoordinator {
             return true
         }
         try {
-            await this.coex.resumePendingTransition()
+            await this.recover()
             return true
-        } catch (error) {
-            const normalized = toError(error)
-            this.logger.warn('resuming the interrupted account transition failed', {
-                message: normalized.message
-            })
-            this.emitEvent('companion_host_error', normalized)
+        } catch {
             return false
         }
     }
 
     /**
-     * Prunes tracked companions to those whose device slot is still in
-     * `serverDeviceIndexes`, persisting + emitting `companion_host_revoked` for
-     * each drop. Shared by the connect-time (`usync`) and `account_sync` paths.
-     * The hosted device missing from the list takes the account back to `E2EE`, so
-     * it only goes when `hostedAbsenceConfirmed`, or a fresh lookup agrees it is gone.
+     * Prunes the companions `seen` tracked before the lookup to those whose device slot is
+     * still in `serverDeviceIndexes`, persisting and emitting `companion_host_revoked` for each
+     * drop once the roster is saved. A link made after the observation is not covered by it,
+     * so it stays. Shared by the connect-time (`usync`) and `account_sync` paths. The hosted
+     * device missing from the list takes the account back to `E2EE`, so it only goes when
+     * `hostedAbsenceConfirmed`, or a fresh lookup agrees it is gone with no hosted link made since.
      */
     private async pruneCompanionsToDevices(
-        epoch: CompanionHostEpochState,
+        seen: RosterObservation,
         serverDeviceIndexes: ReadonlySet<number>,
         hostedAbsenceConfirmed: boolean
     ): Promise<readonly string[]> {
@@ -712,42 +766,42 @@ export class WaMobileCoordinator {
         let confirmed = hostedAbsenceConfirmed
         if (
             !confirmed &&
-            epoch.companions.some((companion) => isHostedCompanion(companion) && isGone(companion))
+            seen.companions.some((companion) => isHostedCompanion(companion) && isGone(companion))
         ) {
-            const linkedBefore = this.hostedLinks
             confirmed =
-                (await this.hostedDeviceAbsentOnServer()) && this.hostedLinks === linkedBefore
+                (await this.hostedDeviceAbsentOnServer()) && this.hostedLinks === seen.hostedLinks
         }
+        const covered = new Set(seen.companions.map(linkKey))
         let removedCompanions: readonly CompanionRecord[] = []
-        let keptCount = 0
         await this.commitEpoch((current) => {
             removedCompanions = current.companions.filter(
-                (companion) => isGone(companion) && (confirmed || !isHostedCompanion(companion))
+                (companion) =>
+                    covered.has(linkKey(companion)) &&
+                    isGone(companion) &&
+                    (confirmed || !isHostedCompanion(companion))
             )
             if (removedCompanions.length === 0) {
                 return current
             }
-            const kept = current.companions.filter(
-                (companion) => !removedCompanions.includes(companion)
-            )
-            keptCount = kept.length
-            return { ...current, companions: kept }
+            const gone = removedCompanions
+            const hosted = gone.some(isHostedCompanion)
+            this.afterEpochSaved(() => {
+                this.logger.info('reconciled companions with server device list', {
+                    removed: gone.length
+                })
+                for (const companion of gone) {
+                    this.emitEvent('companion_host_revoked', { deviceJid: companion.deviceJid })
+                }
+                if (hosted) {
+                    this.unpairAfterHostedDeviceRemoval(seen.hostedLinks)
+                }
+            })
+            return {
+                ...current,
+                companions: current.companions.filter((companion) => !gone.includes(companion))
+            }
         })
-        if (removedCompanions.length === 0) {
-            return []
-        }
-        const removed = removedCompanions.map((companion) => companion.deviceJid)
-        this.logger.info('reconciled companions with server device list', {
-            kept: keptCount,
-            removed: removed.length
-        })
-        for (const deviceJid of removed) {
-            this.emitEvent('companion_host_revoked', { deviceJid })
-        }
-        if (removedCompanions.some(isHostedCompanion)) {
-            this.unpairAfterHostedDeviceRemoval()
-        }
-        return removed
+        return removedCompanions.map((companion) => companion.deviceJid)
     }
 
     /**
@@ -766,8 +820,8 @@ export class WaMobileCoordinator {
      * The server dropped the hosted device: takes the account back to `E2EE`. Runs
      * in the background so the device-list handler that spotted it is not held up.
      */
-    private unpairAfterHostedDeviceRemoval(): void {
-        void this.coex.handleHostedDeviceRemovedByServer().catch((error) => {
+    private unpairAfterHostedDeviceRemoval(observedLinks: number): void {
+        void this.coex.handleHostedDeviceRemovedByServer(observedLinks).catch((error) => {
             const normalized = toError(error)
             this.logger.warn('unpairing after hosted device removal failed', {
                 message: normalized.message
@@ -811,7 +865,7 @@ export class WaMobileCoordinator {
         ) {
             return
         }
-        this.unpairAfterHostedDeviceRemoval()
+        this.unpairAfterHostedDeviceRemoval(this.hostedLinks)
     }
 
     /**
@@ -833,6 +887,7 @@ export class WaMobileCoordinator {
         if (!epoch || epoch.companions.length === 0) {
             return
         }
+        const seen = this.observeRoster(epoch)
         const serverDeviceIndexes = new Set<number>([0])
         for (const child of getNodeChildren(devices)) {
             if (child.tag !== WA_NODE_TAGS.DEVICE) {
@@ -844,7 +899,7 @@ export class WaMobileCoordinator {
             }
         }
         await this.pruneCompanionsToDevices(
-            epoch,
+            seen,
             serverDeviceIndexes,
             this.isOwnHostedRemovalSync(node)
         )
@@ -1468,7 +1523,7 @@ export class WaMobileCoordinator {
         const businessProduct = metadata.businessProduct || undefined
         const decision = decideFullHistoryOnDemand({
             isBusinessPrimary: this.isBusinessPrimary(),
-            hasHostedDevice: await this.hasHostedDevice(),
+            hasHostedDevice: await this.hasHostedDevice().catch(() => false),
             businessProduct,
             products: epoch.coexProducts ?? [],
             nowMs: this.now()
@@ -1736,66 +1791,101 @@ export class WaMobileCoordinator {
             throw new WaCoexError('remove_companions_failed', toError(error).message)
         }
         this.accountKeyIndexes = new Set([0])
-        let removed: readonly CompanionRecord[] = []
+        // The server's token is in hand: a roster that fails to save is saved by the next write.
         await this.commitEpoch((current) => {
-            removed = current.companions
+            for (const companion of current.companions) {
+                this.afterEpochSaved(() =>
+                    this.emitEvent('companion_host_revoked', { deviceJid: companion.deviceJid })
+                )
+            }
             return { ...current, companions: [] }
+        }).catch((error) => {
+            this.logger.warn('saving the roster after the removal failed', {
+                message: toError(error).message
+            })
         })
-        for (const companion of removed) {
-            this.emitEvent('companion_host_revoked', { deviceJid: companion.deviceJid })
-        }
         return coexToken
     }
 
     /**
-     * Starts a fresh ADV epoch: new raw id, no companions. `keepCoexProducts` keeps the consent
-     * across a transition into coex; leaving coex forgets it.
+     * Starts a fresh ADV epoch for the transition on record: new raw id, no companions, the
+     * record moved to its login phase in the same write. The record's `keepCoexProducts` keeps
+     * the consent across a transition into coex; leaving coex forgets it.
      */
-    private async resetAdvEpoch(options: {
-        readonly keepCoexProducts: boolean
-        readonly pendingTransition?: CoexPendingTransition
-    }): Promise<void> {
+    private async resetAdvEpoch(): Promise<void> {
         const rawId = await this.generateRawId()
-        await this.commitEpoch((current) => ({
-            rawId,
-            currentKeyIndex: ADV_EPOCH_RESET_KEY_INDEX,
-            companions: [],
-            ...(options.keepCoexProducts && current.coexProducts
-                ? { coexProducts: current.coexProducts }
-                : {}),
-            ...(options.pendingTransition ? { pendingTransition: options.pendingTransition } : {})
-        }))
+        await this.commitEpoch((current) => {
+            const pending = current.pendingTransition
+            return {
+                rawId,
+                currentKeyIndex: ADV_EPOCH_RESET_KEY_INDEX,
+                companions: [],
+                ...(pending?.keepCoexProducts && current.coexProducts
+                    ? { coexProducts: current.coexProducts }
+                    : {}),
+                ...(pending
+                    ? {
+                          pendingTransition: {
+                              reason: pending.reason,
+                              keepCoexProducts: pending.keepCoexProducts,
+                              phase: 'login' as const
+                          }
+                      }
+                    : {})
+            }
+        })
         this.accountKeyIndexes = new Set([0])
     }
 
-    private async writePendingTransition(transition: CoexPendingTransition | null): Promise<void> {
-        await this.commitEpoch((current) => {
-            const next = { ...current }
-            if (transition) {
-                next.pendingTransition = transition
-            } else {
-                delete next.pendingTransition
+    private async readTransition(): Promise<CoexPendingTransition | null> {
+        await this.epochCommits
+        return (await this.loadTrackedEpoch())?.pendingTransition ?? null
+    }
+
+    private async updateTransition(
+        update: (current: CoexPendingTransition | null) => CoexPendingTransition | null
+    ): Promise<CoexPendingTransition | null> {
+        let written: CoexPendingTransition | null = null
+        await this.commitEpoch((epoch) => {
+            const current = epoch.pendingTransition ?? null
+            const next = update(current)
+            written = next && current && phaseRank(next) < phaseRank(current) ? current : next
+            if (written === current) {
+                return epoch
             }
-            return next
+            const updated = { ...epoch }
+            if (written) {
+                updated.pendingTransition = written
+            } else {
+                delete updated.pendingTransition
+            }
+            return updated
         })
+        return written
     }
 
-    /** Device jids of this account as the server lists them now, bypassing the cache. */
+    /** Device jids of this account as the server lists them now, past the cache. */
     private async listServerDeviceJids(): Promise<readonly string[]> {
-        return (await this.queryOwnDeviceJids()) ?? []
+        const jids = await this.queryOwnDeviceJids()
+        if (!jids) {
+            throw new Error('the own device list could not be read')
+        }
+        return jids
     }
 
-    /** Like {@link listServerDeviceJids}, but a failed lookup is `null`, not an empty list. */
-    private async queryOwnDeviceJids(): Promise<readonly string[] | null> {
+    /**
+     * Like {@link listServerDeviceJids}, but a failed lookup is `null`, not an error. It skips
+     * the device-list cache unless `fresh` is `false`.
+     */
+    private async queryOwnDeviceJids(fresh = true): Promise<readonly string[] | null> {
         const meJid = this.authClient.getCurrentCredentials()?.meJid
         if (!meJid) {
             return null
         }
         try {
-            await this.invalidateOwnDeviceList()
-            const [synced] = await this.deviceSync.syncDeviceList([meJid], undefined, {
-                fresh: true
-            })
+            const [synced] = fresh
+                ? await this.deviceSync.syncDeviceList([meJid], undefined, { fresh: true })
+                : await this.deviceSync.syncDeviceList([meJid])
             return synced?.deviceJids ?? []
         } catch (error) {
             this.logger.debug('own device list lookup failed', { message: toError(error).message })
@@ -1855,6 +1945,10 @@ export class WaMobileCoordinator {
     }
 
     private async ensureEpoch(): Promise<CompanionHostEpochState> {
+        if (this.epochCreation) {
+            // The first save is still going: a write started now could be overwritten by it.
+            await this.epochCreation
+        }
         const tracked = await this.loadTrackedEpoch()
         if (tracked) {
             return tracked
@@ -1895,6 +1989,7 @@ export class WaMobileCoordinator {
                 await this.persist(next)
                 this.epochUnsaved = false
             }
+            this.runEpochEffects()
             return next
         })
         this.epochCommits = commit.then(
@@ -1902,6 +1997,25 @@ export class WaMobileCoordinator {
             () => undefined
         )
         return commit
+    }
+
+    /** Queues what reports an epoch change (an event, an unpairing) until that change is saved. */
+    private afterEpochSaved(effect: () => void): void {
+        this.epochEffects.push(effect)
+    }
+
+    private runEpochEffects(): void {
+        const effects = this.epochEffects
+        this.epochEffects = []
+        for (const effect of effects) {
+            try {
+                effect()
+            } catch (error) {
+                this.logger.warn('an effect of an epoch change failed', {
+                    message: toError(error).message
+                })
+            }
+        }
     }
 
     private async generateRawId(): Promise<number> {

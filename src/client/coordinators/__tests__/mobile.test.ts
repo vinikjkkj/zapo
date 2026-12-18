@@ -66,7 +66,10 @@ function mockDeps(config: {
     const keyShares: Array<{ deviceJid: string; keys: readonly WaAppStateSyncKey[] }> = []
     const protocolMessages: Array<{ deviceJid: string; protocolMessage: unknown }> = []
     const appStateMutations: Array<Record<string, unknown>> = []
-    const deviceSyncCalls = { count: 0 }
+    const deviceSyncCalls: { count: number; readonly argCounts: number[] } = {
+        count: 0,
+        argCounts: []
+    }
     const incomingHandlers: Array<(node: BinaryNode) => Promise<boolean>> = []
     const protocolHandlers: Array<(event: WaIncomingProtocolMessageEvent) => void> = []
     const credentials = config.meJid
@@ -105,8 +108,9 @@ function mockDeps(config: {
             }
         },
         deviceSync: {
-            syncDeviceList: () => {
+            syncDeviceList: (...args: unknown[]) => {
                 deviceSyncCalls.count += 1
+                deviceSyncCalls.argCounts.push(args.length)
                 return Promise.resolve([{ deviceJids: [...(config.serverDeviceJids ?? [])] }])
             }
         },
@@ -522,6 +526,38 @@ test('reconcileCompanions skips the server query when the tracked set is empty',
     })
     assert.deepEqual(await coordinator.reconcileCompanions(), [])
     assert.equal(deviceSyncCalls.count, 0)
+})
+
+test('reconcileCompanions reads the cached device list for a primary that does not host coex', async () => {
+    const primaryIdentity = await X25519.generateKeyPair()
+    const { deps, deviceSyncCalls } = mockDeps({
+        meJid: '5511999999999@s.whatsapp.net',
+        primaryIdentity,
+        serverDeviceJids: ['5511999999999@s.whatsapp.net', '5511999999999:9@s.whatsapp.net']
+    })
+    const coordinator = new WaMobileCoordinator({
+        ...deps,
+        persistence: {
+            load: () => ({
+                rawId: 1,
+                currentKeyIndex: 9,
+                companions: [
+                    {
+                        deviceJid: '5511999999999:9@s.whatsapp.net',
+                        keyIndex: 9,
+                        companionIdentityPublicKey: new Uint8Array([2]),
+                        addedAtSeconds: 2
+                    }
+                ]
+            }),
+            save: () => undefined
+        }
+    })
+
+    assert.deepEqual(await coordinator.reconcileCompanions(), [])
+
+    assert.equal(deviceSyncCalls.count, 1)
+    assert.deepEqual(deviceSyncCalls.argCounts, [1], 'the lookup is the plain, cacheable one')
 })
 
 test('reconcileCompanions never queries the server without a companion store', async () => {
