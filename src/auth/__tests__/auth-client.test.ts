@@ -217,6 +217,71 @@ test('WaAuthClient saves the adv account type again after the store refused it',
     assert.equal(auth.getCurrent()?.advAccountType, proto.ADVEncryptionType.HOSTED)
 })
 
+test('WaAuthClient saves the account type again when an older save finished while a newer one failed', async () => {
+    const auth = createInMemoryAuthStore(null)
+    const releases: Array<(outcome: 'ok' | 'fail') => void> = []
+    const order: string[] = []
+    let gated = false
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                ...auth.store,
+                save: (credentials) => {
+                    if (!gated) {
+                        return auth.store.save(credentials)
+                    }
+                    const label = credentials.advAccountType === undefined ? 'plain' : 'hosted'
+                    return new Promise<void>((resolve, reject) => {
+                        releases.push((outcome) => {
+                            order.push(`${label}:${outcome}`)
+                            if (outcome === 'fail') {
+                                reject(new Error('disk full'))
+                                return
+                            }
+                            void auth.store.save(credentials).then(resolve, reject)
+                        })
+                    })
+                }
+            },
+            signalStore: new WaSignalMemoryStore(),
+            preKeyStore: new WaPreKeyMemoryStore(),
+            socket: {
+                sendNode: async () => undefined,
+                query: async () => ({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    await client.loadOrCreateCredentials()
+
+    gated = true
+    const older = client.persistServerHasPreKeys(true)
+    const newer = client.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+    const newerOutcome = newer.then(
+        () => 'saved',
+        (error: Error) => error.message
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(releases.length, 1, 'the second save waits for the first')
+    releases[0]('ok')
+    await older
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(releases.length, 2)
+    releases[1]('fail')
+    assert.equal(await newerOutcome, 'disk full')
+    assert.deepEqual(order, ['plain:ok', 'hosted:fail'])
+    assert.equal(auth.getCurrent()?.advAccountType, undefined)
+
+    gated = false
+    await client.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+    assert.equal(
+        auth.getCurrent()?.advAccountType,
+        proto.ADVEncryptionType.HOSTED,
+        'the failed newer snapshot is saved by the retry'
+    )
+})
+
 test('WaAuthClient keeps the adv account type loaded from a stored session', async () => {
     const seed = new WaAuthClient(
         { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },

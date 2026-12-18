@@ -14,6 +14,7 @@ import type {
     WaSuccessPersistAttributes
 } from '@auth/types'
 import type { Logger } from '@infra/log/types'
+import { StoreLock } from '@infra/perf/StoreLock'
 import type { Proto } from '@proto'
 import { resolveWaDeviceIdentity, WA_NOTIFICATION_TYPES } from '@protocol/constants'
 import type { RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
@@ -72,8 +73,11 @@ export class WaAuthClient {
     private readonly socket: WaAuthClientDeps['socket']
     private readonly shortcakeFlow: WaShortcakeFlow | null
     private credentials: WaAuthCredentials | null
-    /** The credentials in memory were refused by the store: the next patch saves them again. */
-    private credentialsUnsaved = false
+    private readonly saveLock = new StoreLock()
+    /** Counts the credential changes made in memory; a save covers the revision it was taken at. */
+    private credentialsRevision = 0
+    /** Newest revision a completed save covers; a lower one than the current is unsaved, to be saved again. */
+    private savedRevision = 0
     private versionOverride: string | null = null
     private mobileAppVersionOverride: string | null = null
     /**
@@ -594,7 +598,7 @@ export class WaAuthClient {
         const next = buildNext(current)
         if (
             options.shouldPersist &&
-            !this.credentialsUnsaved &&
+            this.savedRevision === this.credentialsRevision &&
             !options.shouldPersist(current, next)
         ) {
             return current
@@ -618,17 +622,20 @@ export class WaAuthClient {
             registered: !!credentials?.meJid
         })
         this.credentials = credentials
-        this.credentialsUnsaved = true
-        await persistCredentials(
-            {
-                logger: this.logger,
-                authStore: this.authStore,
-                signalStore: this.signalStore,
-                preKeyStore: this.preKeyStore
-            },
-            credentials
+        this.credentialsRevision += 1
+        const revision = this.credentialsRevision
+        await this.saveLock.run('credentials', () =>
+            persistCredentials(
+                {
+                    logger: this.logger,
+                    authStore: this.authStore,
+                    signalStore: this.signalStore,
+                    preKeyStore: this.preKeyStore
+                },
+                credentials
+            )
         )
-        this.credentialsUnsaved = false
+        this.savedRevision = Math.max(this.savedRevision, revision)
     }
 
     private requireConnected(): void {
