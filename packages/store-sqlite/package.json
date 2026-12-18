@@ -1,6 +1,6 @@
 {
     "name": "@zapo-js/store-sqlite",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "description": "SQLite store provider for zapo-js",
     "license": "MIT",
     "author": "vinikjkkj <contact@vinicius.email> (https://github.com/vinikjkkj)",
