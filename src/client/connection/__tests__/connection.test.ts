@@ -300,7 +300,8 @@ function createRestartHarness(t: TestContext, options: { active?: boolean } = {}
         nodeTransport: { bindComms: () => undefined } as never,
         getPassiveTasks: () => null,
         clearStoredCredentials: async () => undefined,
-        onPostPairReconnected: () => log.push('post pair')
+        onPostPairReconnected: () => log.push('post pair'),
+        onCommsLost: () => log.push('comms lost')
     })
     const internals = manager as unknown as {
         comms: unknown
@@ -419,6 +420,31 @@ test('a replacement whose login times out is stopped and unbound', async (t) => 
 
     assert.equal(harness.newComms.stopCalls, 1)
     assert.equal(harness.manager.getComms(), null)
+})
+
+test('a replacement whose login times out tells the client its socket is gone, once', async (t) => {
+    const harness = createRestartHarness(t)
+
+    const restart = harness.manager.restartComms()
+    const failed = assert.rejects(restart, /login success not received/)
+    await settle()
+    t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS)
+    await failed
+
+    assert.equal(harness.log.filter((entry) => entry === 'comms lost').length, 1)
+    assert.ok(harness.log.indexOf('comms lost') > -1)
+})
+
+test('a replacement that a newer socket or a disconnect took the place of is not reported lost', async (t) => {
+    const harness = createRestartHarness(t)
+
+    const restart = harness.manager.restartComms()
+    const failed = assert.rejects(restart, /client disconnected/)
+    await settle()
+    await harness.manager.disconnect()
+    await failed
+
+    assert.equal(harness.log.includes('comms lost'), false)
 })
 
 test('a restart queued before a disconnect does not replace the socket the disconnect closes', async (t) => {

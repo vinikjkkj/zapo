@@ -124,7 +124,12 @@ import {
     toUserJid
 } from '@protocol/jid'
 import { WA_PRESENCE_TYPES } from '@protocol/presence'
-import type { WaConnectionCode, WaConnectionOpenReason, WaDisconnectReason } from '@protocol/stream'
+import {
+    WA_DISCONNECT_REASONS,
+    type WaConnectionCode,
+    type WaConnectionOpenReason,
+    type WaDisconnectReason
+} from '@protocol/stream'
 import { createOutboundRetryTracker } from '@retry/tracker'
 import type { WaRetryDecryptFailureContext } from '@retry/types'
 import { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
@@ -1038,6 +1043,15 @@ export function buildWaClientDependencies(input: {
         nodeTransport,
         getPassiveTasks: () => passiveTasks,
         clearStoredCredentials: runtime.clearStoredState,
+        onCommsLost: () => {
+            runtime.emitEvent('connection', {
+                status: 'close',
+                reason: WA_DISCONNECT_REASONS.COMMS_STOPPED,
+                code: null,
+                isLogout: false,
+                isNewLogin: false
+            })
+        },
         onPostPairReconnected: () => {
             runtime.emitEvent('connection', {
                 status: 'open',

@@ -21,6 +21,8 @@ interface WaConnectionManagerOptions {
     readonly getPassiveTasks: () => WaPassiveTasksCoordinator | null
     readonly clearStoredCredentials: () => Promise<void>
     readonly onPostPairReconnected: () => void
+    /** The client had a socket and a failed restart left it with none, without a close of its own. */
+    readonly onCommsLost?: () => void
 }
 
 interface LoginSuccessWait {
@@ -51,6 +53,7 @@ export class WaConnectionManager {
     private readonly getPassiveTasks: () => WaPassiveTasksCoordinator | null
     private readonly clearStoredCredentialsCallback: () => Promise<void>
     private readonly onPostPairReconnected: () => void
+    private readonly onCommsLost: () => void
     private comms: WaComms | null
     private clockSkewMs: number | null
     private mediaConnCache: WaMediaConn | null
@@ -73,6 +76,7 @@ export class WaConnectionManager {
         this.getPassiveTasks = options.getPassiveTasks
         this.clearStoredCredentialsCallback = options.clearStoredCredentials
         this.onPostPairReconnected = options.onPostPairReconnected
+        this.onCommsLost = options.onCommsLost ?? (() => undefined)
         this.comms = null
         this.clockSkewMs = null
         this.mediaConnCache = null
@@ -172,6 +176,7 @@ export class WaConnectionManager {
                 comms,
                 'failed to stop the replacement after a login timeout'
             )
+            this.onCommsLost()
         })
     }
 
@@ -393,6 +398,9 @@ export class WaConnectionManager {
             })
         } catch (error) {
             loggedIn.cancel()
+            if (this.comms === null && this.isLifecycleCurrent(lifecycleGeneration)) {
+                this.onCommsLost()
+            }
             throw error
         }
         return { loggedIn, comms: this.comms }
