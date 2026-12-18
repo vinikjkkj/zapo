@@ -121,7 +121,7 @@ interface WaContactUsernameWriterOptions extends WaApplyContactUsernamesOptions 
 const DEFAULT_BATCH_TIMEOUT_MS = 30_000
 const DEFAULT_DELETE_RETRY_DELAY_MS = 1_000
 
-/** Resolves `true` when `promise` settles first, `false` after `timeoutMs`. */
+/** Resolves `true` when `promise` settles (either way) first, `false` after `timeoutMs`. */
 async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<false>((resolve) => {
@@ -129,7 +129,13 @@ async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Prom
         timer.unref?.()
     })
     try {
-        return await Promise.race([promise.then(() => true), timeout])
+        return await Promise.race([
+            promise.then(
+                () => true,
+                () => true
+            ),
+            timeout
+        ])
     } finally {
         clearTimeout(timer)
     }
@@ -155,17 +161,25 @@ export function createContactUsernameWriter(
     const pendingRetries = new Map<string, WaContactUsernameUpdate>()
     let retryTimer: NodeJS.Timeout | null = null
     let chain: Promise<void> = Promise.resolve()
+    // Bumped when a drain runs out of time: work from before it can no longer
+    // write or schedule retries, while writes made afterwards still apply.
+    let generation = 0
 
     const run = async (
         updates: readonly WaContactUsernameUpdate[],
-        isRetry: boolean
+        isRetry: boolean,
+        runGeneration: number
     ): Promise<void> => {
         // A retry only applies the deletes that nothing newer has replaced.
         const pending = isRetry ? updates.filter((u) => pendingRetries.get(u.jid) === u) : updates
         for (const update of pending) pendingRetries.delete(update.jid)
         if (pending.length === 0) return
         let cancelled = false
-        const work = applyContactUsernames(options, pending, () => cancelled)
+        const work = applyContactUsernames(
+            options,
+            pending,
+            () => cancelled || runGeneration !== generation
+        )
         work.catch((error) => {
             options.logger.warn('failed to store contact usernames', {
                 count: pending.length,
@@ -182,7 +196,7 @@ export function createContactUsernameWriter(
             options.logger.warn('contact username batch timed out', { count: pending.length })
             deferred = pending
         }
-        if (deferred.length === 0) return
+        if (deferred.length === 0 || runGeneration !== generation) return
         // A newer batch for the same jid runs later on the chain and removes
         // this entry before the retry, which is always queued after it.
         for (const update of deferred) pendingRetries.set(update.jid, update)
@@ -190,7 +204,20 @@ export function createContactUsernameWriter(
     }
 
     const enqueue = (updates: readonly WaContactUsernameUpdate[], isRetry: boolean): void => {
-        chain = chain.then(() => run(updates, isRetry))
+        const enqueuedGeneration = generation
+        chain = chain
+            .then(() =>
+                enqueuedGeneration === generation
+                    ? run(updates, isRetry, enqueuedGeneration)
+                    : undefined
+            )
+            .catch((error) => {
+                // Never leave the chain rejected: later batches must still run.
+                options.logger.warn('failed to store contact usernames', {
+                    count: updates.length,
+                    message: toError(error).message
+                })
+            })
     }
 
     const retryNow = (): void => {
@@ -231,6 +258,10 @@ export function createContactUsernameWriter(
                 clearTimeout(retryTimer)
                 retryTimer = null
             }
+            // Cancel the work still running or queued, and let new writes start
+            // a fresh chain instead of waiting behind it.
+            generation += 1
+            chain = Promise.resolve()
         }
     }
 }

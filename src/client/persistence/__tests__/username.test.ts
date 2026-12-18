@@ -262,6 +262,57 @@ test('contact username writer applies batches in arrival order', async () => {
     assert.equal((await getByJid('1@lid'))?.username, 'later')
 })
 
+test('contact username writer keeps going after a batch whose store read throws', async () => {
+    const { contactStore, options } = queuedStore()
+    await contactStore.upsert({ jid: '5511@s.whatsapp.net', lastUpdatedMs: 1 })
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    contactStore.getByJid = async (jid) => {
+        if (jid === '5599@s.whatsapp.net') throw new Error('store down')
+        return getByJid(jid)
+    }
+    const writer = createContactUsernameWriter({ ...options, logger: createNoopLogger() })
+    writer.write([{ jid: '5599@s.whatsapp.net', username: 'x' }])
+    writer.write([{ jid: '5511@s.whatsapp.net', username: 'y' }])
+    await writer.drain(1_000)
+    await options.flushContacts()
+    assert.equal((await getByJid('5511@s.whatsapp.net'))?.username, 'y')
+})
+
+test('contact username writer cancels running work when the drain runs out of time', async () => {
+    const { contactStore, state, options } = queuedStore()
+    await contactStore.upsert({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    const getByJid = contactStore.getByJid.bind(contactStore)
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+        releaseRead = resolve
+    })
+    contactStore.getByJid = async (jid) => {
+        await readGate
+        return getByJid(jid)
+    }
+    const writer = createContactUsernameWriter({ ...options, logger: createNoopLogger() })
+    writer.write([{ jid: '1@lid', username: null }])
+    writer.write([{ jid: '2@lid', username: 'queued' }])
+    await writer.drain(20)
+    // The stuck read finishes after shutdown gave up: nothing it or the queued
+    // batch would write may land.
+    releaseRead()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual(state.queued, [])
+    // A write after the drain still applies.
+    writer.write([{ jid: '3@lid', username: 'fresh' }])
+    await writer.drain(1_000)
+    assert.deepEqual(
+        (state.queued as WaContactUpsert[]).map((record) => [record.jid, record.username]),
+        [['3@lid', 'fresh']]
+    )
+})
+
 test('contact username writer keeps deletes when slow flushes outlast the batch timeout', async () => {
     const { contactStore, state, options } = queuedStore()
     for (const n of [1, 2, 3, 4]) {
