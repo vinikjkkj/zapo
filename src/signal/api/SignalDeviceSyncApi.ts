@@ -134,15 +134,21 @@ export class SignalDeviceSyncApi {
 
     /**
      * Refreshes the device list for every JID in `userJids`. Returns the
-     * resolved per-user device JIDs (matches the on-store snapshot).
+     * resolved per-user device JIDs (matches the on-store snapshot). `fresh` skips the
+     * deduplication, so the answer is one the server gave after this call, not a lookup
+     * already in flight.
      */
     public syncDeviceList(
         userJids: readonly string[],
-        timeoutMs = this.defaultTimeoutMs
+        timeoutMs = this.defaultTimeoutMs,
+        options: { readonly fresh?: boolean } = {}
     ): Promise<readonly { readonly jid: string; readonly deviceJids: readonly string[] }[]> {
         const normalizedUsers = this.normalizeUsers(userJids)
         if (normalizedUsers.length === 0) {
             return Promise.resolve([])
+        }
+        if (options.fresh) {
+            return this.syncDeviceListInternal(normalizedUsers, timeoutMs)
         }
 
         const dedupKey = normalizedUsers.join(',')

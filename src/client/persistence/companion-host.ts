@@ -29,12 +29,12 @@ export interface CoexProductState {
 }
 
 /**
- * An account transition between `E2EE` and `HOSTED` that rotated the Signal identity but
- * whose prekey upload the server has not accepted yet. Written before the rotation and
- * dropped by the ADV epoch reset that ends the transition, so a restart in between finds
- * the local identity and the server's out of step and can resume the upload.
+ * An account transition between `E2EE` and `HOSTED` that has not finished: written before
+ * the Signal identity rotates and dropped once the fresh login that ends it succeeded, so a
+ * restart in between can tell which step it was cut at and resume from there.
  *
- * @sensitive `coexToken` authorizes the transition upload: encrypt it at rest like the epoch.
+ * @sensitive `coexToken` authorizes the transition upload: the application is responsible for
+ * its protection at rest, like the rest of the epoch.
  */
 export interface CoexPendingTransition {
     /** Reason the transition's prekey upload carries. */
@@ -43,6 +43,17 @@ export interface CoexPendingTransition {
     readonly coexToken?: string
     /** Whether the coex products (history consent) survive the epoch reset that ends it. */
     readonly keepCoexProducts: boolean
+    /**
+     * Identity public key (base64) the rotation replaces. While the account still holds it the
+     * rotation never happened; a record without it reads as rotated.
+     */
+    readonly replacesIdentity?: string
+    /** Why the way back to `E2EE` started; the removal of the companions it still owes uses it. */
+    readonly unpairReason?: 'user_initiated' | 'server_initiated' | 'pair_request_failure'
+    /** The removal of every companion is still owed; the answer of the server carries the token. */
+    readonly removalPending?: boolean
+    /** `login`: the upload is accepted and the account type flipped, only the fresh login is left. */
+    readonly phase?: 'login'
 }
 
 /**
@@ -96,6 +107,10 @@ interface SerializedEpoch {
  * list). For a database-backed store, implement the two-method
  * `CompanionHostPersistence` contract directly against your DB; there is no need
  * for a dedicated core store domain.
+ *
+ * @sensitive The file holds the `coex_token` of an unfinished account transition. It is written
+ * readable by its owner only, and not encrypted: protecting it at rest is the application's job,
+ * as for the auth credentials.
  */
 export function createFileCompanionHostPersistence(filePath: string): CompanionHostPersistence {
     return {
@@ -146,7 +161,7 @@ export function createFileCompanionHostPersistence(filePath: string): CompanionH
             }
             await mkdir(dirname(filePath), { recursive: true })
             const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
-            await writeFile(tempPath, JSON.stringify(serialized), 'utf8')
+            await writeFile(tempPath, JSON.stringify(serialized), { encoding: 'utf8', mode: 0o600 })
             await rename(tempPath, filePath)
         }
     }

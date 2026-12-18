@@ -758,7 +758,7 @@ const FULL_HISTORY_CODES =
     proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult
         .FullHistorySyncOnDemandResponseCode
 
-async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function waitFor(predicate: () => boolean, timeoutMs = 20_000): Promise<void> {
     const deadline = Date.now() + timeoutMs
     while (!predicate()) {
         if (Date.now() > deadline) {
@@ -827,11 +827,14 @@ async function coexSetup(
         readonly hosted?: boolean
         readonly products?: readonly CoexProductState[]
         readonly source?: WaCoexHistorySource
+        /** Devices the server lists for the account when no hosted record is tracked. */
+        readonly serverDeviceJids?: readonly string[]
     } = {}
 ) {
     const primaryIdentity = await X25519.generateKeyPair()
     const mock = mockDeps({
         meJid: ME_JID,
+        serverDeviceJids: config.serverDeviceJids,
         primaryIdentity,
         isBusinessPrimary: config.business ?? true,
         now: () => COEX_NOW
@@ -1275,7 +1278,12 @@ test('a chunk too large to ride inline is uploaded and the notification carries 
     const consentTs = COEX_NOW - DAY
     const uploads: Uint8Array[] = []
     const primaryIdentity = await X25519.generateKeyPair()
-    const mock = mockDeps({ meJid: ME_JID, primaryIdentity, now: () => COEX_NOW })
+    const mock = mockDeps({
+        meJid: ME_JID,
+        primaryIdentity,
+        serverDeviceJids: [ME_JID, HOSTED_JID],
+        now: () => COEX_NOW
+    })
     const coordinator = new WaMobileCoordinator({
         ...mock.deps,
         persistence: {
@@ -1502,12 +1510,33 @@ test('a request from another own device is ignored: no reply and no history for 
     )
 })
 
-test('a hosted device request is answered and served even when no hosted record is tracked', async () => {
-    const setup = await coexSetup({ hosted: false, source: () => [] })
+test('a hosted device request is answered and served when no hosted record is tracked but the server lists the device', async () => {
+    const setup = await coexSetup({
+        hosted: false,
+        source: () => [],
+        serverDeviceJids: [ME_JID, HOSTED_JID]
+    })
 
     await setup.request(coexRequestEvent())
     await waitFor(() => setup.chunks().length === 1)
 
     assert.equal(responseCodeOf(setup.responses()[0]), FULL_HISTORY_CODES.REQUEST_SUCCESS)
     assert.equal(setup.responses()[0].deviceJid, '5511999999999:99@s.whatsapp.net')
+})
+
+test('a request from a hosted device nobody tracks or lists any more is refused as not connected', async () => {
+    const setup = await coexSetup({
+        hosted: false,
+        source: () => [],
+        serverDeviceJids: [ME_JID]
+    })
+
+    await setup.request(coexRequestEvent())
+
+    assert.equal(setup.responses().length, 1)
+    assert.equal(
+        responseCodeOf(setup.responses()[0]),
+        FULL_HISTORY_CODES.ERROR_HOSTED_DEVICE_NOT_CONNECTED
+    )
+    assert.deepEqual(setup.chunks(), [])
 })

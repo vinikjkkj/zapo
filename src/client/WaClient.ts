@@ -531,10 +531,11 @@ class WaClientImpl extends EventEmitter {
         this.acceptingIncomingEvents = true
         this.connectPromise = this.deps.connectionManager
             .connect((frame) => this.handleIncomingFrame(frame))
-            .then(() => {
+            .then(async () => {
                 if (!this.deps.authClient.getCurrentCredentials()?.meJid) {
                     return
                 }
+                await this.deps.mobileCoordinator.recoverBeforeOpen()
                 this.emit('connection', {
                     status: 'open',
                     reason: 'connected',

@@ -41,6 +41,8 @@ export interface PairDeviceResult {
     readonly companionPropsBytes: Uint8Array | null
     /** Timestamp the server wants the ADV identity re-signed with. */
     readonly retryTimestampSeconds: number | null
+    /** `true` when the answer carries a `<retry-ts>` whose value is no timestamp. */
+    readonly malformedRetryTimestamp: boolean
 }
 
 /**
@@ -55,6 +57,7 @@ export function parsePairDeviceResult(result: BinaryNode): PairDeviceResult {
     return {
         deviceJid: find(WA_NODE_TAGS.DEVICE)?.attrs.jid ?? null,
         companionPropsBytes: getNodeBytesContent(find(WA_NODE_TAGS.COMPANION_PROPS)) ?? null,
-        retryTimestampSeconds: parseOptionalInt(retryTs) ?? null
+        retryTimestampSeconds: parseOptionalInt(retryTs) ?? null,
+        malformedRetryTimestamp: retryTs !== undefined && parseOptionalInt(retryTs) === undefined
     }
 }

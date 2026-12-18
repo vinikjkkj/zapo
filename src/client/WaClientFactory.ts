@@ -1582,6 +1582,7 @@ export function buildWaClientDependencies(input: {
         subscribeProtocolMessage: runtime.subscribeProtocolMessage,
         stores: sessionStore,
         waitForPassiveTasks: () => passiveTasks.whenIdle(),
+        holdPrekeyWork: () => passiveTasks.holdPqWork(),
         reconnect: async () => {
             await connectionManager?.restartComms()
         },
