@@ -198,6 +198,16 @@ test('hosted primary drops only its own hosted device from a live-location fanou
     ])
 })
 
+test('a live location sent to the own account still leaves the own hosted device out', async () => {
+    const fanout = await createHostedPrimaryResolver(true).resolveDirectFanoutDeviceJids(
+        '551100000000@lid',
+        '551100000000:1@lid',
+        { liveLocation: true }
+    )
+    assert.ok(!fanout.includes('551100000000:99@hosted.lid'))
+    assert.ok(fanout.includes('551100000000:2@lid'))
+})
+
 test('a session that is not a hosted primary keeps own hosted device even for live location', async () => {
     const fanout = await createHostedPrimaryResolver(false).resolveDirectFanoutDeviceJids(
         '6116570308623@lid',

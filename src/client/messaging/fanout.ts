@@ -78,7 +78,11 @@ export function createDeviceFanoutResolver(options: {
                 fanout.add(recipientUserJid)
             } else {
                 for (let index = 0; index < recipientDevices.length; index += 1) {
-                    fanout.add(recipientDevices[index])
+                    const deviceJid = recipientDevices[index]
+                    if (omitOwnHosted && isOwnHostedDeviceJid(deviceJid)) {
+                        continue
+                    }
+                    fanout.add(deviceJid)
                 }
             }
 
