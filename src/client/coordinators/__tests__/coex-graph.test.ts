@@ -634,6 +634,31 @@ test('callGraph does not renew a rejected token with the handshake of another ac
     assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 1)
 })
 
+test('callGraph keeps the OAuth error when the credentials were cleared during the request', async () => {
+    const oauth = new WaMetaGraphError('oauth_error', 'meta graph error 190: expired', {
+        errors: [{ message: 'expired', errorCode: 190 }]
+    })
+    const harness = createHarness({
+        script: ({ context }) => {
+            if (context === 'coex.smb-nonce-request') {
+                void deliverLater(() => harness.deliverNotification(nonceNotification('NONCE-1')))
+                return RESULT
+            }
+            return sessionResult('token-a')
+        },
+        graph: () => {
+            harness.state.meJid = undefined
+            return oauth
+        }
+    })
+
+    await assert.rejects(
+        () => harness.coordinator.callGraph('123', {}),
+        (error: unknown) => error === oauth
+    )
+    assert.equal(harness.graphRequests.length, 1)
+})
+
 test('callGraph gives up when the renewed token is rejected too', async () => {
     const oauth = new WaMetaGraphError('oauth_error', 'meta graph error 190: expired', {
         errors: [{ message: 'expired', errorCode: 190 }]

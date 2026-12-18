@@ -214,7 +214,7 @@ export class WaCoexGraphCoordinator {
             if (!(error instanceof WaMetaGraphError) || !error.isOAuthError) {
                 throw error
             }
-            if (this.requireSelfJid() !== selfJid) {
+            if (this.currentSelfJid() !== selfJid) {
                 this.logger.debug(
                     'smb access token rejected after an account change, not renewing',
                     {
@@ -433,12 +433,17 @@ export class WaCoexGraphCoordinator {
         return true
     }
 
-    private requireSelfJid(): string {
+    private currentSelfJid(): string | null {
         const meJid = this.authClient.getCurrentCredentials()?.meJid
-        if (!meJid) {
+        return meJid ? toUserJid(meJid) : null
+    }
+
+    private requireSelfJid(): string {
+        const selfJid = this.currentSelfJid()
+        if (!selfJid) {
             throw new Error('coex graph requires a registered session (no meJid)')
         }
-        return toUserJid(meJid)
+        return selfJid
     }
 }
 
