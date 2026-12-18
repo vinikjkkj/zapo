@@ -128,9 +128,6 @@ export class FakeRelay {
     hasConnection(): boolean {
         return this.connected
     }
-    sendBacklog(): number {
-        return 0
-    }
     getConnectedCount(): number {
         return this.connected ? 1 : 0
     }

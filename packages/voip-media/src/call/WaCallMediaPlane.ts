@@ -67,13 +67,6 @@ const MAX_TRACKED_PEER_APP_DATA_SSRCS = 32
 /** Video streams a group sender may send at once: main and secondary. */
 const VIDEO_STREAMS_PER_SENDER = 2
 
-/**
- * Relay channel backlog past which our video waits for its next key frame instead of queueing
- * behind it: WhatsApp's `voip_settings.vid_rc.sctp_buffer_high_threshold_bytes`. Every packet
- * queued behind the backlog, audio included, arrives that much later.
- */
-export const VIDEO_CONGESTION_BACKLOG_BYTES = 15_000
-
 const REED_SOLOMON_FEC_PAYLOAD_STRIDE = 3
 
 /**
@@ -181,8 +174,6 @@ export interface WaCallMediaStats {
     /** Any other failure: a malformed packet, or an exception past decryption. */
     readonly srtpOtherErrors: number
     readonly videoFramesSent: number
-    /** Our access units dropped whole while the relay link was congested. */
-    readonly videoFramesShed: number
     readonly videoPacketsReceived: number
     readonly videoFecDiscarded: number
     readonly decoded: number
@@ -686,6 +677,15 @@ export class WaCallMediaPlane {
     }
 
     /**
+     * Bytes the relay link holds unsent, which everything sent next waits behind, audio included.
+     * A video host skips frames before encoding them while it is high: one dropped once encoded
+     * breaks the stream until a key frame, and that key frame adds to the backlog.
+     */
+    sendBacklog(): number {
+        return this.flowing ? this.sctpRelay.sendBacklog() : 0
+    }
+
+    /**
      * Sends one Annex-B H.264 access unit and returns the RTP packet count, or 0 when video
      * cannot go out yet or is held for the peer. The stream opens on a key frame.
      * `timestampUs` may use any epoch: it is mapped onto the call's media clock.
@@ -701,11 +701,6 @@ export class WaCallMediaPlane {
             !data.length
         )
             return 0
-        const backlog = this.sctpRelay.sendBacklog()
-        if (backlog > VIDEO_CONGESTION_BACKLOG_BYTES) {
-            this.outboundVideo.shedFrame(backlog)
-            return 0
-        }
         return this.outboundVideo.sendFrame(
             this.videoRtpSession,
             data,
@@ -775,7 +770,6 @@ export class WaCallMediaPlane {
             srtpAuthFailures: this.srtpAuthFailureCount,
             srtpOtherErrors: this.srtpOtherErrorCount,
             videoFramesSent: this.outboundVideo.framesSent,
-            videoFramesShed: this.outboundVideo.framesShed,
             videoPacketsReceived: this.videoRecvPackets,
             videoFecDiscarded: this.reedSolomonFecPackets,
             decoded,

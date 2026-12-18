@@ -49,7 +49,6 @@ interface PlaneInternals {
         setMediaFlowing: () => void
         sendMedia: (data: ArrayBuffer) => void
         hasConnection: () => boolean
-        sendBacklog: () => number
         cleanup: () => void
         setSubscriptionSsrc: (ssrc: number) => void
         resendSubscriptions: () => void
@@ -93,7 +92,6 @@ async function createPlane(): Promise<FecHarness> {
         setMediaFlowing: () => {},
         sendMedia: () => {},
         hasConnection: () => true,
-        sendBacklog: () => 0,
         cleanup: () => {},
         setSubscriptionSsrc: () => {},
         resendSubscriptions: () => {}
