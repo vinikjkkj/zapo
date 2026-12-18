@@ -42,7 +42,6 @@ import type {
     WaRetryOutboundState
 } from '@retry/types'
 import type { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
-import type { SignalMissingPreKeysSyncApi } from '@signal/api/SignalMissingPreKeysSyncApi'
 import { generatePreKeyPair } from '@signal/registration/keygen'
 import {
     deleteSessionScopes,
@@ -52,7 +51,7 @@ import {
 } from '@signal/session/pq-scope'
 import type { SignalSessionResolver } from '@signal/session/resolver'
 import type { SignalProtocol } from '@signal/session/SignalProtocol'
-import type { KyberPreKeyRecord, SignalPreKeyBundle } from '@signal/types'
+import type { KyberPreKeyRecord } from '@signal/types'
 import { hasPqPreKeyStore, type WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaRetryStore } from '@store/contracts/retry.store'
 import type { WaSenderKeyStore } from '@store/contracts/sender-key.store'
@@ -76,7 +75,6 @@ interface WaRetryCoordinatorOptions {
     readonly signalProtocol: SignalProtocol
     readonly sessionResolver: SignalSessionResolver
     readonly signalDeviceSync: SignalDeviceSyncApi
-    readonly signalMissingPreKeysSync: SignalMissingPreKeysSyncApi
     readonly messageClient: WaMessageClient
     readonly sendNode: (node: BinaryNode) => Promise<void>
     readonly getCurrentCredentials: () => WaAuthCredentials | null
@@ -570,7 +568,6 @@ export class WaRetryCoordinator {
         const sessionReady = await this.updateLocalSessionFromRetryRequest(
             request,
             requesterJid,
-            requesterAddress,
             requesterNormalizedDeviceJid
         )
         if (!sessionReady) {
@@ -754,7 +751,6 @@ export class WaRetryCoordinator {
     private async updateLocalSessionFromRetryRequest(
         request: WaParsedRetryRequest,
         requesterJid: string,
-        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requesterNormalizedDeviceJid: string
     ): Promise<boolean> {
         const credentials = this.deps.getCurrentCredentials()
@@ -828,7 +824,6 @@ export class WaRetryCoordinator {
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
-                requesterAddress,
                 sessionAddress,
                 requesterNormalizedDeviceJid
             )
@@ -839,26 +834,17 @@ export class WaRetryCoordinator {
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
-                requesterAddress,
                 sessionAddress,
                 requesterNormalizedDeviceJid
             )
         }
 
-        const fetched = await this.fetchMissingPreKeysSession(
-            requesterJid,
-            requesterAddress,
-            requesterNormalizedDeviceJid,
-            request.regId
-        )
-        if (!fetched) {
+        if (!(await this.establishRequesterSession(requesterNormalizedDeviceJid, sessionAddress))) {
             return false
         }
-        await this.deps.signalProtocol.establishOutgoingSession(sessionAddress, fetched)
         return this.applySessionBaseKeyPolicy(
             request,
             requesterJid,
-            requesterAddress,
             sessionAddress,
             requesterNormalizedDeviceJid
         )
@@ -916,7 +902,6 @@ export class WaRetryCoordinator {
     private async applySessionBaseKeyPolicy(
         request: WaParsedRetryRequest,
         requesterJid: string,
-        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         sessionAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requesterNormalizedDeviceJid: string
     ): Promise<boolean> {
@@ -955,17 +940,7 @@ export class WaRetryCoordinator {
             remoteRetryCount: request.retryCount,
             ...getRemoteRetryReasonLogFields(request.retryReason)
         })
-        const fetched = await this.fetchMissingPreKeysSession(
-            requesterJid,
-            requesterAddress,
-            requesterNormalizedDeviceJid,
-            request.regId
-        )
-        if (!fetched) {
-            return false
-        }
-        await this.deps.signalProtocol.establishOutgoingSession(sessionAddress, fetched)
-        return true
+        return this.establishRequesterSession(requesterNormalizedDeviceJid, sessionAddress)
     }
 
     private async markRetryRequesterSenderKeyAsStale(
@@ -994,48 +969,26 @@ export class WaRetryCoordinator {
         }
     }
 
-    private async fetchMissingPreKeysSession(
-        requesterJid: string,
-        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+    /**
+     * Builds a session for a requester that has none, from a freshly fetched key bundle. A
+     * `key_fetch` does not work here: it leaves out a device whose registration id is current.
+     */
+    private async establishRequesterSession(
         requesterNormalizedDeviceJid: string,
-        requesterRegistrationId: number
-    ): Promise<SignalPreKeyBundle | null> {
-        const requesterLogger = this.deps.logger.child({ requester: requesterJid })
+        sessionAddress: ReturnType<typeof parseSignalAddressFromJid>
+    ): Promise<boolean> {
         try {
-            const results = await this.deps.signalMissingPreKeysSync.fetchMissingPreKeys([
-                {
-                    userJid: `${requesterAddress.user}@${requesterAddress.server}`,
-                    devices: [
-                        {
-                            deviceId: requesterAddress.device,
-                            registrationId: requesterRegistrationId
-                        }
-                    ]
-                }
-            ])
-            const first = results[0]
-            if (!first || !('devices' in first)) {
-                requesterLogger.debug('missing prekeys fetch returned user error', {
-                    errorText: first && 'errorText' in first ? first.errorText : 'unknown'
-                })
-                return null
-            }
-
-            const matched = first.devices.find(
-                (device) => normalizeDeviceJid(device.deviceJid) === requesterNormalizedDeviceJid
+            await this.deps.sessionResolver.ensureSession(
+                sessionAddress,
+                requesterNormalizedDeviceJid
             )
-            if (!matched) {
-                requesterLogger.debug('missing prekeys fetch did not return requested device', {
-                    devices: first.devices.length
-                })
-                return null
-            }
-            return matched.bundle
+            return true
         } catch (error) {
-            requesterLogger.debug('failed to fetch missing prekeys for retry requester', {
+            this.deps.logger.debug('failed to build a session for retry requester', {
+                requester: requesterNormalizedDeviceJid,
                 message: toError(error).message
             })
-            return null
+            return false
         }
     }
 
