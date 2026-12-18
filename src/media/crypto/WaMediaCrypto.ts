@@ -295,19 +295,6 @@ export class WaMediaCrypto {
             `zapo-enc-${Date.now()}-${Math.random().toString(36).slice(2)}`
         )
         const output = createWriteStream(filePath)
-        // The pump settles on 'finish', but a WriteStream can still fail
-        // while closing (flush/close errors surface after 'finish'). Own the
-        // stream until 'close': keep an error handler attached the whole
-        // time, await closure, and propagate any close error instead of
-        // leaving it unhandled or stat-ing a file that failed to flush.
-        let outputError: Error | undefined
-        const onOutputError = (error: Error): void => {
-            outputError ??= error
-        }
-        output.on('error', onOutputError)
-        const closed = new Promise<void>((resolve) => {
-            output.once('close', () => resolve())
-        })
         try {
             const metadata = await pumpEncryption(
                 plaintext,
@@ -317,23 +304,11 @@ export class WaMediaCrypto {
                 options?.firstFrameLength,
                 options?.expectedFileSize
             )
-            await closed
-            if (outputError) {
-                throw outputError
-            }
             const fileSize = (await stat(filePath)).size
             return { filePath, fileSize, ...metadata }
         } catch (error) {
-            // The pump destroys the output on failure; destroy again so a
-            // failure before the pump took ownership cannot leave the file
-            // open, then wait for it to actually close before unlinking so
-            // removal cannot race it.
-            output.destroy()
-            await closed
             await unlink(filePath).catch(() => undefined)
             throw error
-        } finally {
-            output.off('error', onOutputError)
         }
     }
 
@@ -399,19 +374,6 @@ async function pumpEncryption(
     hmac.update(keys.iv)
     sidecar?.push(keys.iv)
 
-    // If the consumer destroys the output (with or without an error) while
-    // the pump is blocked reading a stalled source, break that read so the
-    // metadata promise settles instead of waiting for a future chunk.
-    const onOutputGone = (error?: Error): void => {
-        if (!output.writableEnded && !plaintext.destroyed) {
-            plaintext.destroy(error ?? new Error('encryption output closed before it finished'))
-        }
-    }
-    const onOutputError = (error: Error): void => onOutputGone(error)
-    const onOutputClose = (): void => onOutputGone()
-    output.once('error', onOutputError)
-    output.once('close', onOutputClose)
-
     const consumeCiphertext = async (raw: Buffer): Promise<void> => {
         if (raw.byteLength === 0) return
         const bytes = toBytesView(raw)
@@ -461,24 +423,8 @@ async function pumpEncryption(
         }
     } catch (error) {
         const normalized = toError(error)
-        // Install the fallback before destroying: destroy(error) sets
-        // `destroyed` synchronously, but the 'error' event is emitted on a
-        // later tick (`closed` only flips once 'close' fires) and must never
-        // be left without a listener.
-        if (output.listenerCount('error') <= 1) {
-            output.once('error', () => undefined)
-        }
         output.destroy(normalized)
         throw normalized
-    } finally {
-        // On success no fallback listener is left behind on purpose: the
-        // output has finished, so ownership passes to the caller.
-        // encryptReadable's consumer owns the readable side (and any error
-        // it raises after finish), while encryptToFile keeps its own error
-        // handler on the file stream until 'close'. Only the failure path
-        // above installs a fallback, for the destroy(error) it triggers.
-        output.off('error', onOutputError)
-        output.off('close', onOutputClose)
     }
 }
 
@@ -486,62 +432,27 @@ async function writeChunkToWritable(stream: Writable, chunk: Uint8Array): Promis
     if (chunk.byteLength === 0) {
         return
     }
-    if (stream.destroyed || stream.writableEnded) {
-        throw stream.errored ?? new Error('cannot write to a destroyed stream')
-    }
     if (stream.write(chunk)) {
         return
     }
     await new Promise<void>((resolve, reject) => {
-        const settle = (error?: Error): void => {
-            stream.off('drain', onDrain)
+        const onDrain = (): void => {
             stream.off('error', onError)
-            stream.off('close', onClose)
-            if (error) {
-                reject(error)
-            } else {
-                resolve()
-            }
+            resolve()
         }
-        const onDrain = (): void => settle()
-        const onError = (err: Error): void => settle(err)
-        // destroy() without an error emits only 'close'; the pending write
-        // must still settle instead of waiting for a drain that never comes.
-        const onClose = (): void =>
-            settle(stream.errored ?? new Error('stream closed while a write was pending'))
+        const onError = (err: Error): void => {
+            stream.off('drain', onDrain)
+            reject(err)
+        }
         stream.once('drain', onDrain)
         stream.once('error', onError)
-        stream.once('close', onClose)
     })
 }
 
 async function endWritable(stream: Writable): Promise<void> {
-    if (stream.destroyed) {
-        throw stream.errored ?? new Error('cannot end a destroyed stream')
-    }
     return new Promise((resolve, reject) => {
-        const settle = (error?: Error): void => {
-            stream.off('error', onError)
-            stream.off('close', onClose)
-            if (error) {
-                reject(error)
-            } else {
-                resolve()
-            }
-        }
-        const onError = (err: Error): void => settle(err)
-        const onClose = (): void =>
-            settle(stream.errored ?? new Error('stream closed before it finished'))
-        stream.once('error', onError)
-        stream.once('close', onClose)
-        stream.end((error?: Error | null) => {
-            if (error && stream.listenerCount('error') <= 1) {
-                // The matching 'error' event may still be pending emission
-                // after settle() detaches onError; never leave it unhandled.
-                stream.once('error', () => undefined)
-            }
-            settle(error ?? undefined)
-        })
+        stream.on('error', reject)
+        stream.end(() => resolve())
     })
 }
 

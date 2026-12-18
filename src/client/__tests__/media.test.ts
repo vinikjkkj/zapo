@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { Agent as HttpAgent } from 'node:http'
 import { Agent as HttpsAgent } from 'node:https'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import test from 'node:test'
 
 import { downloadMediaMessage } from '@client/media'
@@ -163,8 +164,49 @@ test('downloadMediaMessage falls back to plaintext channel media and verifies sh
     )
 
     assert.deepEqual(await readStream(stream), bytes)
-    assert.equal(captured?.url, 'https://mmg.whatsapp.net/v/abc')
     assert.equal(captured?.directPath, '/v/abc')
+    assert.equal(captured?.url, undefined, 'url may point to the encrypted original')
+})
+
+test('downloadMediaMessage uses the url of plaintext media only without a directPath', async () => {
+    let captured: Record<string, unknown> | undefined
+    const transfer = fakePlaintextTransfer(
+        (req) => {
+            captured = req
+        },
+        Readable.from([new Uint8Array([1])])
+    )
+    await readStream(
+        await downloadMediaMessage(
+            { stickerMessage: { url: 'https://mmg.whatsapp.net/o1/v/abc' } },
+            { transfer }
+        )
+    )
+
+    assert.equal(captured?.url, 'https://mmg.whatsapp.net/o1/v/abc')
+    assert.equal(captured?.directPath, undefined)
+})
+
+test('downloadMediaMessage ties a plaintext stream to its response both ways', async () => {
+    const message = { imageMessage: { directPath: '/i/abc', fileSha256: new Uint8Array(32) } }
+    const failing = new PassThrough()
+    failing.write(new Uint8Array(10))
+    const failed = await downloadMediaMessage(message, {
+        transfer: fakePlaintextTransfer(() => undefined, failing)
+    })
+    setImmediate(() => failing.destroy(new Error('connection lost')))
+    await assert.rejects(() => readStream(failed), /connection lost/)
+
+    const open = new PassThrough()
+    open.write(new Uint8Array(10))
+    const dropped = await downloadMediaMessage(message, {
+        transfer: fakePlaintextTransfer(() => undefined, open)
+    })
+    const closed = once(open, 'close').catch(() => undefined)
+    dropped.on('error', () => undefined)
+    dropped.destroy()
+    await closed
+    assert.equal(open.destroyed, true)
 })
 
 test('downloadMediaMessage rejects plaintext media whose sha256 does not match', async () => {

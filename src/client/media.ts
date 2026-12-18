@@ -683,7 +683,8 @@ async function downloadPlaintextMedia(
     options: WaDownloadMediaMessageOptions
 ): Promise<Readable> {
     const response = await transfer.downloadStream({
-        url: payload.url,
+        // On a sticker forwarded to a channel `url` still points to the encrypted original.
+        url: payload.directPath ? undefined : payload.url,
         directPath: payload.directPath,
         agent: toProxyAgent(options.proxy),
         timeoutMs: options.timeoutMs,
@@ -726,10 +727,7 @@ async function downloadPlaintextMedia(
             cb()
         }
     })
-    const source = response.body
-    source.once('error', (error) => verify.destroy(error))
-    verify.once('close', () => {
-        if (!source.destroyed) source.destroy()
-    })
-    return source.pipe(verify)
+    // Ties both lifetimes: a failed response errors `verify`, and dropping `verify` closes it.
+    void pipeline(response.body, verify).catch(() => undefined)
+    return verify
 }
