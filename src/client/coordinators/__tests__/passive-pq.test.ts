@@ -833,6 +833,37 @@ test('a classic upload asked for during a hold waits for the release and reads t
     assert.deepEqual([...identity], [...toRawPubKey(registration.identityKeyPair.pubKey)])
 })
 
+test('a hold that begins while the record is being read still holds the classic work back', async () => {
+    const answers: Array<(owed: boolean) => void> = []
+    const digests: number[] = []
+    const harness = await buildHarness({
+        serverHasPreKeys: false,
+        policy: DISABLED,
+        digest: () => {
+            digests.push(harness.sent.length)
+            return { valid: false, shouldReupload: false, preKeyCount: 1 }
+        },
+        uploadOwed: () =>
+            new Promise<boolean>((resolve) => {
+                answers.push(resolve)
+            })
+    })
+    const upload = harness.coordinator.handlePreKeyLowNotification()
+    const digest = harness.coordinator.handleDigestNotification()
+    const release = await harness.coordinator.holdPrekeyWork()
+    answers.splice(0).forEach((answer) => answer(false))
+    await delay(30)
+    assert.equal(harness.sent.length, 0, 'no upload while held')
+    assert.equal(digests.length, 0, 'no digest check while held')
+
+    release()
+    await waitFor(() => answers.length === 2, 'the work did not start over')
+    answers.splice(0).forEach((answer) => answer(false))
+    await Promise.all([upload, digest])
+    assert.equal(harness.sent[0]?.context, 'prekeys.upload')
+    assert.equal(digests.length, 1)
+})
+
 test('no prekey work goes out while a transition owes the identity its upload', async () => {
     let owed = true
     const harness = await buildHarness({

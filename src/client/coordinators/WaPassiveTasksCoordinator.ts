@@ -277,9 +277,14 @@ export class WaPassiveTasksCoordinator {
             return this.validateDigestAndRecoverPreKeys()
         }
         const owed = this.runtime.isIdentityUploadOwed?.()
-        if (owed && (await owed)) {
-            this.logger.debug('signal digest check skipped: a transition owes the upload')
-            return
+        if (owed) {
+            if (await owed) {
+                this.logger.debug('signal digest check skipped: a transition owes the upload')
+                return
+            }
+            if (this.holds > 0) {
+                return this.validateDigestAndRecoverPreKeys()
+            }
         }
         try {
             const validation = prefetchedLocalKeyBundle
@@ -347,7 +352,8 @@ export class WaPassiveTasksCoordinator {
                 this.logger.debug('prekey upload skipped: a transition owes the upload')
                 return undefined
             }
-            return upload()
+            // A hold may have begun during the wait.
+            return this.holds > 0 ? this.uploadPreKeysIfMissing() : upload()
         })
     }
 

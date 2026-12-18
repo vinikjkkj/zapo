@@ -282,6 +282,48 @@ test('WaAuthClient saves the account type again when an older save finished whil
     )
 })
 
+test('WaAuthClient clears the store after the saves already waiting, so none brings it back', async () => {
+    const auth = createInMemoryAuthStore(null)
+    const releases: Array<() => void> = []
+    let gated = false
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                ...auth.store,
+                save: async (credentials) => {
+                    if (gated) {
+                        await new Promise<void>((resolve) => releases.push(resolve))
+                    }
+                    await auth.store.save(credentials)
+                }
+            },
+            signalStore: new WaSignalMemoryStore(),
+            preKeyStore: new WaPreKeyMemoryStore(),
+            socket: {
+                sendNode: async () => undefined,
+                query: async () => ({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    await client.loadOrCreateCredentials()
+
+    gated = true
+    const saves = [
+        client.persistServerHasPreKeys(true),
+        client.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+    ]
+    await new Promise((resolve) => setImmediate(resolve))
+    const cleared = client.clearStoredCredentials()
+    assert.equal(client.getCurrentCredentials(), null, 'the memory is cleared at once')
+    gated = false
+    releases.forEach((release) => release())
+    await Promise.all([...saves, cleared])
+
+    assert.equal(auth.getCurrent(), null)
+})
+
 test('WaAuthClient keeps the adv account type loaded from a stored session', async () => {
     const seed = new WaAuthClient(
         { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },

@@ -63,6 +63,58 @@ test('persistSignalIdentity swaps the identity in credentials and the signal sto
     assert.equal(await preKeyStore.getServerHasPreKeys(), false)
 })
 
+test('mirrorSignalIdentity saves a rotated identity whose save failed before it mirrors it', async () => {
+    const saved: { current: WaAuthCredentials | null } = { current: null }
+    let failing = false
+    const signalStore = new WaSignalMemoryStore()
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                load: () => Promise.resolve(saved.current),
+                save: (credentials) => {
+                    if (failing) {
+                        return Promise.reject(new Error('disk full'))
+                    }
+                    saved.current = credentials
+                    return Promise.resolve()
+                },
+                clear: () => Promise.resolve()
+            },
+            signalStore,
+            preKeyStore: new WaPreKeyMemoryStore(),
+            socket: {
+                sendNode: () => Promise.resolve(),
+                query: () => Promise.resolve({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    await client.loadOrCreateCredentials()
+    const registrationInfo = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(1, registrationInfo.identityKeyPair.privKey)
+
+    failing = true
+    await assert.rejects(
+        () => client.persistSignalIdentity(registrationInfo, signedPreKey),
+        /disk full/
+    )
+    await assert.rejects(() => client.mirrorSignalIdentity(), /disk full/)
+
+    failing = false
+    await client.mirrorSignalIdentity()
+
+    assert.equal(
+        saved.current?.registrationInfo.registrationId,
+        registrationInfo.registrationId,
+        'a restart loads the identity the stores hold'
+    )
+    assert.equal(
+        (await signalStore.getRegistrationInfo())?.registrationId,
+        registrationInfo.registrationId
+    )
+})
+
 test('mirrorSignalIdentity repairs a mirror a failed write left on the previous identity', async () => {
     const saved: { current: WaAuthCredentials | null } = { current: null }
     const signalStore = new WaSignalMemoryStore()

@@ -142,6 +142,8 @@ interface HarnessConfig {
     readonly logger?: Logger
     /** `false` makes the session a plain WhatsApp primary. */
     readonly business?: boolean
+    /** `false` makes the session a web companion. */
+    readonly mobilePrimary?: boolean
     /** Keeps the answer of the first query of `context` pending until `until` settles. */
     readonly hold?: { readonly context: string; readonly until: Promise<void> }
     /** Makes the next `failingSaves.count` saves of the epoch throw. */
@@ -151,7 +153,7 @@ interface HarnessConfig {
     /** Makes the own-device lookup fail while `fail` is set. */
     readonly syncFailure?: { fail: boolean }
     /** Keeps the first save of the epoch pending until `until` settles; the list `saved` keeps completion order. */
-    readonly slowFirstSave?: { readonly until: Promise<void> }
+    readonly slowFirstSave?: { readonly until: Promise<void>; readonly reached?: () => void }
     /** Runs each time a transition waits for the post-connect tasks. */
     readonly onPassiveWait?: () => Promise<void>
     /** Runs while a save of the epoch is in flight, before it completes. */
@@ -267,7 +269,7 @@ async function createHarness(config: HarnessConfig = {}) {
         emitEvent: (event: string, ...args: unknown[]) => {
             emitted.push([event, args])
         },
-        isMobilePrimary: () => true,
+        isMobilePrimary: () => config.mobilePrimary !== false,
         isBusinessPrimary: () => config.business !== false,
         subscribeProtocolMessage: () => () => undefined,
         registerIncomingHandler: (registration: {
@@ -291,6 +293,7 @@ async function createHarness(config: HarnessConfig = {}) {
                 }
                 if (config.slowFirstSave && !firstSaveSeen) {
                     firstSaveSeen = true
+                    config.slowFirstSave.reached?.()
                     await config.slowFirstSave.until
                 }
                 await config.onSave?.(state)
@@ -1244,6 +1247,16 @@ test('a primary that is not WhatsApp Business refuses the Business Platform befo
     assert.ok(
         uint8Equal(harness.credentials().registrationInfo.identityKeyPair.pubKey, identityBefore)
     )
+})
+
+test('a companion session is refused the Business Platform with the same typed error', async () => {
+    const { info } = await makeHostedInfo()
+    const harness = await createHarness({ business: false, mobilePrimary: false })
+    const refused = (error: unknown) =>
+        error instanceof WaCoexError && error.code === 'not_business_primary'
+
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info), refused)
+    await assert.rejects(() => harness.coordinator.connectBusinessPlatform(CHALLENGE), refused)
 })
 
 test('connectBusinessPlatform exchanges the challenge, pairs the hosted device and reports PAIRED', async () => {
@@ -3069,10 +3082,13 @@ test('a token noted while the login checkpoint is being saved never moves the re
 
 test('a consent given while the first save of the epoch is pending is not overwritten by it', async () => {
     const gate = deferred()
-    const harness = await createHarness({ slowFirstSave: { until: gate.promise } })
+    const reached = deferred()
+    const harness = await createHarness({
+        slowFirstSave: { until: gate.promise, reached: reached.release }
+    })
 
     const listing = harness.coordinator.listCompanions()
-    await idle(10)
+    await reached.promise
     const granting = harness.coordinator.grantCoexHistoryConsent(1)
     await idle(10)
     gate.release()
@@ -3196,7 +3212,8 @@ test('a hosted link made while the orphan lookup is pending is not unpaired by a
     await harness.coordinator.linkHostedDevice(info)
     gate.release()
     await opening
-    await idle(150)
+    // Waits on the lock an unpairing would hold.
+    await harness.coordinator.recoverBeforeOpen()
 
     assert.deepEqual(harness.query('companion-host.remove-all-devices'), [], 'no way back started')
     assert.equal(harness.coordinator.isHostedAccount(), true)
@@ -3230,6 +3247,8 @@ test('a resumed upload repairs a signal store mirror that stayed on the previous
     const signature = getNodeChildren(skey!).find((child) => child.tag === 'signature')?.content
     assert.ok(signature instanceof Uint8Array)
     assert.ok(uint8Equal(signature, harness.credentials().signedPreKey.signature))
+    const stored = await harness.stores.signal.getSignedPreKey()
+    assert.ok(uint8Equal(stored!.signature, harness.credentials().signedPreKey.signature))
 })
 
 test('the identity owes its upload until the transition record says the server took it', async () => {

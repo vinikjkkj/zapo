@@ -281,7 +281,11 @@ export class WaAuthClient {
     public async clearStoredCredentials(): Promise<void> {
         this.logger.warn('auth client clearing stored credentials')
         this.credentials = null
-        await Promise.all([this.authStore.clear(), this.clearTransientState()])
+        await Promise.all([
+            // In the save queue, or a save still waiting there would write the credentials back.
+            this.saveLock.run('credentials', () => this.authStore.clear()),
+            this.clearTransientState()
+        ])
     }
 
     /**
@@ -368,11 +372,15 @@ export class WaAuthClient {
     }
 
     /**
-     * Writes the identity of the saved credentials into the signal stores. Run it again to repair
-     * a mirror a failed write left half done, before anything reads the stores.
+     * Writes the identity of the saved credentials into the signal stores, saving the
+     * credentials first when their last save failed. Run it again to repair a mirror a failed
+     * write left half done, before anything reads the stores.
      */
     public async mirrorSignalIdentity(): Promise<void> {
         const credentials = this.requireCredentials()
+        if (this.savedRevision !== this.credentialsRevision) {
+            await this.updateCredentials(credentials)
+        }
         await Promise.all([
             this.signalStore.setRegistrationInfo(credentials.registrationInfo),
             this.signalStore.setSignedPreKey(credentials.signedPreKey),

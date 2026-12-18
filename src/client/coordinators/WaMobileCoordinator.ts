@@ -552,9 +552,8 @@ export class WaMobileCoordinator {
      * rotation kept failing, or the typed code of the server's `pair-device` error.
      */
     async linkHostedDevice(info: ParsedCoexPairingString): Promise<LinkCompanionResult> {
-        return this.runCoexOperation('link hosted device', () => {
-            this.requireBusinessPrimary()
-            return this.coex.linkHosted(info)
+        return this.runCoexOperation('link hosted device', () => this.coex.linkHosted(info), {
+            needsBusiness: true
         })
     }
 
@@ -573,10 +572,11 @@ export class WaMobileCoordinator {
         source: string | WaCoexAuthChallenge,
         options: WaCoexConnectOptions = {}
     ): Promise<LinkCompanionResult> {
-        return this.runCoexOperation('connect business platform', () => {
-            this.requireBusinessPrimary()
-            return this.coex.connect(source, options)
-        })
+        return this.runCoexOperation(
+            'connect business platform',
+            () => this.coex.connect(source, options),
+            { needsBusiness: true }
+        )
     }
 
     /**
@@ -608,7 +608,8 @@ export class WaMobileCoordinator {
 
     /**
      * Reconciles the tracked companion set against the account's live device list
-     * on the server (`usync`, read past the device-list cache). Drops companions
+     * on the server (`usync`, read past the device-list cache only when the account is hosted
+     * or tracks a hosted device: a cached list may answer otherwise). Drops companions
      * the server no longer lists - one the user unlinked, or one that self-removed
      * while the primary was offline - then persists and emits `companion_host_revoked`
      * for each. Runs on connect and on `account_sync`; safe to call manually. A no-op
@@ -1760,8 +1761,15 @@ export class WaMobileCoordinator {
         return getNodeBytesContent(findNodeChild(parent, tag)) ?? null
     }
 
-    private async runCoexOperation<T>(operation: string, task: () => Promise<T>): Promise<T> {
+    private async runCoexOperation<T>(
+        operation: string,
+        task: () => Promise<T>,
+        options: { readonly needsBusiness?: boolean } = {}
+    ): Promise<T> {
         try {
+            if (options.needsBusiness) {
+                this.requireBusinessPrimary()
+            }
             this.requirePrimaryIdentityKeyPair()
             return await task()
         } catch (error) {
