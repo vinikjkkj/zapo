@@ -130,7 +130,6 @@ import type { WaRetryDecryptFailureContext } from '@retry/types'
 import { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
 import { SignalDigestSyncApi } from '@signal/api/SignalDigestSyncApi'
 import { SignalIdentitySyncApi } from '@signal/api/SignalIdentitySyncApi'
-import { SignalMissingPreKeysSyncApi } from '@signal/api/SignalMissingPreKeysSyncApi'
 import { SignalRotateKeyApi } from '@signal/api/SignalRotateKeyApi'
 import { SignalSessionSyncApi } from '@signal/api/SignalSessionSyncApi'
 import { SenderKeyManager } from '@signal/group/SenderKeyManager'
@@ -213,7 +212,6 @@ export interface WaClientDependencies {
     readonly signalDigestSync: SignalDigestSyncApi
     readonly signalDeviceSync: SignalDeviceSyncApi
     readonly signalIdentitySync: SignalIdentitySyncApi
-    readonly signalMissingPreKeysSync: SignalMissingPreKeysSyncApi
     readonly signalRotateKey: SignalRotateKeyApi
     readonly signalSessionSync: SignalSessionSyncApi
     readonly sessionResolver: SignalSessionResolver
@@ -617,11 +615,6 @@ export function buildWaClientDependencies(input: {
         identityStore: sessionStore.identity,
         defaultTimeoutMs: options.signalFetchKeyBundlesTimeoutMs
     })
-    const signalMissingPreKeysSync = new SignalMissingPreKeysSyncApi({
-        logger,
-        query: signalSystemQuery,
-        defaultTimeoutMs: options.signalFetchKeyBundlesTimeoutMs
-    })
     const signalRotateKey = new SignalRotateKeyApi({
         logger,
         query: signalSystemQuery,
@@ -905,7 +898,6 @@ export function buildWaClientDependencies(input: {
         signalProtocol,
         sessionResolver,
         signalDeviceSync,
-        signalMissingPreKeysSync,
         messageClient,
         sendNode: runtime.sendNode,
         getCurrentCredentials,
@@ -1651,7 +1643,6 @@ export function buildWaClientDependencies(input: {
         signalDigestSync,
         signalDeviceSync,
         signalIdentitySync,
-        signalMissingPreKeysSync,
         signalRotateKey,
         signalSessionSync,
         sessionResolver,
