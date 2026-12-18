@@ -1272,7 +1272,12 @@ export class WaCallMediaPlane {
         this.inboundVideo.push(header, payload, now, senderId)
     }
 
+    /**
+     * Dials the relays, never once stopped: `stop` may run while an update awaits its first dial,
+     * and nothing would close the legs of a second one.
+     */
     private async connectRelays(relays: WaCallMediaRelays): Promise<void> {
+        if (this.stopped) return
         this.logger.debug('connecting relays', {
             endpointCount: relays.endpoints.length,
             generation: relays.generation ?? 0

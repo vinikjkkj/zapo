@@ -4,7 +4,7 @@ import { test } from 'node:test'
 import type { BinaryNode } from 'zapo-js/transport'
 
 import { routeCallStanza } from '../../signaling/bridge.js'
-import { CallState, EndCallReason } from '../../types.js'
+import { CallState, EndCallReason, type WaVoipDeps } from '../../types.js'
 import { type CallInfo } from '../call-state.js'
 import { WaCallManager } from '../WaCallManager.js'
 
@@ -19,6 +19,7 @@ import {
     findByInnerTag,
     holdCallKeyDecrypt,
     holdDeviceSync,
+    holdSend,
     settle,
     tagsSentFor
 } from './_call-manager-fixtures.js'
@@ -336,6 +337,35 @@ test('a terminate from the caller ends an incoming call this device already acce
             assert.equal(manager.getCall(callId), null, label)
             assert.equal(call.stateData.endReason, expected, label)
         }
+    }
+})
+
+test('a call that ends while it is being accepted sends no accept afterwards', async () => {
+    const ends = {
+        'hung up by us': (manager, _deps, callId) => manager.endCall(callId),
+        'hung up by the caller': (manager, deps, callId) =>
+            routeCallStanza(manager, deps, buildTerminateNode(callId)),
+        'client torn down': (manager) => manager.destroy()
+    } satisfies Record<
+        string,
+        (manager: WaCallManager, deps: WaVoipDeps, callId: string) => unknown
+    >
+    for (const [label, end] of Object.entries(ends)) {
+        const { deps, stores, sent } = createMockDeps()
+        const manager = new WaCallManager({ deps, stores, maxConcurrentCalls: 1 })
+        const callId = 'CA11CA11000000000000000000000041'
+        await routeCallStanza(manager, deps, buildOfferNode(callId))
+        manager.getCall(callId)!.encryptionKey = new Uint8Array(32).fill(1)
+        const { reached, release } = holdSend(deps, sent, 'transport')
+
+        const accepting = manager.acceptCall(callId)
+        await reached
+        await end(manager, deps, callId)
+        release()
+        await accepting
+
+        assert.deepEqual(findByInnerTag(sent, 'accept'), [], label)
+        assert.equal(manager.getCall(callId), null, label)
     }
 })
 
