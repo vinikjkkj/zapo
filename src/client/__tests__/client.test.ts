@@ -1466,3 +1466,142 @@ test('history.sink is skipped when history.enabled is false, and the primary is 
     assert.equal(calls, 0)
     assert.deepEqual(result.timeline, ['receipt'])
 })
+
+interface ConnectFake {
+    connectPromise: Promise<void> | null
+    disconnects: number
+    readonly events: string[]
+    readonly [key: string]: unknown
+}
+
+function createConnectFake(input: {
+    readonly recoverBeforeOpen: () => Promise<void> | null
+    readonly registered?: boolean
+}): ConnectFake {
+    const events: string[] = []
+    const prototype = WaClient.prototype as unknown as Record<string, unknown>
+    return {
+        connectPromise: null,
+        disconnects: 0,
+        events,
+        disposePlugins: () => undefined,
+        writeBehind: { restart: () => undefined },
+        acceptingIncomingEvents: false,
+        logger: createNoopLogger(),
+        handleIncomingFrame: () => Promise.resolve(),
+        emit: (name: string, payload: { status: string }) =>
+            events.push(`${name}:${payload.status}`),
+        emitConnected: prototype.emitConnected,
+        deps: {
+            connectionManager: {
+                connect: () => {
+                    events.push('socket')
+                    return Promise.resolve()
+                },
+                disconnect: () => {
+                    events.push('socket closed')
+                    return Promise.resolve()
+                }
+            },
+            authClient: {
+                getCurrentCredentials: () => (input.registered === false ? null : { meJid: 'me' })
+            },
+            mobileCoordinator: { recoverBeforeOpen: input.recoverBeforeOpen }
+        }
+    }
+}
+
+function runConnect(fake: ConnectFake): Promise<void> {
+    const connect = (WaClient.prototype as unknown as { connect: (this: unknown) => Promise<void> })
+        .connect
+    return connect.call(fake)
+}
+
+test('connect opens the client at once when nothing needs recovering', async () => {
+    const fake = createConnectFake({ recoverBeforeOpen: () => null })
+
+    await runConnect(fake)
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect waits for the recovery and opens only after it', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(fake.events, ['socket'])
+    finish()
+    await connecting
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect closes the socket and fails when the recovery fails, without opening', async () => {
+    const fake = createConnectFake({
+        recoverBeforeOpen: () => Promise.reject(new Error('identity diverged'))
+    })
+
+    await assert.rejects(() => runConnect(fake), /identity diverged/)
+
+    assert.deepEqual(fake.events, ['socket', 'socket closed'])
+    assert.equal(fake.connectPromise, null)
+})
+
+test('connect does not open a client that was disconnected while its recovery ran', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    const rejected = assert.rejects(connecting, /superseded by disconnect/)
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.disconnects += 1
+    finish()
+    await rejected
+
+    assert.deepEqual(fake.events, ['socket'])
+})
+
+test('buildNewsletterMessageContent rejects unschedule content', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    await assert.rejects(
+        () =>
+            buildNewsletterMessageContent(
+                { logger: createNoopLogger() },
+                {
+                    type: 'unschedule',
+                    target: {
+                        remoteJid: '120363000000000000@newsletter',
+                        id: 'SCHEDULED1',
+                        fromMe: true
+                    },
+                    revealKeyId: 'rk-1'
+                }
+            ),
+        /do not accept 'unschedule'/
+    )
+})
+
+test('buildNewsletterMessageContent rejects a raw unschedule payload, wrapped or not', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    const unschedule = {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE }
+    }
+    for (const content of [unschedule, { ephemeralMessage: { message: unschedule } }]) {
+        await assert.rejects(
+            () => buildNewsletterMessageContent({ logger: createNoopLogger() }, content),
+            /do not accept addon\/update/
+        )
+    }
+})

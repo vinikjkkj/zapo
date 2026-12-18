@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { proto } from 'zapo-js/proto'
+
 import { WaAuthSqliteStore } from '../auth.store'
 import { openSqliteConnection } from '../connection'
 import { createSqliteStore } from '../createSqliteStore'
@@ -104,6 +106,32 @@ test('sqlite auth store round-trips the server static PQ key and replaces it on 
     }
 })
 
+test('sqlite auth store persists the adv account type and reads an unset one as undefined', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-'))
+    const store = new WaAuthSqliteStore({
+        path: join(dir, 'state.sqlite'),
+        sessionId: 'a',
+        driver: TEST_SQLITE_DRIVER
+    })
+
+    try {
+        await store.save(createCredentials())
+        assert.equal((await store.load())?.advAccountType, undefined)
+
+        await store.save({ ...createCredentials(), advAccountType: proto.ADVEncryptionType.HOSTED })
+        assert.equal((await store.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+
+        await store.save({ ...createCredentials(), advAccountType: proto.ADVEncryptionType.E2EE })
+        assert.equal((await store.load())?.advAccountType, proto.ADVEncryptionType.E2EE)
+
+        await store.save(createCredentials())
+        assert.equal((await store.load())?.advAccountType, undefined)
+    } finally {
+        await store.destroy()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
 test('sqlite auth store migrates a row saved before server_static_pq_key existed', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-legacy-'))
     const connection = await openSqliteConnection({
@@ -156,6 +184,188 @@ test('sqlite auth store migrates a row saved before server_static_pq_key existed
         assert.deepEqual((await upgraded.load())?.serverStaticPqKey, serverStaticPqKey)
     } finally {
         connection.close()
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store migrates a database saved before adv_account_type existed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-migrate-'))
+    const path = join(dir, 'state.sqlite')
+
+    try {
+        const first = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            await first.save(createCredentials())
+        } finally {
+            await first.destroy()
+        }
+
+        const raw = await openSqliteConnection({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            raw.exec('ALTER TABLE auth_credentials DROP COLUMN adv_account_type')
+            raw.run('DELETE FROM wa_migrations WHERE id = ?', [
+                '0023_auth_credentials_adv_account_type'
+            ])
+        } finally {
+            raw.close()
+        }
+
+        const second = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            const loaded = await second.load()
+            assert.equal(loaded?.meJid, createCredentials().meJid)
+            assert.equal(loaded?.advAccountType, undefined)
+
+            await second.save({
+                ...createCredentials(),
+                advAccountType: proto.ADVEncryptionType.HOSTED
+            })
+            assert.equal((await second.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+        } finally {
+            await second.destroy()
+        }
+    } finally {
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store migration passes when adv_account_type was added by an earlier numbering', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-renumbered-'))
+    const path = join(dir, 'state.sqlite')
+
+    try {
+        const first = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            await first.save({
+                ...createCredentials(),
+                advAccountType: proto.ADVEncryptionType.HOSTED
+            })
+        } finally {
+            await first.destroy()
+        }
+
+        const raw = await openSqliteConnection({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            raw.exec('ALTER TABLE auth_credentials DROP COLUMN server_static_pq_key')
+            raw.run('DELETE FROM wa_migrations WHERE id IN (?, ?)', [
+                '0022_auth_credentials_server_static_pq_key',
+                '0023_auth_credentials_adv_account_type'
+            ])
+            raw.run('INSERT INTO wa_migrations (id, applied_at) VALUES (?, ?)', [
+                '0022_auth_credentials_adv_account_type',
+                1
+            ])
+        } finally {
+            raw.close()
+        }
+
+        const second = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            const loaded = await second.load()
+            assert.equal(loaded?.advAccountType, proto.ADVEncryptionType.HOSTED)
+
+            const serverStaticPqKey = new Uint8Array(800).fill(23)
+            await second.save({ ...createCredentials(), serverStaticPqKey })
+            assert.deepEqual((await second.load())?.serverStaticPqKey, serverStaticPqKey)
+        } finally {
+            await second.destroy()
+        }
+
+        const check = await openSqliteConnection({
+            path,
+            sessionId: 'a',
+            driver: TEST_SQLITE_DRIVER
+        })
+        try {
+            const applied = check.all<{ id: string }>(
+                "SELECT id FROM wa_migrations WHERE id LIKE '%adv_account_type'"
+            )
+            assert.deepEqual(applied.map((row) => row.id).sort(), [
+                '0022_auth_credentials_adv_account_type',
+                '0023_auth_credentials_adv_account_type'
+            ])
+        } finally {
+            check.close()
+        }
+    } finally {
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store migration finds an existing adv_account_type column under a custom table name', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-custom-'))
+    const options = {
+        path: join(dir, 'state.sqlite'),
+        sessionId: 'a',
+        driver: TEST_SQLITE_DRIVER,
+        tableNames: {
+            wa_migrations: 'custom_wa_migrations',
+            auth_credentials: 'custom_auth_credentials'
+        }
+    } as const
+
+    try {
+        const first = new WaAuthSqliteStore(options)
+        try {
+            await first.save({
+                ...createCredentials(),
+                advAccountType: proto.ADVEncryptionType.HOSTED
+            })
+        } finally {
+            await first.destroy()
+        }
+
+        const raw = await openSqliteConnection(options)
+        try {
+            raw.run('DELETE FROM wa_migrations WHERE id = ?', [
+                '0023_auth_credentials_adv_account_type'
+            ])
+        } finally {
+            raw.close()
+        }
+
+        const second = new WaAuthSqliteStore(options)
+        try {
+            assert.equal((await second.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+        } finally {
+            await second.destroy()
+        }
+    } finally {
+        await rm(dir, { recursive: true, force: true })
+    }
+})
+
+test('sqlite auth store adds adv_account_type to a new custom table beside a migrated default one', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'zapo-sqlite-auth-adv-beside-'))
+    const path = join(dir, 'state.sqlite')
+
+    try {
+        const defaults = new WaAuthSqliteStore({ path, sessionId: 'a', driver: TEST_SQLITE_DRIVER })
+        try {
+            await defaults.save(createCredentials())
+        } finally {
+            await defaults.destroy()
+        }
+
+        const custom = new WaAuthSqliteStore({
+            path,
+            sessionId: 'a',
+            driver: TEST_SQLITE_DRIVER,
+            tableNames: {
+                wa_migrations: 'custom_wa_migrations',
+                auth_credentials: 'custom_auth_credentials'
+            }
+        })
+        try {
+            await custom.save({
+                ...createCredentials(),
+                advAccountType: proto.ADVEncryptionType.HOSTED
+            })
+            assert.equal((await custom.load())?.advAccountType, proto.ADVEncryptionType.HOSTED)
+        } finally {
+            await custom.destroy()
+        }
+    } finally {
         await rm(dir, { recursive: true, force: true })
     }
 })

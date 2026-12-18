@@ -1,5 +1,10 @@
 import type { WaButtonAddonKind } from '@message/encode/content'
-import { WA_MESSAGE_TAGS, WA_MESSAGE_TYPES, WA_NODE_TAGS } from '@protocol/constants'
+import {
+    WA_MESSAGE_TAGS,
+    WA_MESSAGE_TYPES,
+    WA_NODE_TAGS,
+    WA_SCHEDULED_MESSAGE
+} from '@protocol/constants'
 import { SIGNAL_PQXDH_VERSION } from '@signal/constants'
 import type { BinaryNode } from '@transport/types'
 
@@ -325,5 +330,51 @@ export function buildMetaNode(attrs: Record<string, string>): BinaryNode {
         tag: 'meta',
         attrs,
         content: undefined
+    }
+}
+
+/**
+ * Sets `attrs` on the `<meta>` node among `nodes` and folds any further ones into it,
+ * or puts a new one first when there is none, so a stanza never carries two `<meta>` children.
+ * The children of the folded nodes are kept.
+ */
+export function mergeMetaNodeAttrs(
+    nodes: readonly BinaryNode[],
+    attrs: Record<string, string>
+): BinaryNode[] {
+    const metaIndex = nodes.findIndex((node) => node.tag === 'meta')
+    if (metaIndex === -1) {
+        return [buildMetaNode(attrs), ...nodes]
+    }
+    const metaNodes = nodes.filter((node) => node.tag === 'meta')
+    const mergedAttrs = Object.assign({}, ...metaNodes.map((node) => node.attrs), attrs)
+    const children = metaNodes.flatMap((node) => (Array.isArray(node.content) ? node.content : []))
+    const merged = nodes.filter((node, index) => node.tag !== 'meta' || index === metaIndex)
+    merged[metaIndex] = {
+        ...buildMetaNode(mergedAttrs),
+        content: children.length > 0 ? children : undefined
+    }
+    return merged
+}
+
+/**
+ * Builds the `<meta type="scheduled_message">` node. Pass `schedule` when
+ * scheduling; leave it out to cancel, which carries only the reveal key id.
+ */
+export function buildScheduledMessageMetaNode(input: {
+    readonly revealKeyId: string
+    readonly schedule?: { readonly revealKey: Uint8Array; readonly scheduleAt: number }
+}): BinaryNode {
+    const { revealKeyId, schedule } = input
+    const attrs: Record<string, string> = { type: WA_SCHEDULED_MESSAGE.META_TYPE }
+    if (schedule) {
+        attrs.st = String(schedule.scheduleAt)
+    }
+    return {
+        tag: WA_NODE_TAGS.META,
+        attrs,
+        content: [
+            { tag: WA_NODE_TAGS.KEY, attrs: { rkid: revealKeyId }, content: schedule?.revealKey }
+        ]
     }
 }

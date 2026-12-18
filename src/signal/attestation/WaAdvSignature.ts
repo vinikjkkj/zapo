@@ -4,7 +4,6 @@ import {
     ADV_PREFIX_ACCOUNT_KEY_INDEX,
     ADV_PREFIX_ACCOUNT_SIGNATURE,
     ADV_PREFIX_DEVICE_SIGNATURE,
-    ADV_PREFIX_HOSTED_ACCOUNT_KEY_INDEX,
     ADV_PREFIX_HOSTED_ACCOUNT_SIGNATURE,
     ADV_PREFIX_HOSTED_DEVICE_SIGNATURE
 } from '@signal/attestation/constants'
@@ -105,15 +104,13 @@ export async function verifyDeviceSignature(
  * Signs an `ADVKeyIndexList` details blob with the account (primary) identity
  * key. A primary republishes this list whenever its companion set changes so
  * every device can validate the current set of key indexes. The signed message
- * is `prefix || keyIndexListDetails`.
+ * is `[6,2] || keyIndexListDetails` for every account type, hosted included.
  */
 export async function signKeyIndexList(
     keyIndexListDetails: Uint8Array,
-    accountIdentityKeyPair: SignalKeyPair,
-    isHosted = false
+    accountIdentityKeyPair: SignalKeyPair
 ): Promise<Uint8Array> {
-    const prefix = isHosted ? ADV_PREFIX_HOSTED_ACCOUNT_KEY_INDEX : ADV_PREFIX_ACCOUNT_KEY_INDEX
-    const message = concatBytes([prefix, keyIndexListDetails])
+    const message = concatBytes([ADV_PREFIX_ACCOUNT_KEY_INDEX, keyIndexListDetails])
     return xeddsaSign(accountIdentityKeyPair.privKey, message)
 }
 
@@ -125,10 +122,8 @@ export async function signKeyIndexList(
 export async function verifyKeyIndexListSignature(
     keyIndexListDetails: Uint8Array,
     accountSignature: Uint8Array,
-    accountSignatureKey: Uint8Array,
-    isHosted = false
+    accountSignatureKey: Uint8Array
 ): Promise<boolean> {
-    const prefix = isHosted ? ADV_PREFIX_HOSTED_ACCOUNT_KEY_INDEX : ADV_PREFIX_ACCOUNT_KEY_INDEX
-    const message = concatBytes([prefix, keyIndexListDetails])
+    const message = concatBytes([ADV_PREFIX_ACCOUNT_KEY_INDEX, keyIndexListDetails])
     return xeddsaVerify(toRawPubKey(accountSignatureKey), message, accountSignature)
 }

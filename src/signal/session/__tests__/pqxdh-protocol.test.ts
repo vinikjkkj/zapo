@@ -50,11 +50,16 @@ async function buildParties(options: { readonly kyberLastResort?: boolean } = {}
 
     const bobSigned = await generateSignedPreKey(1, bobRegistration.identityKeyPair.privKey)
     const bobOneTime = await generatePreKeyPair(9)
-    const bobKyber = await generateKyberPreKey(
-        5,
-        bobRegistration.identityKeyPair.privKey,
-        options.kyberLastResort === true
-    )
+    const lastResort = options.kyberLastResort === true
+    // Without ML-KEM only classic sessions are tested, and they never use this key.
+    const bobKyber = skip
+        ? {
+              keyId: 5,
+              keyPair: { pubKey: new Uint8Array(1568), privKey: new Uint8Array(64) },
+              signature: new Uint8Array(64),
+              lastResort
+          }
+        : await generateKyberPreKey(5, bobRegistration.identityKeyPair.privKey, lastResort)
     await bobStores.signal.setSignedPreKey(bobSigned)
     await bobStores.preKey.putPreKey(bobOneTime)
     await bobStores.preKey.putKyberPreKeys([bobKyber])
@@ -285,6 +290,37 @@ test('a tampered Kyber ciphertext fails the message MAC', { skip }, async () => 
         /invalid message mac/
     )
 })
+
+for (const [name, sender, recipient, needsKem] of [
+    ['classic', ALICE, BOB, false],
+    ['post-quantum', ALICE_PQ, BOB_PQ, true]
+] as const) {
+    test(
+        `a ${name} pre-key message with a non-canonical base key spends no pre-key`,
+        { skip: needsKem && skip },
+        async () => {
+            const { alice, bob, bundle, bobStores, bobKyber } = await buildParties()
+            await alice.establishOutgoingSession(recipient, bundle)
+            const encrypted = await alice.encryptMessage(recipient, TEXT_ENCODER.encode('x'))
+            const { sessionBaseKey } = deserializePkMsg(encrypted.ciphertext)
+            const wire = encrypted.ciphertext.slice()
+            const at = Buffer.from(wire).indexOf(sessionBaseKey)
+            assert.ok(at > 0)
+            // X25519 ignores this bit, so the key agreement alone would not notice
+            wire[at + sessionBaseKey.length - 1] |= 0x80
+
+            await assert.rejects(
+                () => bob.decryptMessage(sender, { type: 'pkmsg', ciphertext: wire }),
+                /base key is not canonical/
+            )
+            assert.equal(await bobStores.session.getSession(sender), null)
+            assert.ok(await bobStores.preKey.getPreKeyById(9))
+            assert.ok(await bobStores.preKey.getKyberPreKeyById(bobKyber.keyId))
+
+            await bob.decryptMessage(sender, encrypted)
+        }
+    )
+}
 
 test('the batch persist keeps the identity at the classic address', { skip }, async () => {
     const { alice, bundle, aliceStores } = await buildParties()

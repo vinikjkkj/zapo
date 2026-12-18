@@ -1,6 +1,9 @@
 import type { WaFakeConnectionPipeline } from '../infra/WaFakeConnectionPipeline'
 import { buildNotification } from '../protocol/push/notification'
 import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
+import { uint8Equal } from '../transport/util'
+
+const MAX_RECORDED_UPLOADS = 64
 
 interface PendingPreKeyBundleWaiter {
     readonly resolve: (bundle: ClientPreKeyBundle) => void
@@ -10,19 +13,36 @@ interface PendingPreKeyBundleWaiter {
 
 export class PreKeyDispenser {
     private capturedPreKeyBundle: ClientPreKeyBundle | null = null
+    private lastIdentityKey: Uint8Array | null = null
+    private readonly uploads: ClientPreKeyBundle[] = []
     private preKeyDispenserCursor = 0
     private preKeyDispenserMisses = 0
     private nextPreKeyNotificationId = 1
     private readonly preKeyBundleWaiters = new Set<PendingPreKeyBundleWaiter>()
 
-    public captureBundle(bundle: ClientPreKeyBundle): void {
+    /** `true` when the upload carries an identity key other than the last accepted one. */
+    public replacesIdentity(bundle: ClientPreKeyBundle): boolean {
+        return (
+            this.lastIdentityKey !== null && !uint8Equal(this.lastIdentityKey, bundle.identityKey)
+        )
+    }
+
+    /** Records an upload; `true` when it replaced the identity key of an earlier one. */
+    public captureBundle(bundle: ClientPreKeyBundle): boolean {
+        const identityRotated = this.replacesIdentity(bundle)
+        this.lastIdentityKey = bundle.identityKey
         this.capturedPreKeyBundle = bundle
+        this.uploads.push(bundle)
+        if (this.uploads.length > MAX_RECORDED_UPLOADS) {
+            this.uploads.shift()
+        }
         this.preKeyDispenserCursor = 0
         this.preKeyDispenserMisses = 0
         for (const waiter of this.preKeyBundleWaiters) {
             waiter.resolve(bundle)
         }
         this.preKeyBundleWaiters.clear()
+        return identityRotated
     }
 
     public awaitPreKeyBundle(timeoutMs = 15_000): Promise<ClientPreKeyBundle> {
@@ -52,6 +72,11 @@ export class PreKeyDispenser {
 
     public capturedPreKeyBundleSnapshot(): ClientPreKeyBundle | null {
         return this.capturedPreKeyBundle
+    }
+
+    /** The most recent uploads in arrival order, oldest first. */
+    public capturedPreKeyUploadsSnapshot(): readonly ClientPreKeyBundle[] {
+        return [...this.uploads]
     }
 
     public dispenseOneTimePreKey(): {

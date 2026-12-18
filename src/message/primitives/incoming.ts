@@ -18,11 +18,14 @@ import {
     canonicalizeOwnAccountJid,
     isBroadcastJid,
     isGroupJid,
+    isGroupOrBroadcastJid,
     isNewsletterJid,
     isOwnAccountJid,
     isStatusBroadcastJid,
+    isUserJid,
     parseJidFull,
     parseSignalAddressFromJid,
+    resolveSelfLidReceiptJids,
     toUserJid
 } from '@protocol/jid'
 import { normalizeUsername } from '@protocol/username'
@@ -41,6 +44,11 @@ interface WaIncomingMessageAckHandlerOptions {
     readonly sendNode: (node: BinaryNode) => Promise<void>
     readonly getMeJid?: () => string | null | undefined
     readonly getMeLid?: () => string | null | undefined
+    /**
+     * LID user jid of a phone-number user when the mapping is at hand, for the `recipient` of a
+     * `type="sender"` receipt; without it a phone number recipient stays one.
+     */
+    readonly resolvePeerLidUserJid?: (pnUserJid: string) => Promise<string | null>
     readonly signalProtocol?: SignalProtocol
     readonly senderKeyManager?: SenderKeyManager
     readonly onDecryptFailure?: (
@@ -875,12 +883,21 @@ export async function handleIncomingMessageAck(
         return true
     }
 
+    const author = isGroupOrBroadcastJid(from) ? node.attrs.participant : from
+    const fromOwnDevice =
+        !!author && isOwnAccountJid(author, options.getMeJid?.(), options.getMeLid?.())
+    const sender =
+        fromOwnDevice && !isGroupOrBroadcastJid(from)
+            ? await resolveSenderReceiptAddressing(from, node.attrs.recipient, options)
+            : undefined
     const receiptNode = buildReceiptNode({
         kind: 'delivery',
         node,
         id,
-        to: from,
-        isStatus
+        to: sender?.to ?? from,
+        isStatus,
+        fromOwnDevice,
+        recipient: sender?.recipient
     })
     options.logger.trace('sending inbound message receipt', {
         id,
@@ -890,6 +907,30 @@ export async function handleIncomingMessageAck(
     })
     await options.sendNode(receiptNode)
     return true
+}
+
+/** `to` and `recipient` of the sender receipt of a 1:1 message from another own device. */
+async function resolveSenderReceiptAddressing(
+    from: string,
+    recipient: string | undefined,
+    options: WaIncomingMessageAckHandlerOptions
+): Promise<{ readonly to: string; readonly recipient: string | undefined }> {
+    const meJid = options.getMeJid?.()
+    const meLid = options.getMeLid?.()
+    let recipientLid: string | null = null
+    // Only a phone number other than the account's own is ever mapped to a lid.
+    const mapsToLid =
+        !!recipient && isUserJid(recipient) && !(meJid && isOwnAccountJid(recipient, meJid, null))
+    if (recipient && mapsToLid && options.resolvePeerLidUserJid) {
+        try {
+            recipientLid = await options.resolvePeerLidUserJid(toUserJid(recipient))
+        } catch (error) {
+            options.logger.debug('sender receipt could not resolve the recipient lid', {
+                message: toError(error).message
+            })
+        }
+    }
+    return resolveSelfLidReceiptJids({ to: from, recipient, meJid, meLid, recipientLid })
 }
 
 async function handleIncomingNewsletterMessage(

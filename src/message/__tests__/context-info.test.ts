@@ -321,6 +321,31 @@ test('readers return nothing for a wrapped sticker without contextInfo', () => {
     assert.equal(getContextInfo({}), null)
 })
 
+test('readers skip the sender-key distribution that comes before the content', () => {
+    const contextInfo = {
+        stanzaId: 'q-9',
+        mentionedJid: ['271545079463948@lid'],
+        isForwarded: true
+    }
+    const message: Proto.IMessage = {
+        senderKeyDistributionMessage: {
+            groupId: '120363000000000000@g.us',
+            axolotlSenderKeyDistributionMessage: new Uint8Array([1, 2, 3])
+        },
+        extendedTextMessage: { text: '@271545079463948 hi', contextInfo }
+    }
+    assert.deepEqual(getContextInfo(message), contextInfo)
+    assert.deepEqual(
+        getContextInfo({
+            fastRatchetKeySenderKeyDistributionMessage: {
+                groupId: '120363000000000000@g.us'
+            },
+            imageMessage: { caption: 'x', contextInfo }
+        }),
+        contextInfo
+    )
+})
+
 test('resolveSendContextInfo returns null when nothing was provided', () => {
     assert.equal(resolveSendContextInfo({}), null)
 })

@@ -4,6 +4,7 @@ import { test, type TestContext } from 'node:test'
 import type { WaCallMediaPlane } from '../../call/WaCallMediaPlane.js'
 import { WaWebCallVideoReceiver } from '../WaWebCallVideoReceiver.js'
 import {
+    MAX_SEND_BACKLOG_BYTES,
     type WaCallVideoSink,
     WaWebCallVideoSender,
     type WaWebCallVideoSenderOptions
@@ -28,6 +29,11 @@ void planeIsASink
 class RecordingSink implements WaCallVideoSink {
     readonly sent: { data: number[]; timestampUs: number }[] = []
     packetsPerFrame = 3
+    backlog = 0
+
+    sendBacklog(): number {
+        return this.backlog
+    }
 
     sendVideoFrame(data: Uint8Array, timestampUs: number): number {
         this.sent.push({ data: [...data], timestampUs })
@@ -173,6 +179,36 @@ test('frames are shed while the encoder is backed up', async (t) => {
         [0, 200_000]
     )
     assert.equal(sender.stats.framesDropped, 1)
+})
+
+/** Skipped once encoded, a frame would cost a key frame, which is what fills the link. */
+test('frames are skipped before the encoder while the link is behind, with no key frame after', async (t) => {
+    const { clock, sink, sender, processor, encoder } = await startSender(t)
+    const push = async (atMs: number, backlog: number): Promise<void> => {
+        clock.nowMs = 1_000 + atMs
+        sink.backlog = backlog
+        processor.push(640, 480)
+        await settle()
+    }
+    await push(0, 0)
+    await push(100, MAX_SEND_BACKLOG_BYTES)
+    await push(200, MAX_SEND_BACKLOG_BYTES + 1)
+    await push(300, 0)
+    await push(2_000, MAX_SEND_BACKLOG_BYTES + 1)
+    await push(2_100, 0)
+
+    assert.deepEqual(
+        encoder().encodes.map((call) => [call.timestamp, call.keyFrame]),
+        [
+            [0, true],
+            [100_000, false],
+            [300_000, false],
+            [2_100_000, true]
+        ],
+        'a key frame due while the link is behind waits for it'
+    )
+    assert.equal(sender.stats.framesDropped, 2)
+    assert.ok(FakeVideoFrame.all.every((frame) => frame.closed))
 })
 
 test('a large source is fitted into 1280x720 in even dimensions, and a new size starts on a key frame', async (t) => {
