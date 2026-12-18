@@ -55,6 +55,11 @@ type WaPassiveTasksRuntime = {
     /** Settles once queued offline stanzas have been delivered. */
     readonly waitForOfflineDeliveryEnd: () => Promise<void>
     readonly sendInitialPresence: () => Promise<void>
+    /**
+     * `true` while an account transition still owes the identity its own prekey upload (the
+     * server refuses an ordinary one then): no prekey work goes out until it is done.
+     */
+    readonly isIdentityUploadOwed?: () => boolean | Promise<boolean>
 }
 
 export class WaPassiveTasksCoordinator {
@@ -72,7 +77,10 @@ export class WaPassiveTasksCoordinator {
     private passiveTasksPromise: Promise<void> | null
     private pqUploadPromise: Promise<void> | null
     private preKeyUploadTail: Promise<void>
-    private pqHolds = 0
+    private holds = 0
+    /** Pending while a hold is on: work refused by it waits here. */
+    private holdGate: Promise<void> = Promise.resolve()
+    private openHoldGate: (() => void) | null = null
     private pqReplenishPromise: Promise<void> | null
     /** Bumped by every accepted SET; a pool fill belongs to the value it started under. */
     private pqSetGeneration: number
@@ -139,20 +147,26 @@ export class WaPassiveTasksCoordinator {
     /**
      * Resolves once the post-connect run in flight (if any) is done. It works from a
      * prefetched Signal key bundle, so anything that replaces the identity waits here first.
-     * The post-quantum uploads it starts run on their own: {@link holdPqWork} covers them.
+     * The post-quantum uploads it starts run on their own: {@link holdPrekeyWork} covers them.
      */
     public whenIdle(): Promise<void> {
         return this.passiveTasksPromise ?? Promise.resolve()
     }
 
     /**
-     * Keeps post-quantum prekey work off the identity while it is replaced: resolves once the
-     * upload running is done, refuses new ones until the returned release is called, and makes
-     * that release supersede any pool fill that began under the old identity. The next login
-     * provisions the pool again, since the replacement clears the migrated marker.
+     * Keeps prekey work off the identity while it is replaced: resolves once the work already
+     * admitted is done, makes new classic uploads and digest checks wait for the release and
+     * new post-quantum work stand down, and makes the release supersede any pool fill that
+     * began under the old identity. The next login provisions the pool again, since the
+     * replacement clears the migrated marker.
      */
-    public async holdPqWork(): Promise<() => void> {
-        this.pqHolds += 1
+    public async holdPrekeyWork(): Promise<() => void> {
+        if (this.holds === 0) {
+            this.holdGate = new Promise<void>((resolve) => {
+                this.openHoldGate = resolve
+            })
+        }
+        this.holds += 1
         await Promise.allSettled([
             this.pqUploadPromise,
             this.pqReplenishPromise,
@@ -164,8 +178,12 @@ export class WaPassiveTasksCoordinator {
                 return
             }
             released = true
-            this.pqHolds -= 1
+            this.holds -= 1
             this.pqSetGeneration += 1
+            if (this.holds === 0) {
+                this.openHoldGate?.()
+                this.openHoldGate = null
+            }
         }
     }
 
@@ -254,6 +272,15 @@ export class WaPassiveTasksCoordinator {
     private async validateDigestAndRecoverPreKeys(
         prefetchedLocalKeyBundle?: SignalDigestPrefetchedLocalKeyBundle | null
     ): Promise<void> {
+        if (this.holds > 0) {
+            await this.holdGate
+            return this.validateDigestAndRecoverPreKeys()
+        }
+        const owed = this.runtime.isIdentityUploadOwed?.()
+        if (owed && (await owed)) {
+            this.logger.debug('signal digest check skipped: a transition owes the upload')
+            return
+        }
         try {
             const validation = prefetchedLocalKeyBundle
                 ? await this.signalDigestSync.validateLocalKeyBundle(prefetchedLocalKeyBundle)
@@ -303,9 +330,25 @@ export class WaPassiveTasksCoordinator {
         serverHasPreKeysHint?: boolean,
         prefetchedLocalKeyBundle?: SignalDigestPrefetchedLocalKeyBundle | null
     ): Promise<void> {
-        return this.runPreKeyUploadExclusive(() =>
-            this.runClassicPreKeyUpload(serverHasPreKeysHint, prefetchedLocalKeyBundle)
-        )
+        if (this.holds > 0) {
+            // What was read before the hold is stale: the identity may have been replaced since.
+            return this.holdGate.then(() => this.uploadPreKeysIfMissing())
+        }
+        const upload = (): Promise<void> =>
+            this.runPreKeyUploadExclusive(() =>
+                this.runClassicPreKeyUpload(serverHasPreKeysHint, prefetchedLocalKeyBundle)
+            )
+        const owed = this.runtime.isIdentityUploadOwed?.()
+        if (!owed) {
+            return upload()
+        }
+        return Promise.resolve(owed).then((isOwed) => {
+            if (isOwed) {
+                this.logger.debug('prekey upload skipped: a transition owes the upload')
+                return undefined
+            }
+            return upload()
+        })
     }
 
     private async runClassicPreKeyUpload(
@@ -391,15 +434,34 @@ export class WaPassiveTasksCoordinator {
     /** Single-flight: a concurrent caller waits for the run already going. */
     private uploadPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqHolds > 0) {
+        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
             return Promise.resolve()
         }
-        this.pqUploadPromise ??= this.runPreKeyUploadExclusive(() =>
-            this.runPqUpload(pqStore)
-        ).finally(() => {
-            this.pqUploadPromise = null
+        return this.unlessUploadsBlocked(() => {
+            this.pqUploadPromise ??= this.runPreKeyUploadExclusive(() =>
+                this.runPqUpload(pqStore)
+            ).finally(() => {
+                this.pqUploadPromise = null
+            })
+            return this.pqUploadPromise
         })
-        return this.pqUploadPromise
+    }
+
+    /**
+     * Runs post-quantum work unless a hold or a transition's owed upload stands in the way;
+     * the work is then dropped, since the next login provisions it again.
+     */
+    private unlessUploadsBlocked(task: () => Promise<void>): Promise<void> {
+        if (this.holds > 0) {
+            return Promise.resolve()
+        }
+        const owed = this.runtime.isIdentityUploadOwed?.()
+        if (!owed) {
+            return task()
+        }
+        return Promise.resolve(owed).then((isOwed) =>
+            isOwed || this.holds > 0 ? undefined : task()
+        )
     }
 
     /**
@@ -496,7 +558,7 @@ export class WaPassiveTasksCoordinator {
                 )
                 const uploaded = await this.runPreKeyUploadExclusive(async () =>
                     generation === this.pqSetGeneration &&
-                    this.pqHolds === 0 &&
+                    this.holds === 0 &&
                     (await pqStore.getPqMigrated())
                         ? this.addStoredPqPreKeys(pqStore, keys)
                         : false
@@ -524,15 +586,17 @@ export class WaPassiveTasksCoordinator {
     /** One batch for a post-quantum low-pool notification; a no-op before the first upload. */
     private replenishPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqHolds > 0) {
+        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
             return Promise.resolve()
         }
-        this.pqReplenishPromise ??= this.runPreKeyUploadExclusive(() =>
-            this.runPqReplenish(pqStore)
-        ).finally(() => {
-            this.pqReplenishPromise = null
+        return this.unlessUploadsBlocked(() => {
+            this.pqReplenishPromise ??= this.runPreKeyUploadExclusive(() =>
+                this.runPqReplenish(pqStore)
+            ).finally(() => {
+                this.pqReplenishPromise = null
+            })
+            return this.pqReplenishPromise
         })
-        return this.pqReplenishPromise
     }
 
     private async runPqReplenish(pqStore: WaPqPreKeyStore): Promise<void> {

@@ -450,6 +450,7 @@ function createPassiveTasksRuntime(input: {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly offlineResume: WaOfflineResumeCoordinator
     readonly markOnlineOnConnect: boolean
+    readonly isIdentityUploadOwed: () => boolean | Promise<boolean>
 }): ConstructorParameters<typeof WaPassiveTasksCoordinator>[0]['runtime'] {
     const {
         queryWithContext,
@@ -459,7 +460,8 @@ function createPassiveTasksRuntime(input: {
         getCurrentCredentials,
         abPropsCoordinator,
         offlineResume,
-        markOnlineOnConnect
+        markOnlineOnConnect,
+        isIdentityUploadOwed
     } = input
 
     return {
@@ -475,6 +477,7 @@ function createPassiveTasksRuntime(input: {
         waitForAbPropsSync: () => abPropsCoordinator.waitForSync(),
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
         waitForOfflineDeliveryEnd: () => offlineResume.waitForCompletion(),
+        isIdentityUploadOwed,
         sendInitialPresence: async () => {
             const credentials = getCurrentCredentials()
             const name = credentials?.meDisplayName ?? undefined
@@ -1552,7 +1555,8 @@ export function buildWaClientDependencies(input: {
             getCurrentCredentials,
             abPropsCoordinator,
             offlineResume,
-            markOnlineOnConnect: options.markOnlineOnConnect ?? false
+            markOnlineOnConnect: options.markOnlineOnConnect ?? false,
+            isIdentityUploadOwed: () => mobileCoordinator.isIdentityUploadOwed()
         }),
         mobilePrimary: isMobilePrimary,
         appStateSync,
@@ -1596,7 +1600,7 @@ export function buildWaClientDependencies(input: {
         subscribeProtocolMessage: runtime.subscribeProtocolMessage,
         stores: sessionStore,
         waitForPassiveTasks: () => passiveTasks.whenIdle(),
-        holdPrekeyWork: () => passiveTasks.holdPqWork(),
+        holdPrekeyWork: () => passiveTasks.holdPrekeyWork(),
         reconnect: async () => {
             await connectionManager?.restartComms()
         },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { WaPassiveTasksCoordinator } from '@client/coordinators/WaPassiveTasksCoordinator'
+import { toRawPubKey } from '@crypto'
 import { isMlKemSupported } from '@crypto/kem/MlKem'
 import { createNoopLogger } from '@infra/log/types'
 import { createLegacyPreKeyStore } from '@signal/__tests__/_legacy-pre-key-store'
@@ -54,6 +55,8 @@ interface HarnessOptions {
         | undefined
     /** Makes the signed pre-key rotation due and fails it as given. */
     readonly rotation?: { readonly shouldDigestKey: boolean; readonly errorCode?: number }
+    /** Answers whether a transition owes the identity its own upload; unset leaves the hook out. */
+    readonly uploadOwed?: () => boolean | Promise<boolean>
 }
 
 async function buildHarness(options: HarnessOptions = {}) {
@@ -130,11 +133,13 @@ async function buildHarness(options: HarnessOptions = {}) {
                 return 0
             },
             waitForOfflineDeliveryEnd: () => offlineGate,
-            sendInitialPresence: async () => undefined
+            sendInitialPresence: async () => undefined,
+            ...(options.uploadOwed ? { isIdentityUploadOwed: options.uploadOwed } : {})
         }
     })
     return {
         coordinator,
+        signalStore,
         preKeyStore,
         coordinatorStore,
         sent,
@@ -642,7 +647,7 @@ test(
         )
         const sentBeforeHold = harness.pqSent().length
 
-        const release = await harness.coordinator.holdPqWork()
+        const release = await harness.coordinator.holdPrekeyWork()
         await harness.coordinator.handlePqPreKeyLowNotification()
         harness.releaseOffline()
         await delay(50)
@@ -674,7 +679,7 @@ test('holding the post-quantum work waits for the upload already running', { ski
     await waitFor(() => harness.pqSent().length === 1, 'no upload was sent')
 
     let held = false
-    const holding = harness.coordinator.holdPqWork().then((release) => {
+    const holding = harness.coordinator.holdPrekeyWork().then((release) => {
         held = true
         return release
     })
@@ -799,6 +804,65 @@ test('a low-pool notification of either kind is harmless on a store without the 
     assert.equal(harness.sent.length, 0)
 
     await harness.coordinator.handlePreKeyLowNotification()
+    assert.deepEqual(
+        harness.sent.map((entry) => entry.context),
+        ['prekeys.upload']
+    )
+})
+
+test('a classic upload asked for during a hold waits for the release and reads the keys again', async () => {
+    const harness = await buildHarness({ serverHasPreKeys: false, policy: DISABLED })
+    const release = await harness.coordinator.holdPrekeyWork()
+
+    const upload = harness.coordinator.handlePreKeyLowNotification()
+    await delay(30)
+    assert.equal(harness.sent.length, 0, 'nothing goes out while held')
+
+    const registration = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(1, registration.identityKeyPair.privKey)
+    await harness.signalStore.setRegistrationInfo(registration)
+    await harness.signalStore.setSignedPreKey(signedPreKey)
+    release()
+    await upload
+
+    assert.deepEqual(
+        harness.sent.map((entry) => entry.context),
+        ['prekeys.upload']
+    )
+    const identity = childOf(harness.sent[0].node, 'identity').content as Uint8Array
+    assert.deepEqual([...identity], [...toRawPubKey(registration.identityKeyPair.pubKey)])
+})
+
+test('no prekey work goes out while a transition owes the identity its upload', async () => {
+    let owed = true
+    const harness = await buildHarness({
+        serverHasPreKeys: false,
+        digest: () => ({ valid: false, shouldReupload: true, preKeyCount: 0 }),
+        uploadOwed: () => Promise.resolve(owed)
+    })
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(() => harness.isSettled(), 'passive tasks did not settle')
+    await harness.coordinator.handlePreKeyLowNotification()
+    await harness.coordinator.handlePqPreKeyLowNotification()
+    await harness.coordinator.handleDigestNotification()
+
+    assert.equal(harness.sent.length, 0, 'the server would refuse an ordinary upload')
+
+    owed = false
+    await harness.coordinator.handlePreKeyLowNotification()
+    assert.equal(harness.sent[0]?.context, 'prekeys.upload')
+})
+
+test('a synchronous false from the owed hook leaves the upload path as it is', async () => {
+    const harness = await buildHarness({
+        legacyStore: true,
+        serverHasPreKeys: false,
+        uploadOwed: () => false
+    })
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(() => harness.isSettled(), 'passive tasks did not settle')
+    await delay(30)
+
     assert.deepEqual(
         harness.sent.map((entry) => entry.context),
         ['prekeys.upload']
