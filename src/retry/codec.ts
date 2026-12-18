@@ -3,15 +3,18 @@ import { concatBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 
 const RETRY_PAYLOAD_CODEC_MAGIC = 0x5a
 const RETRY_PAYLOAD_CODEC_VERSION = 1
+/** A plaintext payload with a flag set ends in a flags byte: a reader that predates it rejects the version. */
+const RETRY_PAYLOAD_CODEC_VERSION_FLAGS = 2
 const RETRY_PAYLOAD_MODE = Object.freeze({
     plaintext: 1,
     encrypted: 2,
     opaque_node: 3
 } as const)
-/** Optional trailing byte of a plaintext payload; a payload with no flag set omits it. */
+/** Trailing byte of a version 2 plaintext payload; a payload with no flag set stays version 1 without it. */
 const RETRY_PLAINTEXT_FLAG = Object.freeze({
     senderIntentHosted: 1
 } as const)
+const RETRY_PLAINTEXT_FLAG_MASK = RETRY_PLAINTEXT_FLAG.senderIntentHosted
 const RETRY_PAYLOAD_ENC_TYPE = Object.freeze({
     msg: 1,
     pkmsg: 2,
@@ -30,16 +33,17 @@ const RETRY_PAYLOAD_ENC_TYPE_REVERSE = Object.freeze({
 export function encodeRetryReplayPayload(payload: WaRetryReplayPayload): Uint8Array {
     const chunks: Uint8Array[] = []
     if (payload.mode === 'plaintext') {
+        const flags = payload.senderIntentHosted ? RETRY_PLAINTEXT_FLAG.senderIntentHosted : 0
         const header = new Uint8Array(3)
         header[0] = RETRY_PAYLOAD_CODEC_MAGIC
-        header[1] = RETRY_PAYLOAD_CODEC_VERSION
+        header[1] = flags !== 0 ? RETRY_PAYLOAD_CODEC_VERSION_FLAGS : RETRY_PAYLOAD_CODEC_VERSION
         header[2] = RETRY_PAYLOAD_MODE.plaintext
         chunks.push(header)
         pushStringField(chunks, payload.to, 'to')
         pushStringField(chunks, payload.type, 'type')
         pushBytesField(chunks, payload.plaintext, 'plaintext')
-        if (payload.senderIntentHosted) {
-            chunks.push(Uint8Array.of(RETRY_PLAINTEXT_FLAG.senderIntentHosted))
+        if (flags !== 0) {
+            chunks.push(Uint8Array.of(flags))
         }
         return concatBytes(chunks)
     }
@@ -74,9 +78,6 @@ export function encodeRetryReplayPayload(payload: WaRetryReplayPayload): Uint8Ar
 /** Inverse of {@link encodeRetryReplayPayload}. Throws on bad magic/version. */
 export function decodeRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload {
     if (raw.byteLength < 3) {
-        throw new Error('invalid retry replay payload: unsupported codec version')
-    }
-    if (raw[0] !== RETRY_PAYLOAD_CODEC_MAGIC || raw[1] !== RETRY_PAYLOAD_CODEC_VERSION) {
         throw new Error('invalid retry replay payload: unsupported codec version')
     }
     return decodeCompactRetryReplayPayload(raw)
@@ -184,7 +185,12 @@ function decodeCompactRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
     ;[magic, offset] = readUint8(raw, offset, 'magic')
     ;[version, offset] = readUint8(raw, offset, 'version')
     ;[mode, offset] = readUint8(raw, offset, 'mode')
-    if (magic !== RETRY_PAYLOAD_CODEC_MAGIC || version !== RETRY_PAYLOAD_CODEC_VERSION) {
+    const hasFlags = version === RETRY_PAYLOAD_CODEC_VERSION_FLAGS
+    if (
+        magic !== RETRY_PAYLOAD_CODEC_MAGIC ||
+        (version !== RETRY_PAYLOAD_CODEC_VERSION && !hasFlags) ||
+        (hasFlags && mode !== RETRY_PAYLOAD_MODE.plaintext)
+    ) {
         throw new Error('invalid retry replay payload: unsupported codec version')
     }
     if (mode === RETRY_PAYLOAD_MODE.plaintext) {
@@ -195,8 +201,11 @@ function decodeCompactRetryReplayPayload(raw: Uint8Array): WaRetryReplayPayload 
         ;[type, offset] = readString(raw, offset, 'type')
         ;[plaintext, offset] = readBytes(raw, offset, 'plaintext')
         let flags = 0
-        if (offset < raw.byteLength) {
+        if (hasFlags) {
             ;[flags, offset] = readUint8(raw, offset, 'flags')
+            if ((flags & ~RETRY_PLAINTEXT_FLAG_MASK) !== 0) {
+                throw new Error('invalid retry replay payload field: flags')
+            }
         }
         assertNoTrailingData(raw, offset)
         return {

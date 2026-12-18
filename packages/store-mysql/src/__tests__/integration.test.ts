@@ -175,6 +175,37 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         }
     })
 
+    it('migrations: concurrent startups both finish', async (t) => {
+        if (!pool) return t.skip('ZAPO_TEST_MYSQL_* not set')
+
+        const db = pool
+        const prefix = 'race_'
+        const tables = ['auth_credentials', '_migrations']
+        const drop = async () => {
+            for (const table of tables) {
+                await db.execute(`DROP TABLE IF EXISTS \`${prefix}${table}\``)
+            }
+        }
+
+        await drop()
+        try {
+            await Promise.all(
+                Array.from({ length: 3 }, () => ensureMysqlMigrations(db, ['auth'], prefix))
+            )
+
+            const columns = queryRows(
+                await db.execute(
+                    `SELECT column_name AS name FROM information_schema.columns
+                     WHERE table_schema = DATABASE() AND table_name = ?`,
+                    [`${prefix}auth_credentials`]
+                )
+            ).map((row) => row.name as string)
+            assert.equal(columns.filter((name) => name === 'adv_account_type').length, 1)
+        } finally {
+            await drop()
+        }
+    })
+
     it('messages: upsert, getById, listByThread, deleteById', async (t) => {
         if (!store) return t.skip('ZAPO_TEST_MYSQL_* not set')
 

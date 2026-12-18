@@ -121,14 +121,13 @@ export class WaRetryReplayService {
     ): Promise<WaRetryResendResult> {
         const isGroupChat = isGroupOrBroadcastJid(payload.to)
         const hostedPrimary = this.options.isHostedPrimary?.() === true
-        const liveLocation = hostedPrimary && !isGroupChat && this.isLiveLocationPayload(payload)
         // A hosted primary never fanned out to its own hosted device for these,
         // so a retry from it is not from an original recipient.
         if (
             hostedPrimary &&
-            (isGroupChat || liveLocation) &&
             isHostedDeviceJid(requesterJid) &&
-            this.isRequesterCurrentAccount(requesterJid)
+            this.isRequesterCurrentAccount(requesterJid) &&
+            (isGroupChat || this.isLiveLocationPayload(payload))
         ) {
             return 'ineligible'
         }
@@ -172,9 +171,11 @@ export class WaRetryReplayService {
         )
         const deviceIdentity =
             encrypted.type === 'pkmsg' ? this.resolveSignedDeviceIdentity('direct') : undefined
-        // The resend repeats what the original send decided: it marked the message or it did not.
-        const tagHostedIntent =
-            isHostedDeviceJid(requesterJid) || payload.senderIntentHosted === true
+        // A hosted primary repeats the mark of the original send, as the app re-serializes the
+        // stored message; any other session tags a resend to a hosted device.
+        const tagHostedIntent = hostedPrimary
+            ? payload.senderIntentHosted === true
+            : isHostedDeviceJid(requesterJid)
         const metaNode = tagHostedIntent ? buildMetaNode({ sender_intent: 'hosted' }) : undefined
         const privacyTokenNode = requesterIsSelf
             ? undefined

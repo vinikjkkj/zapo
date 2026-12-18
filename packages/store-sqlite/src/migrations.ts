@@ -1,6 +1,7 @@
 import type { Logger } from 'zapo-js'
 
 import type { WaSqliteConnection } from './connection'
+import type { WaSqliteTableName } from './types'
 
 const UNIQUE_CONSTRAINT_ID_RE = /UNIQUE constraint failed: [A-Za-z_][A-Za-z0-9_]*\.id/
 
@@ -549,8 +550,9 @@ function hasMigration(db: WaSqliteConnection, id: string): boolean {
     return !!row
 }
 
-function hasColumn(db: WaSqliteConnection, table: string, column: string): boolean {
-    return !!db.get('SELECT name FROM pragma_table_info(?) WHERE name = ?', [table, column])
+/** The table name is inlined, not bound, so the connection's `tableNames` rewrite reaches it. */
+function hasColumn(db: WaSqliteConnection, table: WaSqliteTableName, column: string): boolean {
+    return !!db.get(`SELECT name FROM pragma_table_info('${table}') WHERE name = ?`, [column])
 }
 
 function hasDomain(

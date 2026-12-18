@@ -205,3 +205,25 @@ test('the e2ee_transition carrying the token is accepted once and disarms the te
     )
     assert.equal(state.screenPreKeyUpload(transitionBundle(null, null), true), null)
 })
+
+test('a consumed hosted offer never gives its ref to a later offer', () => {
+    const state = new FakeCompanionHostState()
+    const first = state.offerHostedPairing()
+    assert.equal(state.consumeHostedOffer(first.ref, first.refCert), true)
+
+    const second = state.offerHostedPairing()
+
+    assert.notEqual(second.ref, first.ref)
+    assert.equal(state.consumeHostedOffer(first.ref, first.refCert), false)
+    assert.equal(state.consumeHostedOffer(second.ref, second.refCert), true)
+})
+
+test('the removal coex token is handed out once', () => {
+    const state = new FakeCompanionHostState()
+    assert.equal(state.takeRemovalCoexToken(), null)
+
+    state.setRemovalCoexToken('removal-token')
+
+    assert.equal(state.takeRemovalCoexToken(), 'removal-token')
+    assert.equal(state.takeRemovalCoexToken(), null)
+})

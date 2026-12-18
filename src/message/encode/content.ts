@@ -207,17 +207,17 @@ export function supportsViewOnce(message: Proto.IMessage): boolean {
     return VIEW_ONCE_MEDIA_FIELDS.some((field) => message[field])
 }
 
-/** `true` when the message is a view-once media message, wrapped or flagged on the media. */
+/** `true` when a view-once marker sits on any envelope layer or on the media inside it. */
 export function isViewOnceMessage(message: Proto.IMessage): boolean {
-    if (
-        message.viewOnceMessage ||
-        message.viewOnceMessageV2 ||
-        message.viewOnceMessageV2Extension
-    ) {
-        return true
+    for (let layer: Proto.IMessage | null = message; layer; layer = unwrapMessageOnce(layer)) {
+        if (layer.viewOnceMessage || layer.viewOnceMessageV2 || layer.viewOnceMessageV2Extension) {
+            return true
+        }
+        for (const field of VIEW_ONCE_MEDIA_FIELDS) {
+            if (layer[field]?.viewOnce === true) return true
+        }
     }
-    const inner = unwrapMessage(message)
-    return VIEW_ONCE_MEDIA_FIELDS.some((field) => inner[field]?.viewOnce === true)
+    return false
 }
 
 export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {

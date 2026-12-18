@@ -351,9 +351,7 @@ export class FakeServerSession {
             get mobilePrimary() {
                 return companionHost.primary
             },
-            get removalCoexToken() {
-                return companionHost.removalCoexToken
-            },
+            takeRemovalCoexToken: () => companionHost.takeRemovalCoexToken(),
             relayLinkCodeStage: (iq, context) => host.relayLinkCodeStage(iq, context),
             linkCompanionDevice: (upload) => this.linkCompanionDevice(host, upload),
             revokeCompanionDevices: (deviceJids) => this.revokeCompanionDevices(deviceJids),

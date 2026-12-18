@@ -2384,6 +2384,33 @@ test('mergeMetaNodeAttrs adds attributes to the existing meta node instead of a 
     assert.equal(merged[1], biz)
 })
 
+test('mergeMetaNodeAttrs folds several meta nodes into the first one', () => {
+    const biz = buildButtonAddonNode('list')
+    const reporting = { tag: 'reporting', attrs: {}, content: undefined }
+    const input = [
+        buildMetaNode({ polltype: 'creation', view_once: 'true' }),
+        biz,
+        buildMetaNode({ view_once: 'false', status_setting: 'contacts' }),
+        reporting
+    ]
+
+    const merged = mergeMetaNodeAttrs(input, { sender_intent: 'hosted' })
+
+    assert.deepEqual(
+        merged.map((node) => node.tag),
+        ['meta', biz.tag, 'reporting']
+    )
+    assert.deepEqual(merged[0].attrs, {
+        polltype: 'creation',
+        view_once: 'false',
+        status_setting: 'contacts',
+        sender_intent: 'hosted'
+    })
+    assert.equal(merged[1], biz)
+    assert.equal(merged[2], reporting)
+    assert.equal(input.length, 4)
+})
+
 test('mergeMetaNodeAttrs puts a new meta node first when there is none and keeps the input', () => {
     const biz = buildButtonAddonNode('list')
     const input = [biz]

@@ -119,7 +119,7 @@ test('a hosted primary resends a 1:1 message to its own hosted device', async ()
     const { service, sentEncrypted } = createService({ hostedPrimary: true })
 
     const result = await service.resendOutboundMessage(
-        await outboundFor(PEER_USER, TEXT),
+        await outboundFor(PEER_USER, TEXT, { senderIntentHosted: true }),
         OWN_HOSTED_DEVICE,
         1
     )
@@ -127,6 +127,14 @@ test('a hosted primary resends a 1:1 message to its own hosted device', async ()
     assert.equal(result, 'resent')
     assert.equal(sentEncrypted[0].to, OWN_HOSTED_DEVICE)
     assert.deepEqual(sentEncrypted[0].metaNode?.attrs, { sender_intent: 'hosted' })
+})
+
+test('a hosted primary does not mark a resend to a hosted device that the original send did not', async () => {
+    const { service, sentEncrypted } = createService({ hostedPrimary: true })
+
+    await service.resendOutboundMessage(await outboundFor(PEER_USER, TEXT), OWN_HOSTED_DEVICE, 1)
+
+    assert.equal(sentEncrypted[0].metaNode, undefined)
 })
 
 test('a hosted primary does not resend a group message to its own hosted device', async () => {

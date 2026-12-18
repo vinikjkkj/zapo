@@ -38,6 +38,7 @@ export class FakeCompanionHostState {
     private readonly reservedDeviceIds = new Set<number>()
     private keyIndexList: FakePublishedKeyIndexList | null = null
     private readonly hostedOffers = new Map<string, string>()
+    private hostedOfferCount = 0
     private coexTokenForRemoval: string | null = null
     private requiredTeardownToken: string | null = null
     private readonly linkListeners = new Set<(companion: FakeLinkedCompanion) => void>()
@@ -70,7 +71,7 @@ export class FakeCompanionHostState {
         readonly ref: string
         readonly refCert: string
     } {
-        const ref = options.ref ?? `hosted-ref-${this.hostedOffers.size + 1}`
+        const ref = options.ref ?? `hosted-ref-${++this.hostedOfferCount}`
         const refCert = options.refCert ?? `cert-${ref}`
         this.hostedOffers.set(ref, refCert)
         return { ref, refCert }
@@ -85,20 +86,23 @@ export class FakeCompanionHostState {
         return true
     }
 
-    /** `coex_token` the server attaches to the next `remove-companion-device` answers. */
-    public get removalCoexToken(): string | null {
-        return this.coexTokenForRemoval
-    }
-
+    /** Sets the `coex_token` the next `remove-companion-device` answer carries, or clears it. */
     public setRemovalCoexToken(token: string | null): void {
         this.coexTokenForRemoval = token
+    }
+
+    /** Hands out the `coex_token` for one removal answer: later removals get none. */
+    public takeRemovalCoexToken(): string | null {
+        const token = this.coexTokenForRemoval
+        this.coexTokenForRemoval = null
+        return token
     }
 
     /**
      * Arms a coexistence teardown: while armed, a prekey upload that replaces the account's
      * identity is refused with 503 unless it is an `e2ee_transition` carrying `coexToken`.
      */
-    public requireCoexTokenForTeardown(coexToken: string | null): void {
+    public requireCoexTokenForTeardown(coexToken: string): void {
         this.requiredTeardownToken = coexToken
     }
 

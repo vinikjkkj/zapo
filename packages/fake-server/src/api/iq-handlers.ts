@@ -110,8 +110,8 @@ export interface IqHandlerDeps {
     requireMediaHttpsInfo(): { readonly host: string; readonly port: number }
     /** Mobile primary bound to this session, or `null` for a web session. */
     readonly mobilePrimary: FakeMobilePrimaryIdentity | null
-    /** `coex_token` attached to the primary's `remove-companion-device` answers, when set. */
-    readonly removalCoexToken?: string | null
+    /** The `coex_token` for one primary `remove-companion-device` answer, or `null` once spent. */
+    takeRemovalCoexToken?(): string | null
     /**
      * Completes the primary's `pair-device` upload. Resolves `null` when the
      * session has no primary or the ref belongs to no live connection.
@@ -468,11 +468,10 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
                     // sparing it leaves the registry untouched.
                     deps.revokeCompanionDevices(null)
                 }
-                return deps.removalCoexToken
+                const coexToken = deps.takeRemovalCoexToken?.()
+                return coexToken
                     ? buildIqResult(iq, {
-                          content: [
-                              { tag: 'coex_token', attrs: {}, content: deps.removalCoexToken }
-                          ]
+                          content: [{ tag: 'coex_token', attrs: {}, content: coexToken }]
                       })
                     : buildIqResult(iq)
             }
@@ -557,7 +556,9 @@ export function registerDefaultIqHandlers(router: WaFakeIqRouter, deps: IqHandle
                     } else if (parsed.action === 'remove') {
                         const removed = new Set(parsed.participantJids)
                         group.participants = group.participants.filter(
-                            (peer) => !removed.has(peer.jid)
+                            (peer) =>
+                                !removed.has(peer.jid) &&
+                                !peer.aliases.some((alias) => removed.has(alias))
                         )
                     }
                 }
