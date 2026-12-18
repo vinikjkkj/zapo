@@ -502,7 +502,8 @@ export interface WaSendMessageOptions extends WaMessagePublishOptions {
      * The limits are the server's and are not checked here: it needs a little
      * over a minute of lead time, WhatsApp apps offer 10 minutes to 14 days, and
      * a chat holds at most 30 pending messages (nack 419). WhatsApp does not offer
-     * scheduling in community announcement groups or hosted chats.
+     * scheduling in community announcement groups or hosted chats. A mobile primary
+     * whose own account is hosted (Cloud API coexistence) is refused here.
      *
      * Cancel with `{ type: 'unschedule', target, revealKeyId }`. To be able to
      * cancel even when this send throws after the server accepted it, pass your

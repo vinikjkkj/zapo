@@ -344,3 +344,42 @@ test('without a known LID the own hosted device keeps its PN session', async () 
     assert.deepEqual(harness.signalSends[0].ensured, OWN_HOSTED_DEVICE)
     assert.deepEqual(harness.signalSends[0].encryptedFor, '5511000000000:99@hosted')
 })
+
+test('hosted primary refuses a scheduled send before anything goes out', async () => {
+    const harness = createHarness({ hostedPrimary: true, fanout: PEER_DEVICES })
+
+    await assert.rejects(
+        () =>
+            harness.coordinator.sendMessage(PEER_JID, 'oi', {
+                scheduleAt: Math.floor(Date.now() / 1000) + 900
+            }),
+        /not available for a hosted account/
+    )
+    assert.equal(harness.nodes.length, 0)
+})
+
+test('hosted primary cancels a scheduled message with the reveal key id next to sender_intent', async () => {
+    const target = { remoteJid: PEER_JID, id: 'SCHEDULED-1', fromMe: true }
+    const harness = createHarness({
+        hostedPrimary: true,
+        fanout: [...PEER_DEVICES, OWN_HOSTED_DEVICE],
+        message: {
+            protocolMessage: {
+                type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE,
+                key: target
+            }
+        }
+    })
+    await harness.coordinator.sendMessage(PEER_JID, {
+        type: 'unschedule',
+        target,
+        revealKeyId: 'rk-1'
+    })
+
+    const metas = metaNodes(harness.nodes[0])
+    assert.equal(metas.length, 1)
+    assert.deepEqual(metas[0].attrs, { type: 'scheduled_message', sender_intent: 'hosted' })
+    assert.deepEqual(metas[0].content, [
+        { tag: 'key', attrs: { rkid: 'rk-1' }, content: undefined }
+    ])
+})

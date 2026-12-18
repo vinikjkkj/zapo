@@ -51,6 +51,7 @@ export function assertScheduleOptions(input: {
     readonly nowSeconds: number
     readonly viewOnce?: boolean
     readonly hasEditKey: boolean
+    readonly isHostedAccount: boolean
 }): void {
     const { recipientJid, content, scheduleAt, revealKeyId } = input
     if (scheduleAt === undefined) {
@@ -67,6 +68,9 @@ export function assertScheduleOptions(input: {
     }
     if (scheduleAt <= input.nowSeconds) {
         throw new Error('scheduleAt must be in the future')
+    }
+    if (input.isHostedAccount) {
+        throw new Error('scheduled messages are not available for a hosted account')
     }
     // Meta AI is also addressed by phone number, where the server acks and never posts.
     if (

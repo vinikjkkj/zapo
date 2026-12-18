@@ -15,7 +15,8 @@ const VALID = {
     content: 'oi' as WaSendMessageContent,
     scheduleAt: NOW + 600,
     nowSeconds: NOW,
-    hasEditKey: false
+    hasEditKey: false,
+    isHostedAccount: false
 }
 
 test('sealed message opens with the reveal key and keeps the message secret outside', async () => {
@@ -179,3 +180,10 @@ for (const { name, input, error } of REFUSED) {
         assert.throws(() => assertScheduleOptions({ ...VALID, ...input }), error)
     })
 }
+
+test('a hosted account cannot schedule', () => {
+    assert.throws(
+        () => assertScheduleOptions({ ...VALID, isHostedAccount: true }),
+        /not available for a hosted account/
+    )
+})

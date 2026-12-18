@@ -520,7 +520,8 @@ export class WaMessageDispatchCoordinator {
                 revealKeyId: options.revealKeyId,
                 nowSeconds: this.serverClock.nowSeconds(),
                 viewOnce: options.viewOnce,
-                hasEditKey: !!options.editKey
+                hasEditKey: !!options.editKey,
+                isHostedAccount: this.isHostedPrimary()
             })
         }
         if (isNewsletterJid(recipientJid)) {

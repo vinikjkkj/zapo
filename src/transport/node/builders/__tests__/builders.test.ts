@@ -2413,6 +2413,26 @@ test('mergeMetaNodeAttrs folds several meta nodes into the first one', () => {
     assert.equal(input.length, 4)
 })
 
+test('mergeMetaNodeAttrs keeps the reveal key of a scheduled message meta node', () => {
+    const scheduled = buildScheduledMessageMetaNode({
+        revealKeyId: 'rk-1',
+        schedule: { revealKey: new Uint8Array(32).fill(7), scheduleAt: 1_800_000_000 }
+    })
+
+    const merged = mergeMetaNodeAttrs([buildMetaNode({ view_once: 'true' }), scheduled], {
+        sender_intent: 'hosted'
+    })
+
+    assert.equal(merged.length, 1)
+    assert.deepEqual(merged[0].attrs, {
+        view_once: 'true',
+        type: 'scheduled_message',
+        st: '1800000000',
+        sender_intent: 'hosted'
+    })
+    assert.deepEqual(merged[0].content, scheduled.content)
+})
+
 test('mergeMetaNodeAttrs puts a new meta node first when there is none and keeps the input', () => {
     const biz = buildButtonAddonNode('list')
     const input = [biz]
