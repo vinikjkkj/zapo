@@ -50,11 +50,16 @@ async function buildParties(options: { readonly kyberLastResort?: boolean } = {}
 
     const bobSigned = await generateSignedPreKey(1, bobRegistration.identityKeyPair.privKey)
     const bobOneTime = await generatePreKeyPair(9)
-    const bobKyber = await generateKyberPreKey(
-        5,
-        bobRegistration.identityKeyPair.privKey,
-        options.kyberLastResort === true
-    )
+    const lastResort = options.kyberLastResort === true
+    // Without ML-KEM only classic sessions are tested, and they never use this key.
+    const bobKyber = skip
+        ? {
+              keyId: 5,
+              keyPair: { pubKey: new Uint8Array(1568), privKey: new Uint8Array(64) },
+              signature: new Uint8Array(64),
+              lastResort
+          }
+        : await generateKyberPreKey(5, bobRegistration.identityKeyPair.privKey, lastResort)
     await bobStores.signal.setSignedPreKey(bobSigned)
     await bobStores.preKey.putPreKey(bobOneTime)
     await bobStores.preKey.putKyberPreKeys([bobKyber])

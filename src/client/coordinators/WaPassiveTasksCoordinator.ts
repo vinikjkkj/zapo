@@ -107,7 +107,8 @@ export class WaPassiveTasksCoordinator {
     private pqSetGeneration: number
     private readonly pqUploadRetryDelayMs: (attempt: number) => number
     private pendingPqSet: PendingPqSet | null
-    private pqReplenishRetrying: boolean
+    /** The pool whose low-pool batch waits to be sent again, or `null` while none does. */
+    private pqReplenishRetryGeneration: number | null
     /** Cancels every post-quantum retry still waiting for its backoff. */
     private pqRetryAbort: AbortController
 
@@ -149,7 +150,7 @@ export class WaPassiveTasksCoordinator {
         this.pqSetGeneration = 0
         this.pqUploadRetryDelayMs = options.pqUploadRetryDelayMs ?? signalPqUploadRetryDelayMs
         this.pendingPqSet = null
-        this.pqReplenishRetrying = false
+        this.pqReplenishRetryGeneration = null
         this.pqRetryAbort = new AbortController()
         this.preKeyUploadTail = Promise.resolve()
     }
@@ -472,14 +473,14 @@ export class WaPassiveTasksCoordinator {
     }
 
     /** Single-flight: a concurrent caller waits for the run already going. */
-    private uploadPqPreKeys(): Promise<void> {
+    private uploadPqPreKeys(signal = this.pqRetryAbort.signal): Promise<void> {
         const pqStore = this.pqStore
         if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
             return Promise.resolve()
         }
         return this.unlessUploadsBlocked(() => {
             this.pqUploadPromise ??= this.runPreKeyUploadExclusive(() =>
-                this.runPqUpload(pqStore)
+                this.runPqUpload(pqStore, signal)
             ).finally(() => {
                 this.pqUploadPromise = null
             })
@@ -511,8 +512,11 @@ export class WaPassiveTasksCoordinator {
      * the upload so a peer can use them the moment the server hands them out.
      * Never throws: a post-quantum failure must not block the classic prekey path.
      */
-    private async runPqUpload(pqStore: WaPqPreKeyStore): Promise<void> {
-        const { signal } = this.pqRetryAbort
+    private async runPqUpload(pqStore: WaPqPreKeyStore, signal: AbortSignal): Promise<void> {
+        if (signal.aborted) {
+            this.logger.trace('pq prekey upload skipped: disconnected while it was queued')
+            return
+        }
         try {
             if (await pqStore.getPqMigrated()) {
                 this.logger.trace('pq prekey upload skipped: already migrated')
@@ -609,7 +613,7 @@ export class WaPassiveTasksCoordinator {
             this.pendingPqSet === set &&
             set.attempts === attempts
         ) {
-            await this.uploadPqPreKeys()
+            await this.uploadPqPreKeys(signal)
         }
     }
 
@@ -690,12 +694,16 @@ export class WaPassiveTasksCoordinator {
 
     /**
      * One batch for a post-quantum low-pool notification; a no-op before the first upload and
-     * while an earlier batch is still being retried. Resolves after the first attempt, so the
+     * while an earlier batch for the same pool is being retried. Resolves after the first attempt, so the
      * notification handler never waits for the backoff.
      */
     private replenishPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqReplenishRetrying) {
+        if (
+            !pqStore ||
+            !this.pqPolicy.isKeyUploadEnabled() ||
+            this.pqReplenishRetryGeneration === this.pqSetGeneration
+        ) {
             return Promise.resolve()
         }
         return this.unlessUploadsBlocked(() => {
@@ -728,12 +736,13 @@ export class WaPassiveTasksCoordinator {
             )
             await pqStore.putKyberPreKeys(keys)
             const outcome = await this.sendPqAdd(keys)
-            const settled = this.settlePqAdd(pqStore, keys, this.pqSetGeneration, outcome, signal)
+            const generation = this.pqSetGeneration
+            const settled = this.settlePqAdd(pqStore, keys, generation, outcome, signal)
             if (outcome === 'accepted' || outcome === 'refused') {
                 await settled
                 return
             }
-            this.pqReplenishRetrying = true
+            this.pqReplenishRetryGeneration = generation
             void settled
                 .catch((error) => {
                     this.logger.warn('pq prekey replenish retry errored', {
@@ -741,7 +750,10 @@ export class WaPassiveTasksCoordinator {
                     })
                 })
                 .finally(() => {
-                    this.pqReplenishRetrying = false
+                    // A newer pool may have started its own retry meanwhile.
+                    if (this.pqReplenishRetryGeneration === generation) {
+                        this.pqReplenishRetryGeneration = null
+                    }
                 })
         } catch (error) {
             this.logger.warn('pq prekey replenish errored', { message: toError(error).message })

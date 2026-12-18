@@ -467,7 +467,7 @@ test('signal digest api validates the sha-256 digest that covers the kyber keys'
     const preKeyStore = new WaPreKeyMemoryStore()
     const registration = await generateRegistrationInfo()
     const signedPreKey = await generateSignedPreKey(3, registration.identityKeyPair.privKey)
-    const preKey = await generatePreKeyPair(10)
+    const [preKey, nextPreKey] = await Promise.all([generatePreKeyPair(10), generatePreKeyPair(11)])
     // the digest only hashes public keys, so no ML-KEM support is needed here
     const kyber = (keyId: number, lastResort = false) => ({
         keyId,
@@ -480,13 +480,15 @@ test('signal digest api validates the sha-256 digest that covers the kyber keys'
     await signalStore.setRegistrationInfo(registration)
     await signalStore.setSignedPreKey(signedPreKey)
     await preKeyStore.putPreKey(preKey)
+    await preKeyStore.putPreKey(nextPreKey)
     await preKeyStore.putKyberPreKeys([lastResort, first, second])
 
     const classic = [
         registration.identityKeyPair.pubKey,
         signedPreKey.keyPair.pubKey,
         signedPreKey.signature,
-        preKey.keyPair.pubKey
+        preKey.keyPair.pubKey,
+        nextPreKey.keyPair.pubKey
     ]
     const node = (tag: string, content: BinaryNode['content']): BinaryNode => ({
         tag,
@@ -513,7 +515,7 @@ test('signal digest api validates the sha-256 digest that covers the kyber keys'
                             node(WA_NODE_TAGS.VALUE, signedPreKey.keyPair.pubKey),
                             node(WA_NODE_TAGS.SIGNATURE, signedPreKey.signature)
                         ]),
-                        node(WA_NODE_TAGS.LIST, [idNode(preKey.keyId)]),
+                        node(WA_NODE_TAGS.LIST, [idNode(nextPreKey.keyId), idNode(preKey.keyId)]),
                         ...(withLastResort
                             ? [node(WA_NODE_TAGS.PQ_LAST_RESORT_KEY, [idNode(lastResort.keyId)])]
                             : []),

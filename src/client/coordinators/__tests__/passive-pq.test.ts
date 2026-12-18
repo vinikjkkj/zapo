@@ -953,6 +953,81 @@ test('a low-pool notification does not wait for the backoff', { skip }, async ()
     assert.notDeepEqual(harness.sent[2].node.content, harness.sent[0].node.content)
 })
 
+test('a retry queued behind a classic upload is dropped by a disconnect', { skip }, async () => {
+    let releaseClassic = (): void => undefined
+    const classicGate = new Promise<void>((resolve) => (releaseClassic = resolve))
+    const harness = await buildHarness({
+        retryDelayMs: 20,
+        respond: async ({ context }) => {
+            if (context !== 'prekeys.upload') return SERVER_ERROR
+            await classicGate
+            return RESULT
+        }
+    })
+    await shrinkClassicUpload(harness.preKeyStore)
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(() => harness.pqSent().length === 1, 'no upload was sent')
+    const lowPool = harness.coordinator.handlePreKeyLowNotification()
+    await waitFor(() => harness.migratedWhenClassicSent.length === 1, 'no classic upload')
+    await delay(50)
+
+    harness.coordinator.resetInFlightState()
+    releaseClassic()
+    await lowPool
+    await delay(50)
+
+    assert.equal(harness.pqSent().length, 1)
+})
+
+test('a batch being retried for an old pool does not block the new one', { skip }, async () => {
+    const harness = await buildHarness({
+        batchSize: 3,
+        maxKeys: 3,
+        retryDelayMs: 60_000,
+        respond: (_sent, index) => (index === 0 ? SERVER_ERROR : RESULT)
+    })
+    await shrinkClassicUpload(harness.preKeyStore)
+    await harness.preKeyStore.setPqMigrated(true)
+    await harness.coordinator.handlePqPreKeyLowNotification()
+    assert.equal(harness.pqSent().length, 1)
+
+    await harness.coordinator.handlePreKeyLowNotification()
+    await harness.coordinator.handlePqPreKeyLowNotification()
+
+    assert.deepEqual(
+        harness.sent.map((entry) => entry.context),
+        ['prekeys.add.pq', 'prekeys.upload', 'prekeys.upload.pq', 'prekeys.add.pq']
+    )
+    harness.coordinator.resetInFlightState()
+})
+
+test('a batch is not sent again while a hold is on', { skip }, async () => {
+    const harness = await buildHarness({
+        batchSize: 3,
+        retryDelayMs: 30,
+        respond: () => SERVER_ERROR
+    })
+    await harness.preKeyStore.setPqMigrated(true)
+    await harness.coordinator.handlePqPreKeyLowNotification()
+    const release = await harness.coordinator.holdPrekeyWork()
+    await delay(80)
+    release()
+    await delay(80)
+
+    assert.equal(harness.pqSent().length, 1)
+})
+
+test('a first upload is not sent again while a hold is on', { skip }, async () => {
+    const harness = await buildHarness({ retryDelayMs: 30, respond: () => SERVER_ERROR })
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(() => harness.pqSent().length === 1, 'no upload was sent')
+    const release = await harness.coordinator.holdPrekeyWork()
+    await delay(80)
+
+    assert.equal(harness.pqSent().length, 1)
+    release()
+})
+
 test('a classic upload asked for during a hold waits for the release and reads the keys again', async () => {
     const harness = await buildHarness({ serverHasPreKeys: false, policy: DISABLED })
     const release = await harness.coordinator.holdPrekeyWork()

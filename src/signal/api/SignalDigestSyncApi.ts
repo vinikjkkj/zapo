@@ -213,7 +213,10 @@ export class SignalDigestSyncApi {
             }
         }
 
-        const preKeys = await this.preKeyStore.getPreKeysById(digest.preKeyIds)
+        // Hashed by ascending id, whatever order the server lists them in.
+        const preKeys = await this.preKeyStore.getPreKeysById(
+            [...digest.preKeyIds].sort((left, right) => left - right)
+        )
         const bytesToHash: Uint8Array[] = [
             toRawPubKey(registrationInfo.identityKeyPair.pubKey),
             toRawPubKey(signedPreKey.keyPair.pubKey),
