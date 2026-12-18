@@ -124,12 +124,7 @@ import {
     toUserJid
 } from '@protocol/jid'
 import { WA_PRESENCE_TYPES } from '@protocol/presence'
-import {
-    WA_DISCONNECT_REASONS,
-    type WaConnectionCode,
-    type WaConnectionOpenReason,
-    type WaDisconnectReason
-} from '@protocol/stream'
+import type { WaConnectionCode, WaConnectionOpenReason, WaDisconnectReason } from '@protocol/stream'
 import { createOutboundRetryTracker } from '@retry/tracker'
 import type { WaRetryDecryptFailureContext } from '@retry/types'
 import { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'

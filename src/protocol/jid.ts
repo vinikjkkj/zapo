@@ -364,7 +364,10 @@ export function toSignalSessionAddress(
     meLid: string | null | undefined
 ): SignalAddress {
     const address = parseSignalAddressFromJid(jid)
-    if (!isHostedDeviceId(address.device) && !isHostedServer(address.server)) {
+    if (
+        !isHostedDeviceId(address.device) &&
+        !(address.server !== undefined && isHostedServer(address.server))
+    ) {
         return address
     }
     return parseSignalAddressFromJid(canonicalizeOwnAccountJid(jid, meJid, meLid))

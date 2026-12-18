@@ -2744,7 +2744,7 @@ test('recovering before the client opens fails the connect when the upload keeps
     })
 
     await assert.rejects(
-        () => harness.coordinator.recoverBeforeOpen(),
+        () => harness.coordinator.recoverBeforeOpen() ?? Promise.resolve(),
         (error: unknown) => error instanceof WaCoexError && error.code === 'identity_diverged'
     )
     assert.ok(harness.emitted.some(([event]) => event === 'companion_host_error'))
