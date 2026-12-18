@@ -1374,6 +1374,32 @@ test('profile coordinator resolves a username handle to its lid', async () => {
     ])
 })
 
+test('profile coordinator stores a normalized business pn_jid and skips a bad one', async () => {
+    const storedFor = async (pnJid: string) => {
+        const stored: unknown[] = []
+        await createResolveUsernameCoordinator(
+            createUsyncListResult([
+                {
+                    tag: 'user',
+                    attrs: { jid: '88880000@lid' },
+                    content: [
+                        { tag: 'contact', attrs: { type: 'in', username: 'joao' } },
+                        { tag: 'business', attrs: { pn_jid: pnJid } }
+                    ]
+                }
+            ]),
+            [],
+            stored
+        ).resolveUsername({ username: '@joao' })
+        return stored
+    }
+    assert.deepEqual(await storedFor('5511999999999:3@s.whatsapp.net'), [
+        { jid: '88880000@lid', username: 'joao', phoneNumber: '5511999999999@s.whatsapp.net' }
+    ])
+    assert.deepEqual(await storedFor('not-a-jid'), [{ jid: '88880000@lid', username: 'joao' }])
+    assert.deepEqual(await storedFor('1@lid'), [{ jid: '88880000@lid', username: 'joao' }])
+})
+
 test('profile coordinator stores the searched handle when the reply leaves it out', async () => {
     const attrsList: Array<Record<string, string>> = [{ type: 'in' }, { type: 'in', username: '@' }]
     for (const contactAttrs of attrsList) {

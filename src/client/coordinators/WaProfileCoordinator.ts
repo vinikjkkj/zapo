@@ -2,7 +2,7 @@ import type { WaAppStateMutationCoordinator } from '@client/coordinators/WaAppSt
 import type { WaContactUsernameUpdate } from '@client/persistence/username'
 import type { Logger } from '@infra/log/types'
 import type { WaMexOperationResponses } from '@mex'
-import { parsePhoneJid, toUserJid } from '@protocol/jid'
+import { isUserJid, parsePhoneJid, toUserJid } from '@protocol/jid'
 import { WA_NODE_TAGS } from '@protocol/nodes'
 import {
     isUsernameKey,
@@ -441,6 +441,16 @@ function parseUsyncUsernames(result: BinaryNode): {
     return { results, updates }
 }
 
+/** A server `pn_jid` in the stored phone-number form, or `null` when it does not parse. */
+function toStoredPhoneJid(jid: string): string | null {
+    try {
+        const userJid = toUserJid(jid, { canonicalizeSignalServer: true })
+        return isUserJid(userJid) ? userJid : null
+    } catch {
+        return null
+    }
+}
+
 /** Reports the failing rule, never the rejected handle. */
 function assertValidUsername(username: string): void {
     const validation = validateUsernameLocally(username)
@@ -769,13 +779,14 @@ export function createProfileCoordinator(
             )
             const lookup = parseUsernameLookup(result)
             if (lookup.status === 'found') {
+                const phoneNumber = lookup.pnJid ? toStoredPhoneJid(lookup.pnJid) : null
                 // The server resolved the searched handle to this account, so it
                 // stands in when the reply leaves the contact's `username` out.
                 storeContactUsernames?.([
                     {
                         jid: lookup.jid,
                         username: lookup.username ?? parsed.username,
-                        ...(lookup.pnJid ? { phoneNumber: lookup.pnJid } : {})
+                        ...(phoneNumber ? { phoneNumber } : {})
                     }
                 ])
             }

@@ -55,13 +55,20 @@ async function drainQueuedContacts(options: WaApplyContactUsernamesOptions): Pro
  */
 export async function applyContactUsernames(
     options: WaApplyContactUsernamesOptions,
-    updates: readonly WaContactUsernameUpdate[]
+    updates: readonly WaContactUsernameUpdate[],
+    isCancelled: () => boolean = () => false
 ): Promise<readonly WaContactUsernameUpdate[]> {
     const nowMs = Date.now()
     const deferred: WaContactUsernameUpdate[] = []
+    const persist = (record: WaContactUpsert): boolean => {
+        // A batch the writer gave up on must not write once it resumes.
+        if (isCancelled()) return false
+        options.persistContact(record)
+        return true
+    }
     for (const update of updates) {
         if (update.username !== null && isLidJid(update.jid)) {
-            options.persistContact({
+            persist({
                 jid: update.jid,
                 username: update.username,
                 ...(update.phoneNumber ? { phoneNumber: update.phoneNumber } : {}),
@@ -79,7 +86,7 @@ export async function applyContactUsernames(
         const stored = await options.contactStore.getByJid(update.jid)
         if (!stored) continue
         if (update.username !== null) {
-            options.persistContact({
+            persist({
                 jid: stored.jid,
                 username: update.username,
                 lastUpdatedMs: nowMs
@@ -88,7 +95,7 @@ export async function applyContactUsernames(
         }
         if (!stored.username) continue
         if (isLidJid(stored.jid) && !stored.phoneNumber) continue
-        options.persistContact({ jid: stored.jid, username: null, lastUpdatedMs: nowMs })
+        persist({ jid: stored.jid, username: null, lastUpdatedMs: nowMs })
     }
     return deferred
 }
@@ -134,16 +141,18 @@ async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Prom
  * each batch is bounded so a stuck read cannot block the rest.
  *
  * A delete that could not be decided because the contact queue did not drain
- * is kept, at most one per jid, and tried again until the queue drains or a
- * newer update for the same jid replaces it. {@link WaContactUsernameWriter.drain}
- * settles the kept deletes too, and drops them only when it runs out of time.
+ * is kept, at most one update per jid, and tried again until the queue drains
+ * or a newer update for the same jid replaces it. A batch that times out is
+ * kept the same way, and its late writes are cancelled so they cannot land
+ * over a newer batch. {@link WaContactUsernameWriter.drain} settles the kept
+ * updates too, and drops them only when it runs out of time.
  */
 export function createContactUsernameWriter(
     options: WaContactUsernameWriterOptions
 ): WaContactUsernameWriter {
     const batchTimeoutMs = options.batchTimeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS
     const retryDelayMs = options.deleteRetryDelayMs ?? DEFAULT_DELETE_RETRY_DELAY_MS
-    const pendingDeletes = new Map<string, WaContactUsernameUpdate>()
+    const pendingRetries = new Map<string, WaContactUsernameUpdate>()
     let retryTimer: NodeJS.Timeout | null = null
     let chain: Promise<void> = Promise.resolve()
 
@@ -152,25 +161,31 @@ export function createContactUsernameWriter(
         isRetry: boolean
     ): Promise<void> => {
         // A retry only applies the deletes that nothing newer has replaced.
-        const pending = isRetry ? updates.filter((u) => pendingDeletes.get(u.jid) === u) : updates
-        for (const update of pending) pendingDeletes.delete(update.jid)
+        const pending = isRetry ? updates.filter((u) => pendingRetries.get(u.jid) === u) : updates
+        for (const update of pending) pendingRetries.delete(update.jid)
         if (pending.length === 0) return
-        const work = applyContactUsernames(options, pending)
+        let cancelled = false
+        const work = applyContactUsernames(options, pending, () => cancelled)
         work.catch((error) => {
             options.logger.warn('failed to store contact usernames', {
                 count: pending.length,
                 message: toError(error).message
             })
         })
-        if (!(await settlesWithin(work, batchTimeoutMs))) {
+        let deferred: readonly WaContactUsernameUpdate[]
+        if (await settlesWithin(work, batchTimeoutMs)) {
+            deferred = await work.catch(() => [])
+        } else {
+            // Stop its late writes and keep the whole batch for a retry: applying
+            // an update twice is harmless, and a newer one still replaces it.
+            cancelled = true
             options.logger.warn('contact username batch timed out', { count: pending.length })
-            return
+            deferred = pending
         }
-        const deferred = await work.catch(() => [])
         if (deferred.length === 0) return
         // A newer batch for the same jid runs later on the chain and removes
         // this entry before the retry, which is always queued after it.
-        for (const update of deferred) pendingDeletes.set(update.jid, update)
+        for (const update of deferred) pendingRetries.set(update.jid, update)
         scheduleRetry()
     }
 
@@ -183,11 +198,11 @@ export function createContactUsernameWriter(
             clearTimeout(retryTimer)
             retryTimer = null
         }
-        if (pendingDeletes.size > 0) enqueue([...pendingDeletes.values()], true)
+        if (pendingRetries.size > 0) enqueue([...pendingRetries.values()], true)
     }
 
     const scheduleRetry = (): void => {
-        if (retryTimer || pendingDeletes.size === 0) return
+        if (retryTimer || pendingRetries.size === 0) return
         retryTimer = setTimeout(retryNow, retryDelayMs)
         retryTimer.unref?.()
     }
@@ -195,8 +210,8 @@ export function createContactUsernameWriter(
     return {
         write: (updates) => {
             if (updates.length === 0) return
-            // A newer update for a jid replaces a delete waiting to be retried.
-            for (const update of updates) pendingDeletes.delete(update.jid)
+            // A newer update for a jid replaces an update waiting to be retried.
+            for (const update of updates) pendingRetries.delete(update.jid)
             enqueue(updates, false)
         },
         drain: async (timeoutMs) => {
@@ -206,12 +221,12 @@ export function createContactUsernameWriter(
                 const current = chain
                 const remainingMs = deadline - Date.now()
                 if (remainingMs <= 0 || !(await settlesWithin(current, remainingMs))) break
-                if (current === chain && pendingDeletes.size === 0 && !retryTimer) return
+                if (current === chain && pendingRetries.size === 0 && !retryTimer) return
             }
             options.logger.warn('contact username writes still pending after drain', {
-                droppedDeletes: pendingDeletes.size
+                dropped: pendingRetries.size
             })
-            pendingDeletes.clear()
+            pendingRetries.clear()
             if (retryTimer) {
                 clearTimeout(retryTimer)
                 retryTimer = null

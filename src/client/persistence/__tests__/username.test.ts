@@ -4,8 +4,7 @@ import test from 'node:test'
 import {
     applyContactUsernames,
     collectMexUsernameUpdates,
-    createContactUsernameWriter,
-    type WaContactUsernameUpdate
+    createContactUsernameWriter
 } from '@client/persistence/username'
 import type { WaMexNotificationEvent } from '@client/types'
 import { createNoopLogger } from '@infra/log/types'
@@ -230,7 +229,7 @@ test('contact username writer drops a deferred delete superseded by a newer upda
     writer.write([{ jid: '1@lid', username: null }])
     writer.write([{ jid: '1@lid', username: 'new' }])
     await writer.drain(1_000)
-    // Only the first batch read: the retry was dropped, not run.
+    // Both calls are the first batch's flush attempts; the superseded retry never ran.
     assert.equal(calls, 2)
     state.stalled = false
     await flushContacts()
@@ -263,23 +262,35 @@ test('contact username writer applies batches in arrival order', async () => {
     assert.equal((await getByJid('1@lid'))?.username, 'later')
 })
 
-test('contact username writer moves on after a batch times out', async () => {
+test('contact username writer retries a timed-out batch and cancels its late writes', async () => {
     const { contactStore, options } = queuedStore()
-    await contactStore.upsert({ jid: '5511@s.whatsapp.net', lastUpdatedMs: 1 })
+    await contactStore.upsertBatch([
+        { jid: '1@lid', phoneNumber: '5511@s.whatsapp.net', username: 'a', lastUpdatedMs: 1 },
+        { jid: '2@lid', phoneNumber: '5522@s.whatsapp.net', username: 'b', lastUpdatedMs: 1 }
+    ])
     const getByJid = contactStore.getByJid.bind(contactStore)
-    contactStore.getByJid = (jid) =>
-        jid === '5599@s.whatsapp.net' ? new Promise(() => undefined) : getByJid(jid)
+    const slowOnce = new Set(['1@lid', '2@lid'])
+    contactStore.getByJid = async (jid) => {
+        if (slowOnce.delete(jid)) await new Promise((resolve) => setTimeout(resolve, 50))
+        return getByJid(jid)
+    }
     const writer = createContactUsernameWriter({
         ...options,
         logger: createNoopLogger(),
-        batchTimeoutMs: 10
+        batchTimeoutMs: 10,
+        deleteRetryDelayMs: 1
     })
-    const updates: WaContactUsernameUpdate[] = [{ jid: '5599@s.whatsapp.net', username: 'x' }]
-    writer.write(updates)
-    writer.write([{ jid: '5511@s.whatsapp.net', username: 'y' }])
+    // Both deletes time out on a slow read. The first is retried and lands; the
+    // second is replaced by a newer set that its late write must not overwrite.
+    writer.write([{ jid: '1@lid', username: null }])
+    writer.write([{ jid: '2@lid', username: null }])
+    writer.write([{ jid: '2@lid', username: 'newer' }])
     await writer.drain(1_000)
+    // Let the abandoned reads finish: their writes are cancelled.
+    await new Promise((resolve) => setTimeout(resolve, 80))
     await options.flushContacts()
-    assert.equal((await getByJid('5511@s.whatsapp.net'))?.username, 'y')
+    assert.equal((await getByJid('1@lid'))?.username, undefined)
+    assert.equal((await getByJid('2@lid'))?.username, 'newer')
 })
 
 test('applyContactUsernames writes a phone-number update to its lid-canonical row', async () => {
