@@ -162,6 +162,7 @@ export class WaCallMediaSession {
     private readonly video: WaCallVideo
     private initialTransportSent = false
     private outgoingPreacceptSent = false
+    private cleanedUp = false
 
     private acceptedByJid: string | null = null
     /**
@@ -386,11 +387,13 @@ export class WaCallMediaSession {
         this.acceptedByJid = acceptedPeerDeviceJid
         this.streams.subscribeAnswered(acceptedPeerDeviceJid)
         await this.publishSsrcsAndKeys(this.deriveKeys())
+        if (this.isOver) return
 
         await this.stanzas.sendLogged(
             () => buildTransportStanza(peerJid, callId, callCreator, '1', '1'),
             'error sending transport'
         )
+        if (this.isOver) return
 
         // A group offer carries no key: it arrives over `enc_rekey` once the accept is in.
         if (this.info.encryptionKey || this.isGroupCall) {
@@ -402,7 +405,9 @@ export class WaCallMediaSession {
                 isVideo,
                 this.isGroupCall
             )
+            if (this.isOver) return
             await this.stanzas.sendLogged(() => acceptStanza, 'accept send error')
+            if (this.isOver) return
         }
         this.liveness.startHeartbeat()
 
@@ -1385,7 +1390,13 @@ export class WaCallMediaSession {
         this.cleanup()
     }
 
+    /** Whether the call ended or was torn down, so a step still under way goes no further. */
+    private get isOver(): boolean {
+        return this.cleanedUp || this.info.isEnded
+    }
+
     cleanup(): void {
+        this.cleanedUp = true
         this.media.stop()
         this.initialTransportSent = false
         this.outgoingPreacceptSent = false
