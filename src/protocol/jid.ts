@@ -330,6 +330,28 @@ export function canonicalizeOwnAccountJid(
         : `${meLidUser}:${address.device}@${WA_DEFAULTS.LID_SERVER}`
 }
 
+/**
+ * The JID the Signal session of a device is keyed by. The own hosted device keeps one
+ * session whichever spelling a fanout, a retry or a sender carries, so every one of them
+ * lands on `<lid>:99@hosted.lid` once the account LID is known; any other device keeps its JID.
+ */
+export function canonicalizeOwnHostedJid(
+    jid: string,
+    meJid: string | null | undefined,
+    meLid: string | null | undefined
+): string {
+    return isHostedDeviceJid(jid) ? canonicalizeOwnAccountJid(jid, meJid, meLid) : jid
+}
+
+/** The Signal address of the session of `jid`, per {@link canonicalizeOwnHostedJid}. */
+export function toSignalSessionAddress(
+    jid: string,
+    meJid: string | null | undefined,
+    meLid: string | null | undefined
+): SignalAddress {
+    return parseSignalAddressFromJid(canonicalizeOwnHostedJid(jid, meJid, meLid))
+}
+
 /** The addressing mode of a jid: phone number (`@s.whatsapp.net`, `@hosted`), LID, or neither. */
 function addressingModeOf(jid: string): 'pn' | 'lid' | null {
     try {

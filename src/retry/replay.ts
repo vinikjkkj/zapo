@@ -16,6 +16,7 @@ import {
     normalizeDeviceJid,
     parseJidFull,
     type parseSignalAddressFromJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import { decodeRetryReplayPayload } from '@retry/codec'
@@ -92,11 +93,13 @@ export class WaRetryReplayService {
         const requesterAddress = requesterParsed.address
         const normalizedRequesterJid = requesterParsed.normalizedJid
         if (payload.mode === 'plaintext') {
+            const credentials = this.options.getCurrentCredentials()
             return this.resendPlaintextPayload(
                 outbound,
                 payload,
                 requesterJid,
                 requesterAddress,
+                toSignalSessionAddress(requesterJid, credentials?.meJid, credentials?.meLid),
                 retryCount
             )
         }
@@ -117,6 +120,7 @@ export class WaRetryReplayService {
         payload: WaRetryPlaintextReplayPayload,
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: SignalAddress,
         retryCount: number
     ): Promise<WaRetryResendResult> {
         const isGroupChat = isGroupOrBroadcastJid(payload.to)
@@ -137,6 +141,7 @@ export class WaRetryReplayService {
                 payload,
                 requesterJid,
                 requesterAddress,
+                sessionAddress,
                 retryCount
             )
         }
@@ -162,10 +167,10 @@ export class WaRetryReplayService {
 
         const pqSessionAddress = requesterIsSelf
             ? null
-            : await this.findPqSessionAddress(requesterAddress)
+            : await this.findPqSessionAddress(sessionAddress)
         const encrypted = await this.encryptDirect(
             requesterJid,
-            requesterAddress,
+            sessionAddress,
             pqSessionAddress,
             plaintext
         )
@@ -213,7 +218,7 @@ export class WaRetryReplayService {
      */
     private async encryptDirect(
         requesterJid: string,
-        requesterAddress: SignalAddress,
+        sessionAddress: SignalAddress,
         pqSessionAddress: SignalAddress | null,
         plaintext: Uint8Array
     ): ReturnType<SignalProtocol['encryptMessage']> {
@@ -230,8 +235,8 @@ export class WaRetryReplayService {
                 })
             }
         }
-        await this.options.sessionResolver.ensureSession(requesterAddress, requesterJid)
-        return this.options.signalProtocol.encryptMessage(requesterAddress, plaintext)
+        await this.options.sessionResolver.ensureSession(sessionAddress, requesterJid)
+        return this.options.signalProtocol.encryptMessage(sessionAddress, plaintext)
     }
 
     private async findPqSessionAddress(address: SignalAddress): Promise<SignalAddress | null> {
@@ -355,6 +360,7 @@ export class WaRetryReplayService {
         payload: WaRetryPlaintextReplayPayload,
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: SignalAddress,
         retryCount: number
     ): Promise<WaRetryResendResult> {
         const plaintext =
@@ -364,7 +370,7 @@ export class WaRetryReplayService {
                 logContext: 'group'
             })) ?? payload.plaintext
         const encrypted = await this.options.signalProtocol.encryptMessage(
-            requesterAddress,
+            sessionAddress,
             plaintext
         )
         const deviceIdentity =

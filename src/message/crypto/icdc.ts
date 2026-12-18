@@ -35,14 +35,16 @@ export async function resolveIcdcMeta(
     identityStore: WaIdentityStore,
     updatedAtMs: number | undefined,
     localIdentity?: { readonly address: SignalAddress; readonly pubKey: Uint8Array },
-    hashLength?: number
+    hashLength?: number,
+    /** Maps a device JID to the address its identity is stored under; defaults to its own. */
+    toSessionAddress: (jid: string) => SignalAddress = parseSignalAddressFromJid
 ): Promise<IcdcMeta | null> {
     if (deviceJids.length === 0) {
         return null
     }
     const addresses: SignalAddress[] = new Array(deviceJids.length)
     for (let i = 0; i < deviceJids.length; i += 1) {
-        addresses[i] = parseSignalAddressFromJid(deviceJids[i])
+        addresses[i] = toSessionAddress(deviceJids[i])
     }
     const remoteKeys = await identityStore.getRemoteIdentities(addresses)
     const keys: Uint8Array[] = []

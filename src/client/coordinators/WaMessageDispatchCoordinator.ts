@@ -59,6 +59,7 @@ import {
 } from '@protocol/constants'
 import {
     canonicalizeOwnAccountJid,
+    canonicalizeOwnHostedJid,
     isBotJid,
     isGroupJid,
     isHostedDeviceJid,
@@ -70,6 +71,7 @@ import {
     parseJidFull,
     parseSignalAddressFromJid,
     signalAddressKey,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import type { OutboundRetryTracker } from '@retry/tracker'
@@ -752,14 +754,21 @@ export class WaMessageDispatchCoordinator {
         jid: string,
         { force = false, reasonIdentity = false }: WaSyncSignalSessionOptions = {}
     ): Promise<void> {
-        const address = parseSignalAddressFromJid(jid)
+        const credentials = this.deps.getCurrentCredentials()
+        const sessionJid = canonicalizeOwnHostedJid(jid, credentials?.meJid, credentials?.meLid)
+        const address = parseSignalAddressFromJid(sessionJid)
         if (address.server === WA_DEFAULTS.GROUP_SERVER) {
             throw new Error('syncSignalSession supports only direct chats')
         }
         if (force || reasonIdentity) {
             await deleteSessionScopes(this.deps.sessionStore, address)
         }
-        await this.deps.sessionResolver.ensureSession(address, jid, undefined, reasonIdentity)
+        await this.deps.sessionResolver.ensureSession(
+            address,
+            sessionJid,
+            undefined,
+            reasonIdentity
+        )
     }
 
     public async sendReceipt(input: WaSendReceiptInput): Promise<void> {
@@ -1603,9 +1612,14 @@ export class WaMessageDispatchCoordinator {
                 distributionParticipants: []
             }
         }
+        const credentials = this.deps.getCurrentCredentials()
         const fanoutAddresses: SignalAddress[] = new Array(fanoutDeviceJids.length)
         for (let index = 0; index < fanoutDeviceJids.length; index += 1) {
-            fanoutAddresses[index] = parseSignalAddressFromJid(fanoutDeviceJids[index])
+            fanoutAddresses[index] = toSignalSessionAddress(
+                fanoutDeviceJids[index],
+                credentials?.meJid,
+                credentials?.meLid
+            )
         }
         const pendingAddresses =
             await this.deps.senderKeyManager.filterParticipantsNeedingDistribution(
@@ -2115,12 +2129,14 @@ export class WaMessageDispatchCoordinator {
                 if (!snapshot || snapshot.deviceJids.length === 0) {
                     return null
                 }
+                const credentials = this.deps.getCurrentCredentials()
                 return resolveIcdcMeta(
                     snapshot.deviceJids,
                     this.deps.identityStore,
                     snapshot.updatedAtMs,
                     localIdentity,
-                    this.deps.getIcdcHashLength?.()
+                    this.deps.getIcdcHashLength?.(),
+                    (jid) => toSignalSessionAddress(jid, credentials?.meJid, credentials?.meLid)
                 )
             } catch (error) {
                 this.deps.logger.trace('icdc resolution failed', {

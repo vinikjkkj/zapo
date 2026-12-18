@@ -22,6 +22,7 @@ import {
     normalizeDeviceJid,
     parseJidFull,
     parseSignalAddressFromJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import {
@@ -756,19 +757,25 @@ export class WaRetryCoordinator {
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requesterNormalizedDeviceJid: string
     ): Promise<boolean> {
+        const credentials = this.deps.getCurrentCredentials()
+        const sessionAddress = toSignalSessionAddress(
+            requesterJid,
+            credentials?.meJid,
+            credentials?.meLid
+        )
         const requestLogger = this.deps.logger.child({
             id: request.stanzaId,
             originalMsgId: request.originalMsgId,
             requester: requesterJid
         })
         const [, currentSession] = await Promise.all([
-            this.markRetryRequesterSenderKeyAsStale(request, requesterJid, requesterAddress),
-            this.deps.sessionStore.getSession(requesterAddress)
+            this.markRetryRequesterSenderKeyAsStale(request, requesterJid, sessionAddress),
+            this.deps.sessionStore.getSession(sessionAddress)
         ])
         const regIdMismatch =
             !!currentSession && request.regId > 0 && currentSession.remote.regId !== request.regId
         if (regIdMismatch && !request.keyBundle) {
-            await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
+            await deleteSessionScopes(this.deps.sessionStore, sessionAddress)
         }
         if (request.keyBundle) {
             if (!request.keyBundle.key || !request.keyBundle.skey.signature) {
@@ -783,7 +790,7 @@ export class WaRetryCoordinator {
                             ...getRemoteRetryReasonLogFields(request.retryReason)
                         }
                     )
-                    await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
+                    await deleteSessionScopes(this.deps.sessionStore, sessionAddress)
                     return false
                 }
                 if (regIdMismatch) {
@@ -794,14 +801,14 @@ export class WaRetryCoordinator {
                             ...getRemoteRetryReasonLogFields(request.retryReason)
                         }
                     )
-                    await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
+                    await deleteSessionScopes(this.deps.sessionStore, sessionAddress)
                     return false
                 }
             } else if (regIdMismatch) {
-                await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
+                await deleteSessionScopes(this.deps.sessionStore, sessionAddress)
             }
             await this.deps.signalProtocol.establishOutgoingSession(
-                requesterAddress,
+                sessionAddress,
                 {
                     regId: request.regId,
                     identity: request.keyBundle.identity,
@@ -817,11 +824,12 @@ export class WaRetryCoordinator {
                 },
                 { reuseExisting: true }
             )
-            await this.refreshPqSessionFromRetryBundle(request, requesterAddress, requestLogger)
+            await this.refreshPqSessionFromRetryBundle(request, sessionAddress, requestLogger)
             return this.applySessionBaseKeyPolicy(
                 request,
                 requesterJid,
                 requesterAddress,
+                sessionAddress,
                 requesterNormalizedDeviceJid
             )
         }
@@ -832,6 +840,7 @@ export class WaRetryCoordinator {
                 request,
                 requesterJid,
                 requesterAddress,
+                sessionAddress,
                 requesterNormalizedDeviceJid
             )
         }
@@ -845,11 +854,12 @@ export class WaRetryCoordinator {
         if (!fetched) {
             return false
         }
-        await this.deps.signalProtocol.establishOutgoingSession(requesterAddress, fetched)
+        await this.deps.signalProtocol.establishOutgoingSession(sessionAddress, fetched)
         return this.applySessionBaseKeyPolicy(
             request,
             requesterJid,
             requesterAddress,
+            sessionAddress,
             requesterNormalizedDeviceJid
         )
     }
@@ -861,7 +871,7 @@ export class WaRetryCoordinator {
      */
     private async refreshPqSessionFromRetryBundle(
         request: WaParsedRetryRequest,
-        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requestLogger: Logger
     ): Promise<void> {
         const bundle = request.keyBundle
@@ -871,11 +881,11 @@ export class WaRetryCoordinator {
             this.pqPolicy.isOneToOneEnabled() &&
             !isGroupOrBroadcastJid(request.from) &&
             !isOwnAccountJid(
-                `${requesterAddress.user}@${requesterAddress.server}`,
+                `${sessionAddress.user}@${sessionAddress.server}`,
                 credentials?.meJid,
                 credentials?.meLid
             )
-                ? toPqSessionAddress(requesterAddress)
+                ? toPqSessionAddress(sessionAddress)
                 : null
         if (!bundle || !pqAddress) {
             return
@@ -907,12 +917,13 @@ export class WaRetryCoordinator {
         request: WaParsedRetryRequest,
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: ReturnType<typeof parseSignalAddressFromJid>,
         requesterNormalizedDeviceJid: string
     ): Promise<boolean> {
         if (request.retryCount < 2) {
             return true
         }
-        const currentSession = await this.deps.sessionStore.getSession(requesterAddress)
+        const currentSession = await this.deps.sessionStore.getSession(sessionAddress)
         const sessionBaseKey = currentSession?.aliceBaseKey ?? null
         if (!sessionBaseKey) {
             return true
@@ -936,7 +947,7 @@ export class WaRetryCoordinator {
             return true
         }
 
-        await deleteSessionScopes(this.deps.sessionStore, requesterAddress)
+        await deleteSessionScopes(this.deps.sessionStore, sessionAddress)
         this.deps.logger.debug('retry request forcing session refresh due to repeated base key', {
             id: request.stanzaId,
             originalMsgId: request.originalMsgId,
@@ -953,21 +964,21 @@ export class WaRetryCoordinator {
         if (!fetched) {
             return false
         }
-        await this.deps.signalProtocol.establishOutgoingSession(requesterAddress, fetched)
+        await this.deps.signalProtocol.establishOutgoingSession(sessionAddress, fetched)
         return true
     }
 
     private async markRetryRequesterSenderKeyAsStale(
         request: WaParsedRetryRequest,
         requesterJid: string,
-        requesterAddress: ReturnType<typeof parseSignalAddressFromJid>
+        sessionAddress: ReturnType<typeof parseSignalAddressFromJid>
     ): Promise<void> {
         if (!isGroupOrBroadcastJid(request.from)) {
             return
         }
         try {
             const deleted = await this.deps.senderKeyStore.markForgetSenderKey(request.from, [
-                requesterAddress
+                sessionAddress
             ])
             this.deps.logger.debug('marked sender key as stale for group retry requester', {
                 groupJid: request.from,

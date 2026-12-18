@@ -69,6 +69,11 @@ export function createSignalSessionResolver(options: {
     readonly signalSessionSync: SignalSessionSyncApi
     readonly logger: Logger
     readonly pqPolicy?: SignalPqPolicy
+    /**
+     * Maps a device JID to the JID its session is keyed by. The key bundle is still
+     * fetched, and the target still reported, under the JID the caller passed.
+     */
+    readonly toSessionJid?: (jid: string) => string
 }): SignalSessionResolver {
     const {
         signalProtocol,
@@ -76,7 +81,8 @@ export function createSignalSessionResolver(options: {
         identityStore,
         signalIdentitySync,
         signalSessionSync,
-        logger
+        logger,
+        toSessionJid
     } = options
     const pqPolicy = options.pqPolicy ?? SIGNAL_PQ_DISABLED
     const dedup = new PromiseDedup()
@@ -200,12 +206,13 @@ export function createSignalSessionResolver(options: {
         let normalizedTargetCount = 0
         for (let index = 0; index < targetJids.length; index += 1) {
             const jid = normalizeDeviceJid(targetJids[index])
-            if (seenTargetJids.has(jid)) {
+            const sessionJid = toSessionJid ? toSessionJid(jid) : jid
+            if (seenTargetJids.has(sessionJid)) {
                 continue
             }
-            seenTargetJids.add(jid)
+            seenTargetJids.add(sessionJid)
             normalizedTargetJids[normalizedTargetCount] = jid
-            normalizedTargetAddresses[normalizedTargetCount] = parseSignalAddressFromJid(jid)
+            normalizedTargetAddresses[normalizedTargetCount] = parseSignalAddressFromJid(sessionJid)
             normalizedTargetCount += 1
         }
         if (normalizedTargetCount === 0) {

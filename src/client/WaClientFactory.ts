@@ -114,10 +114,13 @@ import {
     WA_PRIVACY_TOKEN_NOTIFICATION_TYPE
 } from '@protocol/constants'
 import {
+    canonicalizeOwnHostedJid,
+    isHostedDeviceId,
     isLidJid,
     isNewsletterJid,
     isOwnAccountJid,
     parseSignalAddressFromJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import { WA_PRESENCE_TYPES } from '@protocol/presence'
@@ -737,7 +740,11 @@ export function buildWaClientDependencies(input: {
         signalIdentitySync,
         signalSessionSync,
         logger,
-        pqPolicy
+        pqPolicy,
+        toSessionJid: (jid) => {
+            const credentials = getCurrentCredentials()
+            return canonicalizeOwnHostedJid(jid, credentials?.meJid, credentials?.meLid)
+        }
     })
     const fanoutResolver = createDeviceFanoutResolver({
         signalDeviceSync,
@@ -1431,12 +1438,19 @@ export function buildWaClientDependencies(input: {
 
             if (parsed.action === DEVICE_NOTIFICATION_ACTIONS.REMOVE) {
                 const baseAddress = parseSignalAddressFromJid(parsed.fromJid)
+                const credentials = getCurrentCredentials()
                 for (const device of parsed.devices) {
-                    const address = {
-                        user: baseAddress.user,
-                        server: baseAddress.server,
-                        device: device.deviceId
-                    }
+                    const address = isHostedDeviceId(device.deviceId)
+                        ? toSignalSessionAddress(
+                              `${baseAddress.user}:${device.deviceId}@${baseAddress.server}`,
+                              credentials?.meJid,
+                              credentials?.meLid
+                          )
+                        : {
+                              user: baseAddress.user,
+                              server: baseAddress.server,
+                              device: device.deviceId
+                          }
                     await deleteSessionScopes(sessionStore.session, address).catch((error) => {
                         logger.warn('devices-notification: delete session failed', {
                             message: toError(error).message

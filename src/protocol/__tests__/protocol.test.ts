@@ -22,6 +22,7 @@ import {
     applyDeviceToJid,
     buildDeviceJid,
     canonicalizeOwnAccountJid,
+    canonicalizeOwnHostedJid,
     canonicalizeSignalJid,
     canonicalizeSignalServer,
     getLoginIdentity,
@@ -41,6 +42,7 @@ import {
     parseSignalAddressFromJid,
     resolveSelfLidReceiptJids,
     splitJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import type {
@@ -199,6 +201,44 @@ test('canonicalizeOwnAccountJid leaves other accounts and an unknown LID alone',
         '5511900001111:99@hosted'
     )
     assert.equal(canonicalizeOwnAccountJid('not a jid', meJid, meLid), 'not a jid')
+})
+
+test('canonicalizeOwnHostedJid keys only the own hosted device to hosted.lid', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    const hostedLid = '111122223333444:99@hosted.lid'
+    for (const jid of ['5511900001111:99@hosted', '111122223333444:99@lid', hostedLid]) {
+        assert.equal(canonicalizeOwnHostedJid(jid, meJid, meLid), hostedLid)
+    }
+    for (const jid of [
+        '5511900001111:12@s.whatsapp.net',
+        '111122223333444:12@lid',
+        '5511900001111@s.whatsapp.net',
+        '5511999999999:99@hosted',
+        '999999999999999:99@hosted.lid',
+        '5511999999999:12@s.whatsapp.net'
+    ]) {
+        assert.equal(canonicalizeOwnHostedJid(jid, meJid, meLid), jid)
+    }
+    assert.equal(
+        canonicalizeOwnHostedJid('5511900001111:99@hosted', meJid, null),
+        '5511900001111:99@hosted'
+    )
+})
+
+test('toSignalSessionAddress parses the session jid of the own hosted device', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    assert.deepEqual(toSignalSessionAddress('5511900001111:99@hosted', meJid, meLid), {
+        user: '111122223333444',
+        server: 'hosted.lid',
+        device: 99
+    })
+    assert.deepEqual(toSignalSessionAddress('5511900001111:12@s.whatsapp.net', meJid, meLid), {
+        user: '5511900001111',
+        server: 's.whatsapp.net',
+        device: 12
+    })
 })
 
 test('jid split and normalization helpers', () => {
