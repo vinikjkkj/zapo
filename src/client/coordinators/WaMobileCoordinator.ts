@@ -1105,6 +1105,7 @@ export class WaMobileCoordinator {
 
     private async completeLink(input: CompleteLinkInput): Promise<LinkCompanionResult> {
         const accountIdentityKeyPair = this.requirePrimaryIdentityKeyPair()
+        await this.ensureEpoch()
         const accountType = resolveAdvAccountType(this.authClient.getCurrentCredentials())
         const isHostedDevice = input.hostedRefCert !== undefined
         if (isHostedDevice && accountType !== proto.ADVEncryptionType.HOSTED) {
