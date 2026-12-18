@@ -248,8 +248,12 @@ interface RestartHarness {
     readonly manager: WaConnectionManager
     readonly log: string[]
     readonly oldComms: { readonly stopCalls: number }
+    /** The socket the restart brings up, and how often it was stopped. */
+    readonly newComms: { readonly stopCalls: number }
     /** Runs while the new login is being started, i.e. before `startCommsWithCredentials` returns. */
     onStart: () => void
+    /** Runs once the replacement is connected, before its frames are handled; defaults to nothing. */
+    beforeConnected: () => Promise<void>
 }
 
 function createRestartHarness(t: TestContext, options: { active?: boolean } = {}): RestartHarness {
@@ -262,6 +266,12 @@ function createRestartHarness(t: TestContext, options: { active?: boolean } = {}
             log.push('stop')
         }
     }
+    let newStopCalls = 0
+    const newComms = {
+        stopComms: async () => {
+            newStopCalls += 1
+        }
+    }
     const harness: RestartHarness = {
         manager: null as never,
         log,
@@ -270,7 +280,13 @@ function createRestartHarness(t: TestContext, options: { active?: boolean } = {}
                 return stopCalls
             }
         },
-        onStart: () => undefined
+        newComms: {
+            get stopCalls() {
+                return newStopCalls
+            }
+        },
+        onStart: () => undefined,
+        beforeConnected: () => Promise.resolve()
     }
     const manager = new WaConnectionManager({
         logger: createNoopLogger(),
@@ -289,14 +305,27 @@ function createRestartHarness(t: TestContext, options: { active?: boolean } = {}
     const internals = manager as unknown as {
         comms: unknown
         frameHandler: unknown
-        startCommsWithCredentials: () => Promise<void>
+        startCommsWithCredentials: (
+            credentials: unknown,
+            frameHandler: unknown,
+            generation: number,
+            onConnected?: () => void
+        ) => Promise<void>
     }
     if (options.active !== false) {
         internals.comms = oldComms
         internals.frameHandler = async () => undefined
     }
-    internals.startCommsWithCredentials = async () => {
+    internals.startCommsWithCredentials = async (
+        _credentials,
+        _frameHandler,
+        _generation,
+        onConnected
+    ) => {
         log.push('login')
+        await harness.beforeConnected()
+        internals.comms = newComms
+        onConnected?.()
         harness.onStart()
     }
     return Object.assign(harness, { manager })
@@ -355,6 +384,54 @@ test('restartComms fails when no success arrives in time', async (t) => {
     t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS)
 
     await failed
+})
+
+test('the login deadline starts once the replacement is connected, not while the old socket stops', async (t) => {
+    const harness = createRestartHarness(t)
+    let connected!: () => void
+    harness.beforeConnected = () =>
+        new Promise<void>((resolve) => {
+            connected = resolve
+        })
+
+    const restart = harness.manager.restartComms()
+    const failed = assert.rejects(restart, /login success not received after 15000ms/)
+    await settle()
+    t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS * 2)
+    await settle()
+    assert.equal(pendingLoginWaits(harness.manager), 1, 'still waiting, no deadline running')
+
+    connected()
+    await settle()
+    t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS)
+
+    await failed
+})
+
+test('a replacement whose login times out is stopped and unbound', async (t) => {
+    const harness = createRestartHarness(t)
+
+    const restart = harness.manager.restartComms()
+    const failed = assert.rejects(restart, /login success not received/)
+    await settle()
+    t.mock.timers.tick(WA_DEFAULTS.IQ_TIMEOUT_MS)
+    await failed
+
+    assert.equal(harness.newComms.stopCalls, 1)
+    assert.equal(harness.manager.getComms(), null)
+})
+
+test('a restart queued before a disconnect does not replace the socket the disconnect closes', async (t) => {
+    const harness = createRestartHarness(t)
+
+    const restart = harness.manager.restartComms()
+    const failed = assert.rejects(restart, /superseded by newer lifecycle/)
+    const disconnected = harness.manager.disconnect()
+    await Promise.all([failed, disconnected])
+
+    assert.equal(harness.log.includes('login'), false)
+    assert.equal(harness.oldComms.stopCalls, 1, 'the disconnect closed the socket in place')
+    assert.equal(harness.manager.getComms(), null)
 })
 
 test('disconnecting while the success is pending fails the restart', async (t) => {
