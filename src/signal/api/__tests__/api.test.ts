@@ -730,6 +730,77 @@ test('signal device sync api parses users/devices and reuses cache when still fr
     }
 })
 
+test('signal device sync api asks the server for a fresh call even when the store holds a live snapshot', async () => {
+    const deviceListStore = new WaDeviceListMemoryStore(60_000)
+    const answers = [['0', '1'], ['0']]
+    let queryCalls = 0
+    const user = '5511999999999@s.whatsapp.net'
+
+    try {
+        const api = new SignalDeviceSyncApi({
+            logger: createNoopLogger(),
+            deviceListStore,
+            query: async () => {
+                const ids = answers[queryCalls]
+                queryCalls += 1
+                return iqResult([
+                    {
+                        tag: WA_NODE_TAGS.USYNC,
+                        attrs: {},
+                        content: [
+                            {
+                                tag: WA_NODE_TAGS.LIST,
+                                attrs: {},
+                                content: [
+                                    {
+                                        tag: WA_NODE_TAGS.USER,
+                                        attrs: { jid: user },
+                                        content: [
+                                            {
+                                                tag: WA_NODE_TAGS.DEVICES,
+                                                attrs: {},
+                                                content: [
+                                                    {
+                                                        tag: 'device-list',
+                                                        attrs: {},
+                                                        content: ids.map((id) => ({
+                                                            tag: 'device',
+                                                            attrs: { id }
+                                                        }))
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ])
+            }
+        })
+
+        const first = await api.syncDeviceList([user])
+        assert.equal(first[0].deviceJids.length, 2)
+        const cached = await api.syncDeviceList([user])
+        assert.equal(cached[0].deviceJids.length, 2)
+        assert.equal(queryCalls, 1, 'an ordinary call reuses the live snapshot')
+
+        const fresh = await api.syncDeviceList([user], undefined, { fresh: true })
+
+        assert.equal(queryCalls, 2, 'a fresh call goes to the server')
+        assert.deepEqual(fresh[0].deviceJids, [user])
+        const afterwards = await api.syncDeviceList([user])
+        assert.deepEqual(
+            afterwards[0].deviceJids,
+            [user],
+            'the fresh answer is what the store keeps'
+        )
+    } finally {
+        await deviceListStore.destroy()
+    }
+})
+
 test('signal device sync api deduplicates concurrent syncDeviceList calls for the same users', async () => {
     const deviceListStore = new WaDeviceListMemoryStore(60_000)
     let queryCalls = 0

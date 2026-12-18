@@ -1,18 +1,22 @@
 import type { WaAuthCredentials } from '@auth/types'
 import type { Logger } from '@infra/log/types'
 import { type IcdcMeta, injectDeviceListMetadata } from '@message/crypto/icdc'
+import { isLiveLocationMessage } from '@message/encode/content'
 import { wrapDeviceSentMessage } from '@message/encode/device-sent'
 import { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
 import type { WaMessageClient } from '@message/WaMessageClient'
 import { proto, type Proto } from '@proto'
 import { WA_ADDRESSING_MODES, WA_DEFAULTS, WA_NODE_TAGS } from '@protocol/constants'
 import {
+    CANONICAL_USER_JID_OPTIONS,
     isGroupOrBroadcastJid,
     isHostedDeviceJid,
+    isOwnAccountJid,
     isStatusBroadcastJid,
     normalizeDeviceJid,
     parseJidFull,
     type parseSignalAddressFromJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import { decodeRetryReplayPayload } from '@retry/codec'
@@ -40,6 +44,8 @@ export interface WaRetryReplayServiceOptions {
     readonly sessionResolver: SignalSessionResolver
     readonly getCurrentCredentials: () => WaAuthCredentials | null
     readonly isMobilePrimary?: () => boolean
+    /** `true` when this session is a mobile primary whose account is flagged hosted. */
+    readonly isHostedPrimary?: () => boolean
     readonly resolveUserIcdc?: (userJid: string) => Promise<IcdcMeta | null>
     /**
      * Resolves the trusted-contact (privacy) token node for a recipient user
@@ -87,11 +93,13 @@ export class WaRetryReplayService {
         const requesterAddress = requesterParsed.address
         const normalizedRequesterJid = requesterParsed.normalizedJid
         if (payload.mode === 'plaintext') {
+            const credentials = this.options.getCurrentCredentials()
             return this.resendPlaintextPayload(
                 outbound,
                 payload,
                 requesterJid,
                 requesterAddress,
+                toSignalSessionAddress(requesterJid, credentials?.meJid, credentials?.meLid),
                 retryCount
             )
         }
@@ -112,22 +120,36 @@ export class WaRetryReplayService {
         payload: WaRetryPlaintextReplayPayload,
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: SignalAddress,
         retryCount: number
     ): Promise<WaRetryResendResult> {
-        if (isGroupOrBroadcastJid(payload.to)) {
+        const isGroupChat = isGroupOrBroadcastJid(payload.to)
+        const hostedPrimary = this.options.isHostedPrimary?.() === true
+        // A hosted primary never fanned out to its own hosted device for these,
+        // so a retry from it is not from an original recipient.
+        if (
+            hostedPrimary &&
+            isHostedDeviceJid(requesterJid) &&
+            this.isRequesterCurrentAccount(requesterJid) &&
+            (isGroupChat || this.isLiveLocationPayload(payload))
+        ) {
+            return 'ineligible'
+        }
+        if (isGroupChat) {
             return this.resendGroupPlaintextPayload(
                 outbound,
                 payload,
                 requesterJid,
                 requesterAddress,
+                sessionAddress,
                 retryCount
             )
         }
         let payloadUserJid: string
         let requesterUserJid: string
         try {
-            payloadUserJid = toUserJid(payload.to)
-            requesterUserJid = toUserJid(requesterJid)
+            payloadUserJid = toUserJid(payload.to, CANONICAL_USER_JID_OPTIONS)
+            requesterUserJid = toUserJid(requesterJid, CANONICAL_USER_JID_OPTIONS)
         } catch {
             return 'ineligible'
         }
@@ -145,18 +167,21 @@ export class WaRetryReplayService {
 
         const pqSessionAddress = requesterIsSelf
             ? null
-            : await this.findPqSessionAddress(requesterAddress)
+            : await this.findPqSessionAddress(sessionAddress)
         const encrypted = await this.encryptDirect(
             requesterJid,
-            requesterAddress,
+            sessionAddress,
             pqSessionAddress,
             plaintext
         )
         const deviceIdentity =
             encrypted.type === 'pkmsg' ? this.resolveSignedDeviceIdentity('direct') : undefined
-        const metaNode = isHostedDeviceJid(requesterJid)
-            ? buildMetaNode({ sender_intent: 'hosted' })
-            : undefined
+        // A hosted primary repeats the mark of the original send, as the app re-serializes the
+        // stored message; any other session tags a resend to a hosted device.
+        const tagHostedIntent = hostedPrimary
+            ? payload.senderIntentHosted === true
+            : isHostedDeviceJid(requesterJid)
+        const metaNode = tagHostedIntent ? buildMetaNode({ sender_intent: 'hosted' }) : undefined
         const privacyTokenNode = requesterIsSelf
             ? undefined
             : await this.resolvePrivacyToken(requesterJid)
@@ -174,6 +199,18 @@ export class WaRetryReplayService {
         return 'resent'
     }
 
+    private isLiveLocationPayload(payload: WaRetryPlaintextReplayPayload): boolean {
+        try {
+            return isLiveLocationMessage(proto.Message.decode(unpadPkcs7(payload.plaintext)))
+        } catch (error) {
+            this.options.logger.debug('retry request could not inspect the replayed message', {
+                to: payload.to,
+                message: toError(error).message
+            })
+            return false
+        }
+    }
+
     /**
      * Encrypts on the selected post-quantum session while it exists, else on the
      * classic one. A concurrent retry for another message can drop the twin between
@@ -181,7 +218,7 @@ export class WaRetryReplayService {
      */
     private async encryptDirect(
         requesterJid: string,
-        requesterAddress: SignalAddress,
+        sessionAddress: SignalAddress,
         pqSessionAddress: SignalAddress | null,
         plaintext: Uint8Array
     ): ReturnType<SignalProtocol['encryptMessage']> {
@@ -198,8 +235,8 @@ export class WaRetryReplayService {
                 })
             }
         }
-        await this.options.sessionResolver.ensureSession(requesterAddress, requesterJid)
-        return this.options.signalProtocol.encryptMessage(requesterAddress, plaintext)
+        await this.options.sessionResolver.ensureSession(sessionAddress, requesterJid)
+        return this.options.signalProtocol.encryptMessage(sessionAddress, plaintext)
     }
 
     private async findPqSessionAddress(address: SignalAddress): Promise<SignalAddress | null> {
@@ -278,7 +315,12 @@ export class WaRetryReplayService {
                         ? this.options.resolveUserIcdc(recipientUserJid)
                         : Promise.resolve(null)
                 ])
-                const injected = injectDeviceListMetadata(message, senderIcdc, recipientIcdc)
+                const injected = injectDeviceListMetadata(
+                    message,
+                    senderIcdc,
+                    recipientIcdc,
+                    this.options.isHostedPrimary?.() === true
+                )
                 if (injected !== message) {
                     message = injected
                     changed = true
@@ -318,6 +360,7 @@ export class WaRetryReplayService {
         payload: WaRetryPlaintextReplayPayload,
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
+        sessionAddress: SignalAddress,
         retryCount: number
     ): Promise<WaRetryResendResult> {
         const plaintext =
@@ -327,7 +370,7 @@ export class WaRetryReplayService {
                 logContext: 'group'
             })) ?? payload.plaintext
         const encrypted = await this.options.signalProtocol.encryptMessage(
-            requesterAddress,
+            sessionAddress,
             plaintext
         )
         const deviceIdentity =
@@ -424,15 +467,8 @@ export class WaRetryReplayService {
     }
 
     private isRequesterCurrentAccount(requesterJid: string): boolean {
-        const requesterUser = toUserJid(requesterJid)
         const credentials = this.options.getCurrentCredentials()
-        if (credentials?.meJid && toUserJid(credentials.meJid) === requesterUser) {
-            return true
-        }
-        if (credentials?.meLid && toUserJid(credentials.meLid) === requesterUser) {
-            return true
-        }
-        return false
+        return isOwnAccountJid(requesterJid, credentials?.meJid, credentials?.meLid)
     }
 
     private isOpaqueReplayCompatible(node: BinaryNode, normalizedRequesterJid: string): boolean {

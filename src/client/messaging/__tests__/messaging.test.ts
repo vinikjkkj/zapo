@@ -138,6 +138,128 @@ test('device fanout resolver keeps hosted devices in group fanout', async () => 
     ])
 })
 
+const OWN_ME = {
+    meJid: '551100000000:1@s.whatsapp.net',
+    meLid: '551100000000:1@lid'
+}
+
+function createHostedPrimaryResolver(hostedPrimary: boolean) {
+    return createDeviceFanoutResolver({
+        signalDeviceSync: {
+            syncDeviceList: async (users: readonly string[]) =>
+                users.map((jid) =>
+                    jid === '551100000000@lid'
+                        ? {
+                              jid,
+                              deviceJids: [
+                                  '551100000000:1@lid',
+                                  '551100000000:2@lid',
+                                  '551100000000:99@hosted.lid'
+                              ]
+                          }
+                        : {
+                              jid,
+                              deviceJids: [
+                                  `${jid.split('@')[0]}:1@lid`,
+                                  `${jid.split('@')[0]}:99@hosted.lid`
+                              ]
+                          }
+                )
+        } as never,
+        getCurrentCredentials: () => OWN_ME as never,
+        logger: createNoopLogger(),
+        isHostedPrimary: () => hostedPrimary
+    })
+}
+
+test('hosted primary keeps its own hosted device in a 1:1 fanout', async () => {
+    const fanout = await createHostedPrimaryResolver(true).resolveDirectFanoutDeviceJids(
+        '6116570308623@lid',
+        '551100000000:1@lid'
+    )
+    assert.deepEqual(fanout, [
+        '6116570308623:1@lid',
+        '6116570308623:99@hosted.lid',
+        '551100000000:2@lid',
+        '551100000000:99@hosted.lid'
+    ])
+})
+
+test('hosted primary drops only its own hosted device from a live-location fanout', async () => {
+    const fanout = await createHostedPrimaryResolver(true).resolveDirectFanoutDeviceJids(
+        '6116570308623@lid',
+        '551100000000:1@lid',
+        { liveLocation: true }
+    )
+    assert.deepEqual(fanout, [
+        '6116570308623:1@lid',
+        '6116570308623:99@hosted.lid',
+        '551100000000:2@lid'
+    ])
+})
+
+test('a live location sent to the own account still leaves the own hosted device out', async () => {
+    const fanout = await createHostedPrimaryResolver(true).resolveDirectFanoutDeviceJids(
+        '551100000000@lid',
+        '551100000000:1@lid',
+        { liveLocation: true }
+    )
+    assert.ok(!fanout.includes('551100000000:99@hosted.lid'))
+    assert.ok(fanout.includes('551100000000:2@lid'))
+})
+
+test('a session that is not a hosted primary keeps own hosted device even for live location', async () => {
+    const fanout = await createHostedPrimaryResolver(false).resolveDirectFanoutDeviceJids(
+        '6116570308623@lid',
+        '551100000000:1@lid',
+        { liveLocation: true }
+    )
+    assert.ok(fanout.includes('551100000000:99@hosted.lid'))
+})
+
+test('hosted primary keeps its own hosted device out of group, list and status fanout', async () => {
+    const fanout = await createHostedPrimaryResolver(true).resolveGroupParticipantDeviceJids([
+        '6116570308623@lid',
+        '551100000000@lid'
+    ])
+    assert.deepEqual(fanout, [
+        '6116570308623:1@lid',
+        '6116570308623:99@hosted.lid',
+        '551100000000:2@lid'
+    ])
+})
+
+test('a pn-addressed group also loses the own hosted device of a hosted primary', async () => {
+    const resolver = createDeviceFanoutResolver({
+        signalDeviceSync: {
+            syncDeviceList: async () => [
+                {
+                    jid: '551100000000@s.whatsapp.net',
+                    deviceJids: [
+                        '551100000000:1@s.whatsapp.net',
+                        '551100000000:3@s.whatsapp.net',
+                        '551100000000:99@hosted'
+                    ]
+                }
+            ]
+        } as never,
+        getCurrentCredentials: () => OWN_ME as never,
+        logger: createNoopLogger(),
+        isHostedPrimary: () => true
+    })
+    assert.deepEqual(
+        await resolver.resolveGroupParticipantDeviceJids(['551100000000@s.whatsapp.net']),
+        ['551100000000:3@s.whatsapp.net']
+    )
+})
+
+test('a session that is not a hosted primary keeps own hosted device in group fanout', async () => {
+    const fanout = await createHostedPrimaryResolver(false).resolveGroupParticipantDeviceJids([
+        '551100000000@lid'
+    ])
+    assert.deepEqual(fanout, ['551100000000:2@lid', '551100000000:99@hosted.lid'])
+})
+
 test('group metadata cache mutates membership from events', async () => {
     const groupMetadataStore = new WaGroupMetadataMemoryStore(60_000)
     try {
@@ -518,6 +640,72 @@ test('buildMediaMessageContent builds revoke protocolMessage', async () => {
     )
 })
 
+test('buildMediaMessageContent builds an unschedule protocolMessage targeting the original id', async () => {
+    const chatJid = '551122222222@s.whatsapp.net'
+    const direct = await buildMediaMessageContent(
+        BUILD_OPTIONS,
+        {
+            type: 'unschedule',
+            target: {
+                remoteJid: chatJid,
+                id: 'SCHEDULED1',
+                fromMe: true,
+                participant: '551199999999@s.whatsapp.net'
+            },
+            revealKeyId: 'rk-1'
+        },
+        { to: chatJid }
+    )
+    assert.equal(
+        direct.message.protocolMessage?.type,
+        proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE
+    )
+    assert.deepEqual(direct.message.protocolMessage?.key, {
+        remoteJid: chatJid,
+        fromMe: true,
+        id: 'SCHEDULED1'
+    })
+
+    const groupJid = '120363000000000000@g.us'
+    const group = await buildMediaMessageContent(
+        BUILD_OPTIONS,
+        {
+            type: 'unschedule',
+            target: {
+                remoteJid: groupJid,
+                id: 'SCHEDULED2',
+                fromMe: true,
+                participant: '551199999999@s.whatsapp.net'
+            },
+            revealKeyId: 'rk-2'
+        },
+        { to: groupJid }
+    )
+    assert.deepEqual(group.message.protocolMessage?.key, {
+        remoteJid: groupJid,
+        fromMe: true,
+        id: 'SCHEDULED2',
+        participant: '551199999999@s.whatsapp.net'
+    })
+})
+
+test('buildMediaMessageContent requires a reveal key id to unschedule', async () => {
+    const chatJid = '551122222222@s.whatsapp.net'
+    await assert.rejects(
+        () =>
+            buildMediaMessageContent(
+                BUILD_OPTIONS,
+                {
+                    type: 'unschedule',
+                    target: { remoteJid: chatJid, id: 'SCHEDULED1', fromMe: true },
+                    revealKeyId: ''
+                },
+                { to: chatJid }
+            ),
+        /requires revealKeyId/
+    )
+})
+
 test('buildMediaMessageContent builds pin/unpin with PinInChatMessage Type enum', async () => {
     const chatJid = '551122222222@s.whatsapp.net'
     const pin = await buildMediaMessageContent(
@@ -865,6 +1053,16 @@ const TYPED_MESSAGE_CASES: ReadonlyArray<{
         content: {
             type: 'revoke',
             target: { remoteJid: ASSOCIATION_CHAT, id: 'S1', fromMe: true }
+        },
+        field: 'protocolMessage',
+        ownKeys: ['protocolMessage']
+    },
+    {
+        name: 'unschedule',
+        content: {
+            type: 'unschedule',
+            target: { remoteJid: ASSOCIATION_CHAT, id: 'S1', fromMe: true },
+            revealKeyId: 'rk-1'
         },
         field: 'protocolMessage',
         ownKeys: ['protocolMessage']

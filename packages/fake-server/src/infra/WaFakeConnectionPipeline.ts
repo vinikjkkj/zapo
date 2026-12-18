@@ -69,6 +69,7 @@ export class WaFakeConnectionPipeline {
     private state: State = { kind: 'awaiting_prologue' }
     private chain: Promise<void> = Promise.resolve()
     private authenticatedPayload: ParsedClientPayload | null = null
+    private identityRotated = false
     private clientPrologue: Uint8Array = DEFAULT_PROLOGUE
 
     public constructor(config: WaFakeConnectionPipelineConfig) {
@@ -91,6 +92,15 @@ export class WaFakeConnectionPipeline {
 
     public isAuthenticated(): boolean {
         return this.state.kind === 'authenticated'
+    }
+
+    /**
+     * Records that the account's Signal identity was replaced while this connection was up. Like
+     * the real server, it then stops acking `<message>` stanzas (IQs still work); only a new
+     * login recovers.
+     */
+    public markIdentityRotated(): void {
+        this.identityRotated = true
     }
 
     /** Parsed ClientPayload of the authenticated connection; null before auth. */
@@ -326,7 +336,7 @@ export class WaFakeConnectionPipeline {
         }
 
         // Mirror the minimal ack shape that resolves the lib pending publish.
-        if (node.tag === 'message' && node.attrs.id) {
+        if (node.tag === 'message' && node.attrs.id && !this.identityRotated) {
             const messageType = node.attrs.type ?? 'text'
             const from = node.attrs.to ?? 's.whatsapp.net'
             const ackAttrs: Record<string, string> = {
