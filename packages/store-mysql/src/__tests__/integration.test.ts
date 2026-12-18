@@ -3,10 +3,12 @@ import { after, before, describe, it } from 'node:test'
 
 import type { Pool } from 'mysql2/promise'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
+import { proto } from 'zapo-js/proto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
 import { hasPqPreKeyStore } from 'zapo-js/store'
 
+import { queryRows } from '../helpers'
 import {
     createMysqlPool,
     createMysqlStore,
@@ -137,6 +139,71 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
 
         await auth.clear()
         assert.equal(await auth.load(), null)
+    })
+
+    it('migrations: the adv_account_type migration passes when the column already exists', async (t) => {
+        if (!pool) return t.skip('ZAPO_TEST_MYSQL_* not set')
+
+        const db = pool
+        const prefix = 'idem_'
+        const migrations = `${prefix}_migrations`
+        const migration = '0024_auth_credentials_adv_account_type'
+        const columns = async () =>
+            queryRows(
+                await db.execute(
+                    `SELECT column_name AS name FROM information_schema.columns
+                     WHERE table_schema = DATABASE() AND table_name = ?`,
+                    [`${prefix}auth_credentials`]
+                )
+            ).map((row) => row.name as string)
+
+        try {
+            await ensureMysqlMigrations(db, ['auth'], prefix)
+            assert.ok((await columns()).includes('adv_account_type'))
+
+            await db.execute(`DELETE FROM \`${migrations}\` WHERE name = ?`, [migration])
+            await ensureMysqlMigrations(db, ['auth'], prefix)
+
+            const applied = queryRows(
+                await db.execute(`SELECT name FROM \`${migrations}\` WHERE name = ?`, [migration])
+            )
+            assert.equal(applied.length, 1)
+            assert.equal((await columns()).filter((name) => name === 'adv_account_type').length, 1)
+        } finally {
+            await db.execute(`DROP TABLE IF EXISTS \`${prefix}auth_credentials\``)
+            await db.execute(`DROP TABLE IF EXISTS \`${migrations}\``)
+        }
+    })
+
+    it('migrations: concurrent startups both finish', async (t) => {
+        if (!pool) return t.skip('ZAPO_TEST_MYSQL_* not set')
+
+        const db = pool
+        const prefix = 'race_'
+        const tables = ['auth_credentials', '_migrations']
+        const drop = async () => {
+            for (const table of tables) {
+                await db.execute(`DROP TABLE IF EXISTS \`${prefix}${table}\``)
+            }
+        }
+
+        await drop()
+        try {
+            await Promise.all(
+                Array.from({ length: 3 }, () => ensureMysqlMigrations(db, ['auth'], prefix))
+            )
+
+            const columns = queryRows(
+                await db.execute(
+                    `SELECT column_name AS name FROM information_schema.columns
+                     WHERE table_schema = DATABASE() AND table_name = ?`,
+                    [`${prefix}auth_credentials`]
+                )
+            ).map((row) => row.name as string)
+            assert.equal(columns.filter((name) => name === 'adv_account_type').length, 1)
+        } finally {
+            await drop()
+        }
     })
 
     it('messages: upsert, getById, listByThread, deleteById', async (t) => {
@@ -676,7 +743,8 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
             propsVersion: 7,
             abPropsVersion: 8,
             connectionLocation: 'br',
-            accountCreationTs: 88_002
+            accountCreationTs: 88_002,
+            advAccountType: proto.ADVEncryptionType.HOSTED
         }
 
         await auth.save(creds)
@@ -692,6 +760,7 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         assert.equal(loaded.abPropsVersion, 8)
         assert.equal(loaded.connectionLocation, 'br')
         assert.equal(loaded.accountCreationTs, 88_002)
+        assert.equal(loaded.advAccountType, proto.ADVEncryptionType.HOSTED)
         assert.deepEqual(Array.from(loaded.serverStaticKey ?? []), [13, 14, 15])
         assert.deepEqual(
             Array.from(loaded.serverStaticPqKey ?? []),

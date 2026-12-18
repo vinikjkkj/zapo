@@ -50,7 +50,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 device_info,
                 push_name,
                 year_class,
-                mem_class
+                mem_class,
+                adv_account_type
             FROM auth_credentials
             WHERE session_id = ?`,
             [this.options.sessionId]
@@ -107,7 +108,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 : undefined,
             pushName: asOptionalString(row.push_name),
             yearClass: asOptionalNumber(row.year_class),
-            memClass: asOptionalNumber(row.mem_class)
+            memClass: asOptionalNumber(row.mem_class),
+            advAccountType: asOptionalNumber(row.adv_account_type)
         }
     }
 
@@ -144,9 +146,10 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     device_info,
                     push_name,
                     year_class,
-                    mem_class
+                    mem_class,
+                    adv_account_type
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     noise_pub_key=excluded.noise_pub_key,
@@ -177,7 +180,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     device_info=excluded.device_info,
                     push_name=excluded.push_name,
                     year_class=excluded.year_class,
-                    mem_class=excluded.mem_class`,
+                    mem_class=excluded.mem_class,
+                    adv_account_type=excluded.adv_account_type`,
                 [
                     this.options.sessionId,
                     credentials.noiseKeyPair.pubKey,
@@ -214,7 +218,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     credentials.deviceInfo ? JSON.stringify(credentials.deviceInfo) : null,
                     credentials.pushName ?? null,
                     credentials.yearClass ?? null,
-                    credentials.memClass ?? null
+                    credentials.memClass ?? null,
+                    credentials.advAccountType ?? null
                 ]
             )
         })

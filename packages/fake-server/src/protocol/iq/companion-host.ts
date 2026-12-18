@@ -22,6 +22,8 @@ export interface ParsedPairDeviceUpload {
     readonly clientPropsBytes: Uint8Array | null
     /** AES-GCM key from the optional `<pem>` element. */
     readonly pemKeyBytes: Uint8Array | null
+    /** Certificate of the ref, present only on a hosted (Cloud API) device's upload. */
+    readonly refCert: string | null
 }
 
 /**
@@ -49,7 +51,8 @@ export function parsePairDeviceUpload(iq: BinaryNode): ParsedPairDeviceUpload | 
         keyIndexListBytes,
         keyIndexListTimestampSeconds: readTimestampSeconds(keyIndexList),
         clientPropsBytes: readBytes(findChild(pairDevice, 'client-props')),
-        pemKeyBytes: readPemKey(pairDevice)
+        pemKeyBytes: readPemKey(pairDevice),
+        refCert: readText(findChild(pairDevice, 'ref-cert'))
     }
 }
 

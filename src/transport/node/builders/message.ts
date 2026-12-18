@@ -327,3 +327,25 @@ export function buildMetaNode(attrs: Record<string, string>): BinaryNode {
         content: undefined
     }
 }
+
+/**
+ * Sets `attrs` on the `<meta>` node among `nodes` and folds any further ones into it,
+ * or puts a new one first when there is none, so a stanza never carries two `<meta>` children.
+ */
+export function mergeMetaNodeAttrs(
+    nodes: readonly BinaryNode[],
+    attrs: Record<string, string>
+): BinaryNode[] {
+    const metaIndex = nodes.findIndex((node) => node.tag === 'meta')
+    if (metaIndex === -1) {
+        return [buildMetaNode(attrs), ...nodes]
+    }
+    const mergedAttrs = Object.assign(
+        {},
+        ...nodes.filter((node) => node.tag === 'meta').map((node) => node.attrs),
+        attrs
+    )
+    const merged = nodes.filter((node, index) => node.tag !== 'meta' || index === metaIndex)
+    merged[metaIndex] = buildMetaNode(mergedAttrs)
+    return merged
+}

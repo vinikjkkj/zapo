@@ -1,3 +1,4 @@
+import { resolveAdvAccountType } from '@auth/account-type'
 import {
     buildCommsConfig,
     loadOrCreateCredentials,
@@ -13,7 +14,10 @@ import type {
     WaSuccessPersistAttributes
 } from '@auth/types'
 import type { Logger } from '@infra/log/types'
+import { StoreLock } from '@infra/perf/StoreLock'
+import type { Proto } from '@proto'
 import { resolveWaDeviceIdentity, WA_NOTIFICATION_TYPES } from '@protocol/constants'
+import type { RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
 import type { WaAuthStore } from '@store/contracts/auth.store'
 import type { WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaSignalStore } from '@store/contracts/signal.store'
@@ -69,6 +73,11 @@ export class WaAuthClient {
     private readonly socket: WaAuthClientDeps['socket']
     private readonly shortcakeFlow: WaShortcakeFlow | null
     private credentials: WaAuthCredentials | null
+    private readonly saveLock = new StoreLock()
+    /** Counts the credential changes made in memory; a save covers the revision it was taken at. */
+    private credentialsRevision = 0
+    /** Newest revision a completed save covers; a lower one than the current is unsaved, to be saved again. */
+    private savedRevision = 0
     private versionOverride: string | null = null
     private mobileAppVersionOverride: string | null = null
     /**
@@ -272,7 +281,11 @@ export class WaAuthClient {
     public async clearStoredCredentials(): Promise<void> {
         this.logger.warn('auth client clearing stored credentials')
         this.credentials = null
-        await Promise.all([this.authStore.clear(), this.clearTransientState()])
+        await Promise.all([
+            // In the save queue, or a save still waiting there would write the credentials back.
+            this.saveLock.run('credentials', () => this.authStore.clear()),
+            this.clearTransientState()
+        ])
     }
 
     /**
@@ -310,6 +323,69 @@ export class WaAuthClient {
                 }
             }
         )
+    }
+
+    /**
+     * Records the ADV account type of a mobile-primary account. Called by the
+     * coex enrollment flow when the number gains or loses the Cloud API link;
+     * persists only when the type actually changes, so an unflagged account
+     * keeps reading as `E2EE` without a write.
+     */
+    public async persistAdvAccountType(advAccountType: Proto.ADVEncryptionType): Promise<void> {
+        await this.patchCredentials(
+            (credentials) => ({
+                ...credentials,
+                advAccountType
+            }),
+            {
+                shouldPersist: (current) => resolveAdvAccountType(current) !== advAccountType,
+                onPersist: () => {
+                    this.logger.info('persisting adv account type', { advAccountType })
+                }
+            }
+        )
+    }
+
+    /**
+     * Swaps the Signal identity (registration id, identity key, signed prekey) of a
+     * mobile-primary session and marks the server as holding no prekeys for it. The
+     * credentials are saved first and mirrored into the signal store afterwards, so
+     * a crash in between is repaired by the signal-store restore on the next load.
+     * The caller clears sessions, prekeys, sender keys and device lists first: this
+     * method leaves them untouched, and a new identity beside old sessions does not recover.
+     */
+    public async persistSignalIdentity(
+        registrationInfo: RegistrationInfo,
+        signedPreKey: SignedPreKeyRecord
+    ): Promise<void> {
+        await this.patchCredentials((credentials) => ({
+            ...credentials,
+            registrationInfo,
+            signedPreKey,
+            serverHasPreKeys: false
+        }))
+        await this.mirrorSignalIdentity()
+        this.logger.info('persisted rotated signal identity', {
+            registrationId: registrationInfo.registrationId,
+            signedPreKeyId: signedPreKey.keyId
+        })
+    }
+
+    /**
+     * Writes the identity of the saved credentials into the signal stores, saving the
+     * credentials first when their last save failed. Run it again to repair a mirror a failed
+     * write left half done, before anything reads the stores.
+     */
+    public async mirrorSignalIdentity(): Promise<void> {
+        const credentials = this.requireCredentials()
+        if (this.savedRevision !== this.credentialsRevision) {
+            await this.updateCredentials(credentials)
+        }
+        await Promise.all([
+            this.signalStore.setRegistrationInfo(credentials.registrationInfo),
+            this.signalStore.setSignedPreKey(credentials.signedPreKey),
+            this.preKeyStore.setServerHasPreKeys(credentials.serverHasPreKeys === true)
+        ])
     }
 
     /**
@@ -537,7 +613,11 @@ export class WaAuthClient {
     ): Promise<WaAuthCredentials> {
         const current = this.requireCredentials()
         const next = buildNext(current)
-        if (options.shouldPersist && !options.shouldPersist(current, next)) {
+        if (
+            options.shouldPersist &&
+            this.savedRevision === this.credentialsRevision &&
+            !options.shouldPersist(current, next)
+        ) {
             return current
         }
         options.onPersist?.(current, next)
@@ -559,15 +639,20 @@ export class WaAuthClient {
             registered: !!credentials?.meJid
         })
         this.credentials = credentials
-        await persistCredentials(
-            {
-                logger: this.logger,
-                authStore: this.authStore,
-                signalStore: this.signalStore,
-                preKeyStore: this.preKeyStore
-            },
-            credentials
+        this.credentialsRevision += 1
+        const revision = this.credentialsRevision
+        await this.saveLock.run('credentials', () =>
+            persistCredentials(
+                {
+                    logger: this.logger,
+                    authStore: this.authStore,
+                    signalStore: this.signalStore,
+                    preKeyStore: this.preKeyStore
+                },
+                credentials
+            )
         )
+        this.savedRevision = Math.max(this.savedRevision, revision)
     }
 
     private requireConnected(): void {
