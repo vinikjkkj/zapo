@@ -305,7 +305,7 @@ export type BuildReceiptNodeInput =
           readonly to: string
           /** Tags the receipt `class="status"`, for a status update. */
           readonly isStatus?: boolean
-          /** Authored by another device of this account: the receipt is `type="sender"`. */
+          /** Authored by another device of this account: the receipt is `type="sender"`, or `peer_msg` for a peer message. */
           readonly fromOwnDevice?: boolean
           /** `recipient` of a sender receipt in 1:1; defaults to the one on the message. */
           readonly recipient?: string
