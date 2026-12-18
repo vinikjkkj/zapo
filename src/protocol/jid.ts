@@ -307,7 +307,25 @@ export function canonicalizeOwnAccountJid(
         return jid
     }
     const server = address.server ?? WA_DEFAULTS.HOST_DOMAIN
-    const hosted = isHostedDeviceId(address.device)
+    // Only a phone-number jid or an own LID hosted device has anything to canonicalize.
+    if (
+        server === WA_DEFAULTS.LID_SERVER
+            ? !isHostedDeviceId(address.device)
+            : server !== WA_DEFAULTS.HOST_DOMAIN && server !== WA_DEFAULTS.HOSTED_SERVER
+    ) {
+        return jid
+    }
+    return canonicalizeOwnAddress(jid, server, address.user, address.device, meJid, meLid)
+}
+
+function canonicalizeOwnAddress(
+    jid: string,
+    server: string,
+    user: string,
+    device: number,
+    meJid: string,
+    meLid: string
+): string {
     let mePnUser: string
     let meLidUser: string
     try {
@@ -316,18 +334,14 @@ export function canonicalizeOwnAccountJid(
     } catch {
         return jid
     }
-    if (server === WA_DEFAULTS.HOST_DOMAIN || server === WA_DEFAULTS.HOSTED_SERVER) {
-        if (address.user !== mePnUser) return jid
-    } else if (server !== WA_DEFAULTS.LID_SERVER || !hosted || address.user !== meLidUser) {
-        return jid
-    }
-    if (hosted) {
+    if (user !== (server === WA_DEFAULTS.LID_SERVER ? meLidUser : mePnUser)) return jid
+    if (isHostedDeviceId(device)) {
         return `${meLidUser}:${WA_DEFAULTS.HOSTED_DEVICE_ID}@${WA_DEFAULTS.HOSTED_LID_SERVER}`
     }
     if (server === WA_DEFAULTS.HOSTED_SERVER) return jid
-    return address.device === 0
+    return device === 0
         ? `${meLidUser}@${WA_DEFAULTS.LID_SERVER}`
-        : `${meLidUser}:${address.device}@${WA_DEFAULTS.LID_SERVER}`
+        : `${meLidUser}:${device}@${WA_DEFAULTS.LID_SERVER}`
 }
 
 /**
@@ -349,7 +363,11 @@ export function toSignalSessionAddress(
     meJid: string | null | undefined,
     meLid: string | null | undefined
 ): SignalAddress {
-    return parseSignalAddressFromJid(canonicalizeOwnHostedJid(jid, meJid, meLid))
+    const address = parseSignalAddressFromJid(jid)
+    if (!isHostedDeviceId(address.device) && !isHostedServer(address.server)) {
+        return address
+    }
+    return parseSignalAddressFromJid(canonicalizeOwnAccountJid(jid, meJid, meLid))
 }
 
 /** The addressing mode of a jid: phone number (`@s.whatsapp.net`, `@hosted`), LID, or neither. */
