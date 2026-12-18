@@ -341,6 +341,8 @@ export class WaAuthClient {
      * mobile-primary session and marks the server as holding no prekeys for it. The
      * credentials are saved first and mirrored into the signal store afterwards, so
      * a crash in between is repaired by the signal-store restore on the next load.
+     * The caller clears sessions, prekeys, sender keys and device lists first: this
+     * method leaves them untouched, and a new identity beside old sessions does not recover.
      */
     public async persistSignalIdentity(
         registrationInfo: RegistrationInfo,
