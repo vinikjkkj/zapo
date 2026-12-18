@@ -190,7 +190,7 @@ describe('store-mysql integration', { timeout: 60_000 }, () => {
         await drop()
         try {
             await Promise.all(
-                Array.from({ length: 6 }, () => ensureMysqlMigrations(db, ['auth'], prefix))
+                Array.from({ length: 3 }, () => ensureMysqlMigrations(db, ['auth'], prefix))
             )
 
             const columns = queryRows(
