@@ -2,7 +2,7 @@ import type { RegistrationInfo, SignedPreKeyRecord } from 'zapo-js/signal'
 import type { WaSignalStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys, toBytesOrNull, toRedisBuffer } from './helpers'
+import { toBytesOrNull, toRedisBuffer, unlinkKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 export class WaSignalRedisStore extends BaseRedisStore implements WaSignalStore {
@@ -96,20 +96,23 @@ export class WaSignalRedisStore extends BaseRedisStore implements WaSignalStore 
     // ── Clear ─────────────────────────────────────────────────────────
 
     public async clear(): Promise<void> {
-        const patterns = [
-            this.k('signal:meta', this.sessionId),
-            this.k('signal:reg', this.sessionId),
-            this.k('signal:spk', this.sessionId)
-        ]
-        const scanPatterns = [
-            this.k('signal:reg', this.sessionId, '*'),
-            this.k('signal:spk', this.sessionId, '*')
-        ]
-        const scannedKeys = await Promise.all(scanPatterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = [...patterns, ...scannedKeys.flat()]
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        // The key set is closed (reg, spk and meta with fixed suffixes), so no SCAN is needed.
+        const reg = this.k('signal:reg', this.sessionId)
+        const spk = this.k('signal:spk', this.sessionId)
+        await unlinkKeys(
+            this.redis,
+            [
+                this.k('signal:meta', this.sessionId),
+                reg,
+                `${reg}:pub`,
+                `${reg}:priv`,
+                spk,
+                `${spk}:pub`,
+                `${spk}:priv`,
+                `${spk}:sig`
+            ],
+            this.logger
+        )
     }
 
     // ── Private helpers ───────────────────────────────────────────────

@@ -53,7 +53,8 @@ export type {
     OneToOneCallOfferOptions,
     InboundVideoFrame,
     InboundVideoRtpPacket,
-    PeerVideoStateChange
+    PeerVideoStateChange,
+    VideoRotation
 } from './types.js'
 
 export type { VoipEvents } from './events.js'

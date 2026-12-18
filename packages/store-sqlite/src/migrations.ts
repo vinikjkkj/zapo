@@ -1,6 +1,7 @@
 import type { Logger } from 'zapo-js'
 
 import type { WaSqliteConnection } from './connection'
+import type { WaSqliteTableName } from './types'
 
 const UNIQUE_CONSTRAINT_ID_RE = /UNIQUE constraint failed: [A-Za-z_][A-Za-z0-9_]*\.id/
 
@@ -472,6 +473,50 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
                 ALTER TABLE mailbox_contacts ADD COLUMN username TEXT;
             `)
         }
+    },
+    {
+        id: '0021_signal_kyber_prekey_schema',
+        domain: 'signal',
+        up: (db) => {
+            db.exec(`
+                CREATE TABLE IF NOT EXISTS signal_kyber_prekey (
+                    session_id TEXT NOT NULL,
+                    key_id INTEGER NOT NULL,
+                    pub_key BLOB NOT NULL,
+                    priv_key BLOB NOT NULL,
+                    signature BLOB NOT NULL,
+                    last_resort INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (session_id, key_id)
+                );
+
+                ALTER TABLE signal_meta
+                    ADD COLUMN next_kyber_prekey_id INTEGER NOT NULL DEFAULT 1;
+
+                ALTER TABLE signal_meta
+                    ADD COLUMN pq_migrated INTEGER NOT NULL DEFAULT 0;
+            `)
+        }
+    },
+    {
+        id: '0022_auth_credentials_server_static_pq_key',
+        domain: 'auth',
+        up: (db) => {
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN server_static_pq_key BLOB;
+            `)
+        }
+    },
+    {
+        id: '0023_auth_credentials_adv_account_type',
+        domain: 'auth',
+        up: (db) => {
+            if (hasColumn(db, 'auth_credentials', 'adv_account_type')) {
+                return
+            }
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN adv_account_type INTEGER;
+            `)
+        }
     }
 ]
 
@@ -503,6 +548,11 @@ function hasMigration(db: WaSqliteConnection, id: string): boolean {
         [id]
     )
     return !!row
+}
+
+/** The table name is inlined, not bound, so the connection's `tableNames` rewrite reaches it. */
+function hasColumn(db: WaSqliteConnection, table: WaSqliteTableName, column: string): boolean {
+    return !!db.get(`SELECT name FROM pragma_table_info('${table}') WHERE name = ?`, [column])
 }
 
 function hasDomain(

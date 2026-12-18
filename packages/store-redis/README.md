@@ -10,7 +10,7 @@ Built on [`ioredis`](https://github.com/redis/ioredis). All 11 persistent domain
 npm install @zapo-js/store-redis ioredis
 ```
 
-`ioredis` is a peer dependency.
+`ioredis` is a peer dependency. The server must be **Redis 4.0 or newer**: the stores write several hash fields with one `HSET` (4.0), `clear()` walks the keyspace with `SCAN` (2.8) and the Lua scripts of the pre-key and retry stores need 2.6. On Redis 6.2+ the session, identity and sender-key reads slide the TTL with `GETEX`; a server or proxy that answers `unknown command` to it gets `GET` + `PEXPIRE` instead. The other stores keep their read plus `PEXPIRE`. `clear()` removes keys with `UNLINK` and falls back to `DEL` the same way. The fallback is detected on the first call and remembered for the connection.
 
 ## Quick start
 
@@ -45,6 +45,7 @@ const client = new WaClient({ store, sessionId: 'default' })
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `redis`      | A live `ioredis` instance **or** `RedisOptions` for a new client. When the store builds the client itself, `destroy()` will `quit()` it for you. |
 | `keyPrefix`  | String prepended to every key (e.g. `'wa:'`, `'tenant-A:'`).                                                                                     |
+| `scanCount`  | `COUNT` hint of every `SCAN` the stores run, not only the ones behind `clear()` (default `1000`). See [Clearing a session](#clearing-a-session). |
 | `cacheTtlMs` | TTLs for `retry`, `groupMetadata`, `deviceList`, `messageSecret` (Redis `EX`/`PEXPIRE`).                                                         |
 | `storeTtlMs` | Opt-in TTLs for the otherwise-persistent store domains (see [Store TTLs](#store-ttls)). Any domain left unset stays persistent.                  |
 
@@ -89,6 +90,14 @@ createRedisStore({
 > Set a crypto/session TTL short relative to how often a session connects at
 > your own risk - an idle window longer than the TTL evicts the Signal / app-state
 > keys and forces a re-handshake or re-sync on next use.
+
+## Clearing a session
+
+`clear()` has to find the keys of one session without an index, so each store makes a single `SCAN` pass over the whole keyspace (none for `auth` and `signal`, which delete a fixed set of keys) and removes what it found with `UNLINK`. The cost of a pass grows with the total number of keys in the database, not with the size of the session, so a clear on a database with millions of keys takes seconds.
+
+`scanCount` is the `COUNT` hint of those passes and of the other scans the stores run: `appState.exportData()`, `threads.list()` and `senderKey.deleteDeviceSenderKey()` without a group. A larger value means fewer round trips per pass, each one holding Redis a little longer; the total work done by Redis for a pass stays about the same. Raise it on a large database if the round trips dominate, lower it if you need the shortest possible pauses.
+
+Session ids are matched literally, glob characters (`*`, `?`, `[`, `]`, `\`) included. `:` is the exception: key names cannot tell session `loja` followed by `2:...` apart from session `loja:2`, so when an id starts with another id followed by `:`, clearing the shorter id also deletes keys of the longer one in the scanned stores. Use ids without `:`.
 
 ## Notes
 

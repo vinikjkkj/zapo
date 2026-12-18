@@ -35,6 +35,8 @@ interface Harness {
     readonly frames: InboundVideoFrame[]
     /** Everything the plane handed the relay, as it would go out. */
     readonly sent: Uint8Array[]
+    /** Whether a relay leg is up to take what the plane sends. */
+    readonly leg: { up: boolean }
     /** Media SSRCs of the picture loss indications sent (FMT 1 under the 0x10 profile bit). */
     readonly keyFrameRequests: () => number[]
     readonly push: (ssrc: number, payload: Uint8Array) => void
@@ -44,6 +46,7 @@ interface Harness {
 /** A video plane with pass-through SRTP and SRTCP and a relay that keeps what it sends. */
 async function createPlane(videoSsrc = SELF_VIDEO_SSRC): Promise<Harness> {
     const sent: Uint8Array[] = []
+    const leg = { up: true }
     const frames: InboundVideoFrame[] = []
     const plane = new WaCallMediaPlane({
         logger: createNoopLogger(),
@@ -59,6 +62,7 @@ async function createPlane(videoSsrc = SELF_VIDEO_SSRC): Promise<Harness> {
     internals.sctpRelay = {
         setMediaFlowing: () => {},
         sendMedia: (data: ArrayBuffer) => {
+            if (!leg.up) return false
             sent.push(new Uint8Array(data))
             return true
         },
@@ -81,6 +85,7 @@ async function createPlane(videoSsrc = SELF_VIDEO_SSRC): Promise<Harness> {
         plane,
         frames,
         sent,
+        leg,
         keyFrameRequests: () =>
             sent
                 .filter((packet) => packet[1] === 206 && (packet[0] & 0x0f) === 1)
@@ -145,6 +150,91 @@ test("the official client's key frame stops the key frame requests", async () =>
 
     assert.equal(harness.frames[0].keyFrame, true)
     assert.deepEqual(harness.keyFrameRequests(), [])
+    harness.plane.stop()
+})
+
+/** Media SSRCs of the full intra requests sent (FMT 4, the SSRC in its FCI entry). */
+function fullIntraRequests(harness: Harness): number[] {
+    return harness.sent
+        .filter((packet) => packet[1] === 206 && (packet[0] & 0x0f) === 4)
+        .map((packet) => readUInt32BE(packet, 12))
+}
+
+test('a key frame request is refused before the keys are applied', async () => {
+    const plane = new WaCallMediaPlane({
+        logger: createNoopLogger(),
+        crypto: nodeCrypto,
+        createPeerConnection: peerConnectionNotDialled
+    })
+    await plane.apply({ mediaType: 'video' })
+
+    assert.equal(plane.requestVideoKeyFrame(), false)
+    assert.equal(plane.requestVideoKeyFrame(PEER_VIDEO_SSRC), false)
+    plane.stop()
+})
+
+test('a key frame request asks every stream seen with a PLI and a FIR, paced at 500 ms', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+    const harness = await createPlane()
+    harness.push(PEER_VIDEO_SSRC, IDR)
+    harness.push(SECOND_PEER_VIDEO_SSRC, IDR)
+    assert.deepEqual(harness.keyFrameRequests(), [], 'both opened on a key frame')
+
+    assert.equal(harness.plane.requestVideoKeyFrame(), true)
+    assert.deepEqual(harness.keyFrameRequests(), [PEER_VIDEO_SSRC, SECOND_PEER_VIDEO_SSRC])
+    assert.deepEqual(fullIntraRequests(harness), [PEER_VIDEO_SSRC, SECOND_PEER_VIDEO_SSRC])
+
+    t.mock.timers.tick(499)
+    assert.equal(harness.plane.requestVideoKeyFrame(), false)
+    assert.equal(harness.keyFrameRequests().length, 2)
+
+    t.mock.timers.tick(1)
+    assert.equal(harness.plane.requestVideoKeyFrame(), true)
+    assert.equal(harness.keyFrameRequests().length, 4)
+    assert.equal(fullIntraRequests(harness).length, 4)
+    harness.plane.stop()
+})
+
+test('a key frame request with an ssrc asks that stream only, an unknown ssrc none', async () => {
+    const harness = await createPlane()
+    harness.push(PEER_VIDEO_SSRC, IDR)
+    harness.push(SECOND_PEER_VIDEO_SSRC, IDR)
+
+    assert.equal(harness.plane.requestVideoKeyFrame(SECOND_PEER_VIDEO_SSRC), true)
+    assert.deepEqual(harness.keyFrameRequests(), [SECOND_PEER_VIDEO_SSRC])
+    assert.deepEqual(fullIntraRequests(harness), [SECOND_PEER_VIDEO_SSRC])
+
+    assert.equal(harness.plane.requestVideoKeyFrame(0x66666666), false)
+    assert.deepEqual(harness.keyFrameRequests(), [SECOND_PEER_VIDEO_SSRC])
+    harness.plane.stop()
+})
+
+test('a key frame request that finds no relay leg is false and can be sent again at once', async () => {
+    const harness = await createPlane()
+    harness.push(PEER_VIDEO_SSRC, IDR)
+
+    harness.leg.up = false
+    assert.equal(harness.plane.requestVideoKeyFrame(), false)
+    assert.equal(harness.plane.requestVideoKeyFrame(PEER_VIDEO_SSRC), false)
+    assert.deepEqual(harness.keyFrameRequests(), [])
+
+    harness.leg.up = true
+    assert.equal(harness.plane.requestVideoKeyFrame(PEER_VIDEO_SSRC), true)
+    assert.deepEqual(harness.keyFrameRequests(), [PEER_VIDEO_SSRC])
+    harness.plane.stop()
+})
+
+test('an automatic key frame request paces the one asked from outside', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+    const harness = await createPlane()
+    harness.push(PEER_VIDEO_SSRC, DELTA)
+    assert.deepEqual(harness.keyFrameRequests(), [PEER_VIDEO_SSRC])
+
+    t.mock.timers.tick(499)
+    assert.equal(harness.plane.requestVideoKeyFrame(PEER_VIDEO_SSRC), false)
+    t.mock.timers.tick(1)
+    assert.equal(harness.plane.requestVideoKeyFrame(PEER_VIDEO_SSRC), true)
+    assert.deepEqual(harness.keyFrameRequests(), [PEER_VIDEO_SSRC, PEER_VIDEO_SSRC])
     harness.plane.stop()
 })
 

@@ -48,6 +48,25 @@ test('nonce and versioned key helpers enforce protocol constraints', () => {
     assert.throws(() => readVersionedContent(new Uint8Array([]), 3, 0), /is empty/)
 })
 
+test('readVersionedContent accepts versions up to maxVersion and rejects the rest', () => {
+    const payload = new Uint8Array([8, 9, 10])
+
+    assert.deepEqual(readVersionedContent(prependVersion(payload, 4), 3, 0, 4), payload)
+    assert.deepEqual(readVersionedContent(prependVersion(payload, 3), 3, 0, 4), payload)
+    assert.throws(
+        () => readVersionedContent(prependVersion(payload, 5), 3, 0, 4),
+        /unsupported signal version 5/
+    )
+    assert.throws(
+        () => readVersionedContent(prependVersion(payload, 4), 3, 0),
+        /unsupported signal version 4/
+    )
+    assert.throws(
+        () => readVersionedContent(prependVersion(payload, 2), 3, 0, 4),
+        /legacy signal version/
+    )
+})
+
 test('primitive crypto functions encrypt/decrypt and sign deterministically', async () => {
     const keyRaw = new Uint8Array(32).fill(4)
     const nonce = new Uint8Array(12).fill(5)

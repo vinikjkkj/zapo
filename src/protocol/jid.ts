@@ -265,7 +265,8 @@ export function toUserJid(
     return `${address.user}@${server}`
 }
 
-const CANONICAL_USER_JID_OPTIONS = Object.freeze({ canonicalizeSignalServer: true } as const)
+/** `toUserJid` options that fold the hosted servers back onto their account's own server. */
+export const CANONICAL_USER_JID_OPTIONS = Object.freeze({ canonicalizeSignalServer: true } as const)
 
 /**
  * True when `jid` is the account's own user, matching the `meJid` (pn) or
@@ -289,8 +290,9 @@ export function isOwnAccountJid(
 
 /**
  * Rewrites the account's own PN device JID to its LID equivalent so self traffic
- * keys one LID session instead of forking into separate PN and LID ratchets.
- * No-op for other users, already-LID/unparseable JIDs, or unknown identity.
+ * keys one LID session instead of forking into separate PN and LID ratchets; the
+ * own hosted device (id 99) lands on `<lid>:99@hosted.lid` from any of its spellings.
+ * No-op for other users, already-canonical/unparseable JIDs, or unknown identity.
  */
 export function canonicalizeOwnAccountJid(
     jid: string,
@@ -304,7 +306,26 @@ export function canonicalizeOwnAccountJid(
     } catch {
         return jid
     }
-    if ((address.server ?? WA_DEFAULTS.HOST_DOMAIN) !== WA_DEFAULTS.HOST_DOMAIN) return jid
+    const server = address.server ?? WA_DEFAULTS.HOST_DOMAIN
+    // Only a phone-number jid or an own LID hosted device has anything to canonicalize.
+    if (
+        server === WA_DEFAULTS.LID_SERVER
+            ? !isHostedDeviceId(address.device)
+            : server !== WA_DEFAULTS.HOST_DOMAIN && server !== WA_DEFAULTS.HOSTED_SERVER
+    ) {
+        return jid
+    }
+    return canonicalizeOwnAddress(jid, server, address.user, address.device, meJid, meLid)
+}
+
+function canonicalizeOwnAddress(
+    jid: string,
+    server: string,
+    user: string,
+    device: number,
+    meJid: string,
+    meLid: string
+): string {
     let mePnUser: string
     let meLidUser: string
     try {
@@ -313,10 +334,107 @@ export function canonicalizeOwnAccountJid(
     } catch {
         return jid
     }
-    if (address.user !== mePnUser) return jid
-    return address.device === 0
+    if (user !== (server === WA_DEFAULTS.LID_SERVER ? meLidUser : mePnUser)) return jid
+    if (isHostedDeviceId(device)) {
+        return `${meLidUser}:${WA_DEFAULTS.HOSTED_DEVICE_ID}@${WA_DEFAULTS.HOSTED_LID_SERVER}`
+    }
+    if (server === WA_DEFAULTS.HOSTED_SERVER) return jid
+    return device === 0
         ? `${meLidUser}@${WA_DEFAULTS.LID_SERVER}`
-        : `${meLidUser}:${address.device}@${WA_DEFAULTS.LID_SERVER}`
+        : `${meLidUser}:${device}@${WA_DEFAULTS.LID_SERVER}`
+}
+
+/**
+ * The JID the Signal session of a device is keyed by. The own hosted device keeps one
+ * session whichever spelling a fanout, a retry or a sender carries, so every one of them
+ * lands on `<lid>:99@hosted.lid` once the account LID is known; any other device keeps its JID.
+ */
+export function canonicalizeOwnHostedJid(
+    jid: string,
+    meJid: string | null | undefined,
+    meLid: string | null | undefined
+): string {
+    return isHostedDeviceJid(jid) ? canonicalizeOwnAccountJid(jid, meJid, meLid) : jid
+}
+
+/** The Signal address of the session of `jid`, per {@link canonicalizeOwnHostedJid}. */
+export function toSignalSessionAddress(
+    jid: string,
+    meJid: string | null | undefined,
+    meLid: string | null | undefined
+): SignalAddress {
+    const address = parseSignalAddressFromJid(jid)
+    if (
+        !isHostedDeviceId(address.device) &&
+        !(address.server !== undefined && isHostedServer(address.server))
+    ) {
+        return address
+    }
+    return parseSignalAddressFromJid(canonicalizeOwnAccountJid(jid, meJid, meLid))
+}
+
+/** The addressing mode of a jid: phone number (`@s.whatsapp.net`, `@hosted`), LID, or neither. */
+function addressingModeOf(jid: string): 'pn' | 'lid' | null {
+    try {
+        const server = parseSignalAddressFromJid(jid).server
+        if (server === WA_DEFAULTS.HOST_DOMAIN || server === WA_DEFAULTS.HOSTED_SERVER) return 'pn'
+        if (server === WA_DEFAULTS.LID_SERVER || server === WA_DEFAULTS.HOSTED_LID_SERVER) {
+            return 'lid'
+        }
+    } catch {
+        // an unparseable jid has no mode and is left as it is
+    }
+    return null
+}
+
+/**
+ * Addressing of the `to` and `recipient` of a `type="sender"` receipt, as WhatsApp Web
+ * writes them: the account's own phone number becomes its LID when that is known, and so
+ * does the peer's when the caller has the mapping (`recipientLid`). When the two ends then
+ * sit in different addressing modes (one phone number, one LID) the receipt keeps the
+ * addressing the message came with. `to` is the author device, an own one.
+ */
+export function resolveSelfLidReceiptJids(input: {
+    readonly to: string
+    readonly recipient?: string
+    readonly meJid: string | null | undefined
+    readonly meLid: string | null | undefined
+    /** The LID user jid of `recipient` when `recipient` is a phone number whose LID is known. */
+    readonly recipientLid?: string | null
+}): { readonly to: string; readonly recipient: string | undefined } {
+    const original = { to: input.to, recipient: input.recipient }
+    const to = canonicalizeOwnAccountJid(input.to, input.meJid, input.meLid)
+    const recipient = input.recipient
+        ? resolveSelfLidReceiptRecipient(input.recipient, input)
+        : input.recipient
+    if (recipient === undefined) {
+        return { to, recipient }
+    }
+    const toMode = addressingModeOf(to)
+    const recipientMode = addressingModeOf(recipient)
+    return toMode !== null && recipientMode !== null && toMode !== recipientMode
+        ? original
+        : { to, recipient }
+}
+
+function resolveSelfLidReceiptRecipient(
+    recipient: string,
+    input: {
+        readonly to: string
+        readonly meJid: string | null | undefined
+        readonly meLid: string | null | undefined
+        readonly recipientLid?: string | null
+    }
+): string {
+    if (addressingModeOf(recipient) !== 'pn') return recipient
+    if (input.meJid && isOwnAccountJid(recipient, input.meJid, null)) {
+        return input.meLid ? toUserJid(input.meLid) : recipient
+    }
+    const isRegularPn = parseSignalAddressFromJid(recipient).server === WA_DEFAULTS.HOST_DOMAIN
+    if (isRegularPn && isOwnAccountJid(input.to, input.meJid, input.meLid)) {
+        return input.recipientLid ?? recipient
+    }
+    return recipient
 }
 
 /**

@@ -19,6 +19,7 @@ import {
 } from '@client/events/incoming'
 import { parseOfflineThreadMetadata } from '@client/events/offline'
 import { parsePresenceNode } from '@client/events/presence'
+import { parseSuccessStaticPqKey } from '@client/events/success'
 import type {
     WaAccountTakeoverNoticeEvent,
     WaBusinessEvent,
@@ -173,6 +174,13 @@ export class WaIncomingNodeCoordinator {
         const handled = await this.dispatchIncomingNode(node)
         if (handled) {
             return
+        }
+        // An unrouted status is answered before it is reported, so a throwing listener cannot skip it.
+        if (node.tag === WA_NODE_TAGS.STATUS) {
+            const ack = buildInboundAck(node)
+            if (ack) {
+                await sendSafeAck(this.logger, this.runtime.sendNode, ack)
+            }
         }
         this.runtime.emitUnhandledIncomingNode(createUnhandledIncomingNodeEvent(node))
     }
@@ -381,6 +389,10 @@ export class WaIncomingNodeCoordinator {
             handler: runtime.handleIncomingMessageNode
         })
         this.registerIncomingHandler({
+            tag: WA_NODE_TAGS.STATUS,
+            handler: runtime.handleIncomingMessageNode
+        })
+        this.registerIncomingHandler({
             tag: WA_MESSAGE_TAGS.RECEIPT,
             handler: createIncomingReceiptHandler({
                 logger: this.logger,
@@ -454,17 +466,23 @@ export class WaIncomingNodeCoordinator {
             return false
         }
 
-        const persistAttributes = parseSuccessPersistAttributes(node, (error) => {
-            this.logger.warn('invalid companion_enc_static in success node', {
-                message: error.message
+        const persistAttributes: WaSuccessPersistAttributes = {
+            ...parseSuccessPersistAttributes(node, (error) => {
+                this.logger.warn('invalid companion_enc_static in success node', {
+                    message: error.message
+                })
+            }),
+            serverStaticPqKey: parseSuccessStaticPqKey(node.attrs.static_pq_key, (reason) => {
+                this.logger.debug('ignoring invalid static_pq_key in success node', { reason })
             })
-        })
+        }
         this.logger.info('received success node', {
             t: node.attrs.t,
             props: node.attrs.props,
             abprops: node.attrs.abprops,
             location: node.attrs.location,
             hasCompanionEncStatic: persistAttributes.companionEncStatic !== undefined,
+            hasServerStaticPqKey: persistAttributes.serverStaticPqKey !== undefined,
             meLid: persistAttributes.meLid,
             meDisplayName: persistAttributes.meDisplayName
         })

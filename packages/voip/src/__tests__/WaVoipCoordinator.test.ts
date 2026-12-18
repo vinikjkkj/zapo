@@ -231,3 +231,37 @@ test('a primary known only from stored credentials loaded after setup dials 3480
 
     assert.equal(dials, false)
 })
+
+test('requestVideoKeyFrame hands the ssrc to the manager and throws for an unknown call', () => {
+    const { ctx } = mockCtx()
+    const coordinator = new WaVoipCoordinator(ctx)
+    const manager = (
+        coordinator as unknown as {
+            manager: { requestVideoKeyFrame: (callId: string, ssrc?: number) => boolean }
+        }
+    ).manager
+    const seen: [string, number | undefined][] = []
+    manager.requestVideoKeyFrame = (callId, ssrc) => {
+        seen.push([callId, ssrc])
+        return ssrc === 0x44444444
+    }
+
+    assert.equal(coordinator.requestVideoKeyFrame('CID'), false)
+    assert.equal(coordinator.requestVideoKeyFrame('CID', 0x44444444), true)
+    assert.deepEqual(seen, [
+        ['CID', undefined],
+        ['CID', 0x44444444]
+    ])
+    coordinator.dispose()
+})
+
+test('requestVideoKeyFrame throws for a call the coordinator does not track', () => {
+    const { ctx } = mockCtx()
+    const coordinator = new WaVoipCoordinator(ctx)
+
+    assert.throws(
+        () => coordinator.requestVideoKeyFrame('NOSUCHCALL'),
+        /No call with id NOSUCHCALL/
+    )
+    coordinator.dispose()
+})

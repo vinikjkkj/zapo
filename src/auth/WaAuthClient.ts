@@ -1,3 +1,4 @@
+import { resolveAdvAccountType } from '@auth/account-type'
 import {
     buildCommsConfig,
     loadOrCreateCredentials,
@@ -13,7 +14,10 @@ import type {
     WaSuccessPersistAttributes
 } from '@auth/types'
 import type { Logger } from '@infra/log/types'
+import { StoreLock } from '@infra/perf/StoreLock'
+import type { Proto } from '@proto'
 import { resolveWaDeviceIdentity, WA_NOTIFICATION_TYPES } from '@protocol/constants'
+import type { RegistrationInfo, SignedPreKeyRecord } from '@signal/types'
 import type { WaAuthStore } from '@store/contracts/auth.store'
 import type { WaPreKeyStore } from '@store/contracts/pre-key.store'
 import type { WaSignalStore } from '@store/contracts/signal.store'
@@ -69,6 +73,11 @@ export class WaAuthClient {
     private readonly socket: WaAuthClientDeps['socket']
     private readonly shortcakeFlow: WaShortcakeFlow | null
     private credentials: WaAuthCredentials | null
+    private readonly saveLock = new StoreLock()
+    /** Counts the credential changes made in memory; a save covers the revision it was taken at. */
+    private credentialsRevision = 0
+    /** Newest revision a completed save covers; a lower one than the current is unsaved, to be saved again. */
+    private savedRevision = 0
     private versionOverride: string | null = null
     private mobileAppVersionOverride: string | null = null
     /**
@@ -77,6 +86,7 @@ export class WaAuthClient {
      * counterpart is `credentials.loginCounter`.
      */
     private connectAttemptCount = 0
+    private noisePqCompanionLogged = false
 
     public constructor(options: WaAuthClientOptions, deps: WaAuthClientDeps) {
         const device = resolveWaDeviceIdentity(options)
@@ -195,20 +205,37 @@ export class WaAuthClient {
         this.versionOverride = null
         const mobileAppVersionOverride = this.mobileAppVersionOverride
         this.mobileAppVersionOverride = null
-        return buildCommsConfig(this.logger, this.requireCredentials(), socketOptions, {
-            connectAttemptCount: this.connectAttemptCount,
-            deviceBrowser: this.options.deviceBrowser,
-            deviceOsDisplayName: this.options.deviceOsDisplayName,
-            deviceOsVersion: this.options.deviceOsVersion,
-            requireFullSync: this.options.requireFullSync,
-            version: override ?? this.options.version,
-            mobileTransport: this.options.mobileTransport,
-            mobileAppVersionOverride: mobileAppVersionOverride ?? undefined,
-            noiseTrustedRootCa: overrides.noiseTrustedRootCa,
-            disableNoiseCertificateChainVerification:
-                overrides.disableNoiseCertificateChainVerification ??
-                this.options.dangerous?.disableNoiseCertificateChainVerification
-        })
+        const config = await buildCommsConfig(
+            this.logger,
+            this.requireCredentials(),
+            socketOptions,
+            {
+                connectAttemptCount: this.connectAttemptCount,
+                deviceBrowser: this.options.deviceBrowser,
+                deviceOsDisplayName: this.options.deviceOsDisplayName,
+                deviceOsVersion: this.options.deviceOsVersion,
+                requireFullSync: this.options.requireFullSync,
+                version: override ?? this.options.version,
+                mobileTransport: this.options.mobileTransport,
+                mobileAppVersionOverride: mobileAppVersionOverride ?? undefined,
+                noisePq: this.options.noisePq,
+                noiseTrustedRootCa: overrides.noiseTrustedRootCa,
+                disableNoiseCertificateChainVerification:
+                    overrides.disableNoiseCertificateChainVerification ??
+                    this.options.dangerous?.disableNoiseCertificateChainVerification
+            }
+        )
+        if (
+            config.noise.pqMode !== undefined &&
+            config.rawWebSocketConstructor === undefined &&
+            !this.noisePqCompanionLogged
+        ) {
+            this.noisePqCompanionLogged = true
+            this.logger.warn(
+                'noisePq on a companion: the web client does not use post-quantum noise'
+            )
+        }
+        return config
     }
 
     /**
@@ -254,17 +281,29 @@ export class WaAuthClient {
     public async clearStoredCredentials(): Promise<void> {
         this.logger.warn('auth client clearing stored credentials')
         this.credentials = null
-        await Promise.all([this.authStore.clear(), this.clearTransientState()])
+        await Promise.all([
+            // In the save queue, or a save still waiting there would write the credentials back.
+            this.saveLock.run('credentials', () => this.authStore.clear()),
+            this.clearTransientState()
+        ])
     }
 
-    /** Stores the server's noise static key for subsequent handshakes. */
+    /**
+     * Stores the server's noise static key for subsequent handshakes. A different
+     * key drops the stored post-quantum key, which belongs to the previous one.
+     */
     public async persistServerStaticKey(serverStaticKey: Uint8Array): Promise<void> {
         this.logger.debug('persisting server static key', {
             keyLength: serverStaticKey.byteLength
         })
         await this.patchCredentials((credentials) => ({
             ...credentials,
-            serverStaticKey
+            serverStaticKey,
+            serverStaticPqKey:
+                credentials.serverStaticKey &&
+                uint8Equal(credentials.serverStaticKey, serverStaticKey)
+                    ? credentials.serverStaticPqKey
+                    : undefined
         }))
     }
 
@@ -284,6 +323,69 @@ export class WaAuthClient {
                 }
             }
         )
+    }
+
+    /**
+     * Records the ADV account type of a mobile-primary account. Called by the
+     * coex enrollment flow when the number gains or loses the Cloud API link;
+     * persists only when the type actually changes, so an unflagged account
+     * keeps reading as `E2EE` without a write.
+     */
+    public async persistAdvAccountType(advAccountType: Proto.ADVEncryptionType): Promise<void> {
+        await this.patchCredentials(
+            (credentials) => ({
+                ...credentials,
+                advAccountType
+            }),
+            {
+                shouldPersist: (current) => resolveAdvAccountType(current) !== advAccountType,
+                onPersist: () => {
+                    this.logger.info('persisting adv account type', { advAccountType })
+                }
+            }
+        )
+    }
+
+    /**
+     * Swaps the Signal identity (registration id, identity key, signed prekey) of a
+     * mobile-primary session and marks the server as holding no prekeys for it. The
+     * credentials are saved first and mirrored into the signal store afterwards, so
+     * a crash in between is repaired by the signal-store restore on the next load.
+     * The caller clears sessions, prekeys, sender keys and device lists first: this
+     * method leaves them untouched, and a new identity beside old sessions does not recover.
+     */
+    public async persistSignalIdentity(
+        registrationInfo: RegistrationInfo,
+        signedPreKey: SignedPreKeyRecord
+    ): Promise<void> {
+        await this.patchCredentials((credentials) => ({
+            ...credentials,
+            registrationInfo,
+            signedPreKey,
+            serverHasPreKeys: false
+        }))
+        await this.mirrorSignalIdentity()
+        this.logger.info('persisted rotated signal identity', {
+            registrationId: registrationInfo.registrationId,
+            signedPreKeyId: signedPreKey.keyId
+        })
+    }
+
+    /**
+     * Writes the identity of the saved credentials into the signal stores, saving the
+     * credentials first when their last save failed. Run it again to repair a mirror a failed
+     * write left half done, before anything reads the stores.
+     */
+    public async mirrorSignalIdentity(): Promise<void> {
+        const credentials = this.requireCredentials()
+        if (this.savedRevision !== this.credentialsRevision) {
+            await this.updateCredentials(credentials)
+        }
+        await Promise.all([
+            this.signalStore.setRegistrationInfo(credentials.registrationInfo),
+            this.signalStore.setSignedPreKey(credentials.signedPreKey),
+            this.preKeyStore.setServerHasPreKeys(credentials.serverHasPreKeys === true)
+        ])
     }
 
     /**
@@ -329,7 +431,7 @@ export class WaAuthClient {
 
     /**
      * Persists the per-connection success attributes from the server (LID,
-     * display name, companion key, last-success ts, props versions, ...). Only
+     * display name, companion key, server PQ key, last-success ts, props versions, ...). Only
      * persists when at least one attribute actually changed.
      *
      * Pass `countsAsLogin` only for the server `success` node: it advances the
@@ -355,6 +457,12 @@ export class WaAuthClient {
                 (current.companionEncStatic !== undefined &&
                     next.companionEncStatic !== undefined &&
                     !uint8Equal(current.companionEncStatic, next.companionEncStatic)),
+            serverStaticPqKeyChanged:
+                (current.serverStaticPqKey === undefined) !==
+                    (next.serverStaticPqKey === undefined) ||
+                (current.serverStaticPqKey !== undefined &&
+                    next.serverStaticPqKey !== undefined &&
+                    !uint8Equal(current.serverStaticPqKey, next.serverStaticPqKey)),
             lastSuccessTsChanged: next.lastSuccessTs !== current.lastSuccessTs,
             propsVersionChanged: next.propsVersion !== current.propsVersion,
             abPropsVersionChanged: next.abPropsVersion !== current.abPropsVersion,
@@ -367,6 +475,7 @@ export class WaAuthClient {
                 meLid: attributes.meLid ?? credentials.meLid,
                 meDisplayName: attributes.meDisplayName ?? credentials.meDisplayName,
                 companionEncStatic: attributes.companionEncStatic ?? credentials.companionEncStatic,
+                serverStaticPqKey: attributes.serverStaticPqKey ?? credentials.serverStaticPqKey,
                 lastSuccessTs: attributes.lastSuccessTs ?? credentials.lastSuccessTs,
                 loginCounter: countsAsLogin
                     ? (credentials.loginCounter ?? 0) + 1
@@ -504,7 +613,11 @@ export class WaAuthClient {
     ): Promise<WaAuthCredentials> {
         const current = this.requireCredentials()
         const next = buildNext(current)
-        if (options.shouldPersist && !options.shouldPersist(current, next)) {
+        if (
+            options.shouldPersist &&
+            this.savedRevision === this.credentialsRevision &&
+            !options.shouldPersist(current, next)
+        ) {
             return current
         }
         options.onPersist?.(current, next)
@@ -526,15 +639,20 @@ export class WaAuthClient {
             registered: !!credentials?.meJid
         })
         this.credentials = credentials
-        await persistCredentials(
-            {
-                logger: this.logger,
-                authStore: this.authStore,
-                signalStore: this.signalStore,
-                preKeyStore: this.preKeyStore
-            },
-            credentials
+        this.credentialsRevision += 1
+        const revision = this.credentialsRevision
+        await this.saveLock.run('credentials', () =>
+            persistCredentials(
+                {
+                    logger: this.logger,
+                    authStore: this.authStore,
+                    signalStore: this.signalStore,
+                    preKeyStore: this.preKeyStore
+                },
+                credentials
+            )
         )
+        this.savedRevision = Math.max(this.savedRevision, revision)
     }
 
     private requireConnected(): void {

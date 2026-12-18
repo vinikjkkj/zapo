@@ -18,6 +18,8 @@ export interface WaRetryKeyBundle {
     readonly deviceIdentity?: Uint8Array
     readonly key?: WaRetryKey
     readonly skey: WaRetryKey
+    /** Post-quantum pre-key: the requester's last-resort Kyber key. */
+    readonly kyberKey?: Required<WaRetryKey>
 }
 
 export interface WaParsedRetryRequest {
@@ -53,6 +55,8 @@ export interface WaRetryPlaintextReplayPayload {
     // status@broadcast routing metadata to echo on retry; preserves the
     // original audience (contacts / allowlist / denylist / close_friends).
     readonly statusSetting?: string
+    /** The original send carried `sender_intent="hosted"`: a resend repeats the mark. */
+    readonly senderIntentHosted?: boolean
 }
 
 export interface WaRetryEncryptedReplayPayload {

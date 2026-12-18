@@ -29,6 +29,7 @@ import {
     type BuildReportingTokenArtifactsResult
 } from '@message/crypto/reporting-token'
 import {
+    isLiveLocationMessage,
     isSendAddonCryptoMessage,
     isSendMediaMessage,
     isSendTextMessage,
@@ -64,6 +65,7 @@ import {
 } from '@protocol/constants'
 import {
     canonicalizeOwnAccountJid,
+    canonicalizeOwnHostedJid,
     isBotJid,
     isGroupJid,
     isHostedDeviceJid,
@@ -75,12 +77,14 @@ import {
     parseJidFull,
     parseSignalAddressFromJid,
     signalAddressKey,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import type { OutboundRetryTracker } from '@retry/tracker'
 import type { WaRetryReplayPayload } from '@retry/types'
 import type { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
 import type { SenderKeyManager } from '@signal/group/SenderKeyManager'
+import { deleteSessionScopes } from '@signal/session/pq-scope'
 import type { SignalResolvedSessionTarget, SignalSessionResolver } from '@signal/session/resolver'
 import type { SignalProtocol } from '@signal/session/SignalProtocol'
 import type { SignalAddress } from '@signal/types'
@@ -100,7 +104,8 @@ import {
     buildDirectMessageFanoutNode,
     buildGroupSenderKeyMessageNode,
     buildMetaNode,
-    buildScheduledMessageMetaNode
+    buildScheduledMessageMetaNode,
+    mergeMetaNodeAttrs
 } from '@transport/node/builders/message'
 import type { BinaryNode } from '@transport/types'
 import { bytesToHex, TEXT_ENCODER } from '@util/bytes'
@@ -157,6 +162,14 @@ interface WaMessageDispatchCoordinatorOptions {
      * `mobileTransport` option still emits the mobile message-id format.
      */
     readonly mobileMessageIdFormat?: () => boolean
+    /** `true` when this session is a mobile primary whose account is flagged hosted. */
+    readonly isHostedPrimary?: () => boolean
+    /**
+     * Server-synced `backfill_supports_coex_companion` AB prop. While it is on,
+     * every 1:1 send of a hosted primary carries `sender_intent="hosted"`, even
+     * when the hosted device is not in that send's fanout.
+     */
+    readonly isCoexSenderIntentEnabled?: () => boolean
     readonly serverClock: ServerClock
 }
 
@@ -275,6 +288,8 @@ interface WaOutboundEnvelope {
 export class WaMessageDispatchCoordinator {
     private readonly deps: WaMessageDispatchCoordinatorOptions
     private readonly mobileMessageIdFormat: () => boolean
+    private readonly isHostedPrimary: () => boolean
+    private readonly isCoexSenderIntentEnabled: () => boolean
     private readonly serverClock: ServerClock
     private readonly icdcDedup = new PromiseDedup()
     private readonly privacyTokenDedup = new PromiseDedup()
@@ -283,6 +298,8 @@ export class WaMessageDispatchCoordinator {
     public constructor(options: WaMessageDispatchCoordinatorOptions) {
         this.deps = options
         this.mobileMessageIdFormat = options.mobileMessageIdFormat ?? (() => false)
+        this.isHostedPrimary = options.isHostedPrimary ?? (() => false)
+        this.isCoexSenderIntentEnabled = options.isCoexSenderIntentEnabled ?? (() => false)
         this.serverClock = options.serverClock
     }
 
@@ -465,7 +482,9 @@ export class WaMessageDispatchCoordinator {
                 messageIdHint: input.id,
                 toJid: input.to,
                 replayPayload,
-                eligibleRequesterDeviceJids: [input.to]
+                // An own device answers a retry from its LID spelling, not the one `to` carries.
+                eligibleRequesterDeviceJids:
+                    sessionJid === input.to ? [input.to] : [input.to, sessionJid]
             },
             async () =>
                 this.deps.messageClient.publishEncrypted(
@@ -691,7 +710,12 @@ export class WaMessageDispatchCoordinator {
             meUserJid ? this.resolveUserIcdc(meUserJid, localIdentity) : null,
             !isGroup ? this.resolveUserIcdc(toUserJid(recipientJid)) : null
         ])
-        const messageWithIcdc = injectDeviceListMetadata(outboundMessage, senderIcdc, recipientIcdc)
+        const messageWithIcdc = injectDeviceListMetadata(
+            outboundMessage,
+            senderIcdc,
+            recipientIcdc,
+            this.isHostedPrimary()
+        )
 
         const plaintext = await writeRandomPadMax16(proto.Message.encode(messageWithIcdc).finish())
         const outboundAttrs = resolveOutboundMessageAttrs(messageWithIcdc)
@@ -802,14 +826,21 @@ export class WaMessageDispatchCoordinator {
         jid: string,
         { force = false, reasonIdentity = false }: WaSyncSignalSessionOptions = {}
     ): Promise<void> {
-        const address = parseSignalAddressFromJid(jid)
+        const credentials = this.deps.getCurrentCredentials()
+        const sessionJid = canonicalizeOwnHostedJid(jid, credentials?.meJid, credentials?.meLid)
+        const address = parseSignalAddressFromJid(sessionJid)
         if (address.server === WA_DEFAULTS.GROUP_SERVER) {
             throw new Error('syncSignalSession supports only direct chats')
         }
         if (force || reasonIdentity) {
-            await this.deps.sessionStore.deleteSession(address)
+            await deleteSessionScopes(this.deps.sessionStore, address)
         }
-        await this.deps.sessionResolver.ensureSession(address, jid, undefined, reasonIdentity)
+        await this.deps.sessionResolver.ensureSession(
+            address,
+            sessionJid,
+            undefined,
+            reasonIdentity
+        )
     }
 
     public async sendReceipt(input: WaSendReceiptInput): Promise<void> {
@@ -835,7 +866,12 @@ export class WaMessageDispatchCoordinator {
                     : undefined
             senderIcdc = await this.resolveUserIcdc(meUserJid, localIdentity)
         }
-        const message = injectDeviceListMetadata({ protocolMessage }, senderIcdc, null)
+        const message = injectDeviceListMetadata(
+            { protocolMessage },
+            senderIcdc,
+            null,
+            this.isHostedPrimary()
+        )
         return this.publishSignalMessage({
             to: deviceJid,
             plaintext: proto.Message.encode(message).finish(),
@@ -1657,9 +1693,14 @@ export class WaMessageDispatchCoordinator {
                 distributionParticipants: []
             }
         }
+        const credentials = this.deps.getCurrentCredentials()
         const fanoutAddresses: SignalAddress[] = new Array(fanoutDeviceJids.length)
         for (let index = 0; index < fanoutDeviceJids.length; index += 1) {
-            fanoutAddresses[index] = parseSignalAddressFromJid(fanoutDeviceJids[index])
+            fanoutAddresses[index] = toSignalSessionAddress(
+                fanoutDeviceJids[index],
+                credentials?.meJid,
+                credentials?.meLid
+            )
         }
         const pendingAddresses =
             await this.deps.senderKeyManager.filterParticipantsNeedingDistribution(
@@ -1817,7 +1858,8 @@ export class WaMessageDispatchCoordinator {
         )
         const deviceJids = await this.deps.fanoutResolver.resolveDirectFanoutDeviceJids(
             recipientJid,
-            selfDeviceJidForRecipient
+            selfDeviceJidForRecipient,
+            { liveLocation: this.isHostedPrimary() && isLiveLocationMessage(message) }
         )
         const targets: {
             readonly jid: string
@@ -1852,7 +1894,8 @@ export class WaMessageDispatchCoordinator {
         }
         const resolvedFanoutTargets = await this.deps.sessionResolver.ensureSessionsBatch(
             deviceJids,
-            expectedIdentityByJid
+            expectedIdentityByJid,
+            { oneToOne: !isBotJid(recipientJid) }
         )
         const resolvedFanoutTargetsByJid = new Map<string, SignalResolvedSessionTarget>()
         for (let index = 0; index < resolvedFanoutTargets.length; index += 1) {
@@ -2004,7 +2047,11 @@ export class WaMessageDispatchCoordinator {
                 })
             }
         }
-        const customNodes: BinaryNode[] = envelope.customNodes ? [...envelope.customNodes] : []
+        let customNodes: BinaryNode[] = envelope.customNodes ? [...envelope.customNodes] : []
+        const senderIntentHosted = this.shouldTagHostedSenderIntent(liveTargets)
+        if (senderIntentHosted) {
+            customNodes = mergeMetaNodeAttrs(customNodes, { sender_intent: 'hosted' })
+        }
         if (reportingArtifacts?.node) customNodes.push(reportingArtifacts.node)
         if (privacyTokenNode) customNodes.push(privacyTokenNode)
         const messageNode = buildDirectMessageFanoutNode({
@@ -2025,7 +2072,8 @@ export class WaMessageDispatchCoordinator {
             mode: 'plaintext',
             to: recipientJid,
             type,
-            plaintext
+            plaintext,
+            ...(senderIntentHosted ? { senderIntentHosted: true } : {})
         }
         const result = await this.deps.retryTracker.track(
             {
@@ -2038,6 +2086,19 @@ export class WaMessageDispatchCoordinator {
         )
         this.deps.onDirectMessageSent(recipientUserJid)
         return result
+    }
+
+    /**
+     * A hosted primary tags a 1:1 send with `sender_intent="hosted"` when the
+     * fanout reaches a hosted device, or whenever the coex AB prop is on.
+     */
+    private shouldTagHostedSenderIntent(targets: readonly { readonly jid: string }[]): boolean {
+        if (!this.isHostedPrimary()) return false
+        if (this.isCoexSenderIntentEnabled()) return true
+        for (let index = 0; index < targets.length; index += 1) {
+            if (isHostedDeviceJid(targets[index].jid)) return true
+        }
+        return false
     }
 
     private async withResolvedMessageId(
@@ -2149,12 +2210,14 @@ export class WaMessageDispatchCoordinator {
                 if (!snapshot || snapshot.deviceJids.length === 0) {
                     return null
                 }
+                const credentials = this.deps.getCurrentCredentials()
                 return resolveIcdcMeta(
                     snapshot.deviceJids,
                     this.deps.identityStore,
                     snapshot.updatedAtMs,
                     localIdentity,
-                    this.deps.getIcdcHashLength?.()
+                    this.deps.getIcdcHashLength?.(),
+                    (jid) => toSignalSessionAddress(jid, credentials?.meJid, credentials?.meLid)
                 )
             } catch (error) {
                 this.deps.logger.trace('icdc resolution failed', {

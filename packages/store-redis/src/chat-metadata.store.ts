@@ -1,7 +1,6 @@
 import type { WaChatMetadataSnapshot, WaChatMetadataStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const DEFAULT_CHAT_METADATA_TTL_MS = 30 * 60 * 1000
@@ -68,9 +67,6 @@ export class WaChatMetadataRedisStore extends BaseRedisStore implements WaChatMe
     }
 
     public async clear(): Promise<void> {
-        const keys = await scanKeys(this.redis, this.k('chat_metadata', this.sessionId, '*'))
-        if (keys.length > 0) {
-            await deleteKeysChunked(this.redis, keys)
-        }
+        await this.purge(this.glob('chat_metadata'))
     }
 }

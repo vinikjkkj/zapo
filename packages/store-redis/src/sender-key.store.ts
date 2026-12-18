@@ -9,7 +9,7 @@ import {
 import type { WaSenderKeyStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { deleteKeysChunked, scanKeys, toRedisBuffer } from './helpers'
+import { scanKeys, toRedisBuffer } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKeyStore {
@@ -30,9 +30,13 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
         const encoded = encodeSenderKeyRecord(record)
         const groupIdxKey = this.k('sk:grp', this.sessionId, record.groupId)
         const pipeline = this.redis.pipeline()
-        pipeline.set(key, toRedisBuffer(encoded))
+        if (this.keyTtlMs === undefined) {
+            pipeline.set(key, toRedisBuffer(encoded))
+        } else {
+            pipeline.set(key, toRedisBuffer(encoded), 'PX', this.keyTtlMs)
+        }
         pipeline.sadd(groupIdxKey, `${sender.user}:${sender.server}:${sender.device}`)
-        this.touch(pipeline, [key, groupIdxKey])
+        this.touch(pipeline, [groupIdxKey])
         await pipeline.exec()
     }
 
@@ -92,8 +96,8 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
 
         const skKeys: string[] = []
         const skList: SenderKeyRecord[] = []
+        let slid = false
         if (members.length > 0) {
-            const skPipeline = this.redis.pipeline()
             const parsedMembers: { user: string; server: string; device: number }[] = []
             for (const member of members) {
                 const parts = member.split(':')
@@ -103,18 +107,19 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
                 parsedMembers.push({ user, server, device })
                 const skKey = this.k('sk', this.sessionId, groupId, user, server, String(device))
                 skKeys.push(skKey)
-                skPipeline.getBuffer(skKey)
             }
-            const skResults = await skPipeline.exec()
-            if (skResults) {
-                for (let i = 0; i < skResults.length; i += 1) {
-                    const [err, data] = skResults[i]
-                    if (err || !data) continue
-                    const m = parsedMembers[i]
-                    skList.push(
-                        decodeSenderKeyRecord(new Uint8Array(data as Uint8Array), groupId, m)
+            const read = await this.getBuffersByItem(skKeys)
+            slid = read.slid
+            for (let i = 0; i < read.results.length; i += 1) {
+                const [err, data] = read.results[i]
+                if (err || !data) continue
+                skList.push(
+                    decodeSenderKeyRecord(
+                        new Uint8Array(data as Uint8Array),
+                        groupId,
+                        parsedMembers[i]
                     )
-                }
+                )
             }
         }
 
@@ -131,7 +136,9 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             })
         }
 
-        await this.refreshTtl([groupIdxKey, skdHashKey, ...skKeys])
+        await this.refreshTtl(
+            slid ? [groupIdxKey, skdHashKey] : [groupIdxKey, skdHashKey, ...skKeys]
+        )
         return { skList, skDistribList }
     }
 
@@ -148,9 +155,8 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             target.server,
             String(target.device)
         )
-        const data = await this.redis.getBuffer(key)
+        const data = await this.getBufferWithTtl(key)
         if (!data) return null
-        await this.refreshTtl([key])
         return decodeSenderKeyRecord(new Uint8Array(data), groupId, {
             user: target.user,
             server: target.server,
@@ -223,8 +229,7 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
             return total
         }
 
-        const pattern = this.k('sk:grp', this.sessionId, '*')
-        const groupIdxKeys = await scanKeys(this.redis, pattern)
+        const groupIdxKeys = await scanKeys(this.redis, this.glob('sk:grp'), this.scanCount)
         const grpPrefix = this.k('sk:grp', this.sessionId, '')
         let total = 0
         for (const idxKey of groupIdxKeys) {
@@ -296,15 +301,10 @@ export class WaSenderKeyRedisStore extends BaseRedisStore implements WaSenderKey
     }
 
     public async clear(): Promise<void> {
-        const patterns = [
-            this.k('sk', this.sessionId, '*'),
-            this.k('skd', this.sessionId, '*'),
-            this.k('sk:grp', this.sessionId, '*')
-        ]
-        const scannedKeys = await Promise.all(patterns.map((p) => scanKeys(this.redis, p)))
-        const allKeys = scannedKeys.flat()
-        if (allKeys.length > 0) {
-            await deleteKeysChunked(this.redis, allKeys)
-        }
+        await this.purge(this.glob('sk*'), [
+            this.k('sk', this.sessionId, ''),
+            this.k('skd', this.sessionId, ''),
+            this.k('sk:grp', this.sessionId, '')
+        ])
     }
 }

@@ -34,6 +34,12 @@ export interface InboundVideoRtpPacket {
     readonly senderId?: string
 }
 
+/**
+ * Quarter turns to rotate the decoded picture counter-clockwise: 1 is 90 degrees, 2 is 180,
+ * 3 is 270 (90 clockwise); 0 is upright.
+ */
+export type VideoRotation = 0 | 1 | 2 | 3
+
 /** One H.264 access unit of the peer, reassembled from its RTP packets. */
 export interface InboundVideoFrame {
     readonly codec: 'h264'
@@ -49,6 +55,11 @@ export interface InboundVideoFrame {
     readonly data: Uint8Array
     /** The group sender whose stream this is; absent on a 1:1 call or an unlisted stream. */
     readonly senderId?: string
+    /**
+     * The sender's rotation, the last one its stream carried; `null` until it carries one.
+     * Observed on iPhone calls: 3 is the pose the signaling `device_orientation` calls 1.
+     */
+    readonly rotation: VideoRotation | null
 }
 
 export const SRTP_AUTH_TAG_LEN = 4

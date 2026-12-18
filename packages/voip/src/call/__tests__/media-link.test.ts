@@ -8,6 +8,7 @@ import type { WaCallMediaMessage, WaCallReaction } from '@zapo-js/voip-media'
 
 import {
     toCompanionModelSource,
+    type WaCallMediaLink,
     type WaCallMediaLinkEvents,
     WaLocalCallMedia,
     WaRemoteCallMedia
@@ -176,6 +177,13 @@ test('remote media hands over the sender of a reaction and the media of each sen
         ['🔥', undefined]
     ])
     assert.deepEqual(media, [['a', true]])
+})
+
+test('remote media never asks for a key frame: the host carrying the video does', () => {
+    const link: WaCallMediaLink = new WaRemoteCallMedia(CALL_ID, recordLinkEvents().events)
+
+    assert.equal(link.requestVideoKeyFrame(), false)
+    assert.equal(link.requestVideoKeyFrame(0x44444444), false)
 })
 
 /** A session written before the sender existed still builds its events. */

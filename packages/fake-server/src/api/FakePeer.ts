@@ -11,6 +11,7 @@ import {
     buildHistorySyncMessage
 } from '../protocol/push/history-sync'
 import { buildMessage, type FakeEncChild } from '../protocol/push/message'
+import { buildStatus } from '../protocol/push/status'
 import { FakePeerDoubleRatchet } from '../protocol/signal/fake-peer-double-ratchet'
 import { FakePeerGroupRecvSession } from '../protocol/signal/fake-peer-group-recv-session'
 import type { FakePeerIdentity } from '../protocol/signal/fake-peer-identity'
@@ -25,6 +26,8 @@ import { proto } from '../transport/protos'
 
 export interface CreateFakePeerOptions {
     readonly jid: string
+    /** Other spellings the server routes to this peer (a PN `:99@hosted` for a `:99@hosted.lid` one). */
+    readonly aliases?: readonly string[]
     readonly displayName?: string
     readonly keyBundle?: FakePeerKeyBundle
     readonly skipOneTimePreKey?: boolean
@@ -43,6 +46,8 @@ export interface SendMessageOptions {
     readonly type?: string
     readonly from?: string
     readonly participant?: string
+    /** Delivers the message as a top-level `<status/>` stanza instead of `<message/>`. */
+    readonly asStatus?: boolean
     /** Mutates ciphertext before wrapping in `<enc>` (for corruption tests). */
     readonly tamperCiphertext?: (ciphertext: Uint8Array) => Uint8Array
 }
@@ -73,6 +78,7 @@ interface FakePeerDeps {
 
 export class FakePeer {
     public readonly jid: string
+    public readonly aliases: readonly string[]
     public readonly displayName?: string
     public keyBundle: FakePeerKeyBundle
     public readonly identity: FakePeerIdentity
@@ -90,7 +96,14 @@ export class FakePeer {
     private readonly sentPlaintextById = new Map<string, proto.IMessage>()
     private readonly sentEncryptedById = new Map<
         string,
-        { readonly type: 'pkmsg' | 'msg'; readonly ciphertext: Uint8Array }
+        {
+            readonly type: 'pkmsg' | 'msg'
+            readonly ciphertext: Uint8Array
+            readonly asStatus: boolean
+            readonly from: string
+            readonly participant: string | undefined
+            readonly stanzaType: string
+        }
     >()
     private readonly senderKeysByGroup = new Map<string, FakeSenderKey>()
     private readonly groupsBootstrapped = new Set<string>()
@@ -107,6 +120,7 @@ export class FakePeer {
             registrationId: keyBundle.registrationId
         }
         this.jid = options.jid
+        this.aliases = options.aliases ?? []
         this.displayName = options.displayName
         this.deps = deps
         this.skipOneTimePreKey = options.skipOneTimePreKey === true
@@ -140,6 +154,8 @@ export class FakePeer {
 
         const enc: FakeEncChild = { type, ciphertext: finalCiphertext }
         const id = options.id ?? this.nextId()
+        const from = options.from ?? this.jid
+        const stanzaType = options.type ?? 'text'
         if (this.replayCacheEnabled) {
             // Stash the plaintext so the bench / a test can replay this
             // exact payload later in response to an incoming retry
@@ -150,13 +166,20 @@ export class FakePeer {
             // recipient asks for retry: same counter + ratchet key,
             // just an uncorrupted body.
             this.sentPlaintextById.set(id, message)
-            this.sentEncryptedById.set(id, { type, ciphertext })
+            this.sentEncryptedById.set(id, {
+                type,
+                ciphertext,
+                asStatus: options.asStatus === true,
+                from,
+                participant: options.participant,
+                stanzaType
+            })
         }
-        const stanza = buildMessage({
+        const stanza = (options.asStatus ? buildStatus : buildMessage)({
             id,
-            from: options.from ?? this.jid,
+            from,
             t: options.t,
-            type: options.type ?? 'text',
+            type: stanzaType,
             notify: this.displayName,
             participant: options.participant,
             enc: [enc]
@@ -191,11 +214,12 @@ export class FakePeer {
             // a frame the recipient failed to decrypt.
             const enc: FakeEncChild = { type: stored.type, ciphertext: stored.ciphertext }
             const id = options.resendId ?? originalMsgId
-            const stanza = buildMessage({
+            const stanza = (stored.asStatus ? buildStatus : buildMessage)({
                 id,
-                from: this.jid,
-                type: 'text',
+                from: stored.from,
+                type: stored.stanzaType,
                 notify: this.displayName,
+                participant: stored.participant,
                 enc: [enc]
             })
             await this.deps.pushStanza(stanza)
@@ -549,7 +573,7 @@ export class FakePeer {
 
         encChildren.push({ type: 'skmsg', ciphertext })
 
-        const groupStanza = buildMessage({
+        const groupStanza = (options.asStatus ? buildStatus : buildMessage)({
             id: options.id ?? this.nextId(),
             from: groupJid,
             participant: this.jid,
@@ -694,7 +718,7 @@ export class FakePeer {
             unsubscribe = this.deps.subscribeInboundMessages((stanza) => {
                 const to = stanza.attrs.to ?? ''
                 if (to.endsWith('@g.us')) return
-                const enc = findEncForPeer(stanza, this.jid)
+                const enc = findEncForPeer(stanza, this)
                 if (!enc) return
                 const encType = enc.attrs.type
                 if (encType !== 'pkmsg' && encType !== 'msg') return
@@ -762,7 +786,7 @@ export class FakePeer {
     }
 
     public async decryptStanza(stanza: BinaryNode): Promise<ReceivedMessage | null> {
-        const enc = findEncForPeer(stanza, this.jid)
+        const enc = findEncForPeer(stanza, this)
         if (!enc || !(enc.content instanceof Uint8Array)) return null
         const encType = enc.attrs.type
         if (encType !== 'pkmsg' && encType !== 'msg') return null
@@ -776,7 +800,7 @@ export class FakePeer {
         stanza: BinaryNode,
         skmsgCiphertext: Uint8Array
     ): Promise<proto.IMessage> {
-        const bootstrap = findEncForPeer(stanza, this.jid)
+        const bootstrap = findEncForPeer(stanza, this)
         if (bootstrap && bootstrap.content instanceof Uint8Array) {
             const bootstrapType = bootstrap.attrs.type
             if (bootstrapType === 'pkmsg' || bootstrapType === 'msg') {
@@ -827,15 +851,20 @@ export class FakePeer {
     }
 }
 
-function findEncForPeer(stanza: BinaryNode, peerJid: string): BinaryNode | null {
+function findEncForPeer(
+    stanza: BinaryNode,
+    peer: Pick<FakePeer, 'jid' | 'aliases'>
+): BinaryNode | null {
     if (!Array.isArray(stanza.content)) return null
+    const isPeer = (jid: string | undefined): boolean =>
+        jid === peer.jid || (jid !== undefined && peer.aliases.includes(jid))
     for (const child of stanza.content) {
-        if (child.tag === 'enc' && stanza.attrs.to === peerJid) {
+        if (child.tag === 'enc' && isPeer(stanza.attrs.to)) {
             return child
         }
         if (child.tag === 'participants' && Array.isArray(child.content)) {
             for (const toNode of child.content) {
-                if (toNode.tag !== 'to' || toNode.attrs.jid !== peerJid) continue
+                if (toNode.tag !== 'to' || !isPeer(toNode.attrs.jid)) continue
                 if (!Array.isArray(toNode.content)) continue
                 for (const inner of toNode.content) {
                     if (inner.tag === 'enc') return inner

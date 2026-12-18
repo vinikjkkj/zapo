@@ -1,19 +1,22 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
 import type { WaAbPropName } from '@abprops-spec'
+import type { WaAuthCredentials } from '@auth/types'
 import { parseDirtyBits } from '@client/events/dirty'
 import { processHistorySyncNotification } from '@client/persistence/history-sync'
-import type { WaClientOptions } from '@client/types'
+import type { WaClientOptions, WaLogoutStoreClearOptions } from '@client/types'
 import { WaClient } from '@client/WaClient'
 import { buildWaClientDependencies, resolveWaClientBase } from '@client/WaClientFactory'
 import { createNoopLogger } from '@infra/log/types'
 import { proto } from '@proto'
+import { createStore } from '@store/createStore'
 import { WaAuthMemoryStore } from '@store/memory/auth.store'
 import { WaPreKeyMemoryStore } from '@store/memory/pre-key.store'
 import { WaPrivacyTokenMemoryStore } from '@store/memory/privacy-token.store'
 import { WaSignalMemoryStore } from '@store/memory/signal.store'
+import type { WaStoreSession } from '@store/types'
 import { buildRegistrationPayload } from '@transport/noise/WaClientPayload'
 import type { BinaryNode } from '@transport/types'
 
@@ -814,11 +817,16 @@ test('buildWaClientDependencies wires trusted contact token AB prop overrides', 
     assert.equal(config.senderNumBuckets, 4)
 })
 
-async function pairingDeviceProps(
-    options: Pick<WaClientOptions, 'requireFullSync' | 'history'>
-): Promise<proto.IDeviceProps> {
+async function loadTestAuthClient(
+    options: Pick<WaClientOptions, 'requireFullSync' | 'history' | 'noisePq'>,
+    credentials?: WaAuthCredentials
+) {
+    const authStore = new WaAuthMemoryStore()
+    if (credentials) {
+        await authStore.save(credentials)
+    }
     const sessionStore = {
-        auth: new WaAuthMemoryStore(),
+        auth: authStore,
         signal: new WaSignalMemoryStore(),
         preKey: new WaPreKeyMemoryStore(),
         senderKey: {} as never,
@@ -859,6 +867,13 @@ async function pairingDeviceProps(
     }
     const { authClient } = buildWaClientDependencies({ base, runtime })
     await authClient.loadOrCreateCredentials()
+    return authClient
+}
+
+async function pairingDeviceProps(
+    options: Pick<WaClientOptions, 'requireFullSync' | 'history'>
+): Promise<proto.IDeviceProps> {
+    const authClient = await loadTestAuthClient(options)
     const config = await authClient.buildCommsConfig({ url: 'wss://web.whatsapp.com/ws/chat' })
     const registration = config.noise.registrationPayloadConfig
     assert.ok(registration)
@@ -888,6 +903,67 @@ test('history.requireFullSync overrides the top-level requireFullSync in both di
 test('pairing falls back to the top-level requireFullSync when history sets none', async () => {
     const deviceProps = await pairingDeviceProps({ requireFullSync: true, history: {} })
     assert.equal(deviceProps.requireFullSync, true)
+})
+
+function registeredCredentials(mobile: boolean): WaAuthCredentials {
+    return {
+        noiseKeyPair: {
+            pubKey: new Uint8Array(32).fill(1),
+            privKey: new Uint8Array(32).fill(2)
+        },
+        registrationInfo: {
+            registrationId: 10,
+            identityKeyPair: {
+                pubKey: new Uint8Array(33).fill(3),
+                privKey: new Uint8Array(32).fill(4)
+            }
+        },
+        signedPreKey: {
+            keyId: 5,
+            keyPair: {
+                pubKey: new Uint8Array(33).fill(6),
+                privKey: new Uint8Array(32).fill(7)
+            },
+            signature: new Uint8Array(64).fill(8),
+            uploaded: false
+        },
+        advSecretKey: new Uint8Array(32).fill(9),
+        meJid: '5511999999999:2@s.whatsapp.net',
+        serverHasPreKeys: false,
+        serverStaticKey: new Uint8Array(32).fill(10),
+        serverStaticPqKey: new Uint8Array(800).fill(11),
+        ...(mobile
+            ? {
+                  deviceInfo: {
+                      manufacturer: 'Google',
+                      device: 'panther',
+                      osVersion: '14',
+                      osBuildNumber: 'AP3A',
+                      appVersion: '2.26.15.11'
+                  }
+              }
+            : {})
+    }
+}
+
+test('noisePq reaches the noise config of a mobile primary and of a companion', async () => {
+    const socket = { url: 'wss://web.whatsapp.com/ws/chat' }
+
+    const mobile = await loadTestAuthClient({ noisePq: 'enforce' }, registeredCredentials(true))
+    const mobileNoise = (await mobile.buildCommsConfig(socket)).noise
+    assert.equal(mobileNoise.pqMode, 'enforce')
+    assert.deepEqual(mobileNoise.serverStaticPqKey, new Uint8Array(800).fill(11))
+
+    const mobileOff = await loadTestAuthClient({}, registeredCredentials(true))
+    assert.equal((await mobileOff.buildCommsConfig(socket)).noise.pqMode, undefined)
+
+    const companion = await loadTestAuthClient({ noisePq: 'enable' }, registeredCredentials(false))
+    const companionNoise = (await companion.buildCommsConfig(socket)).noise
+    assert.equal(companionNoise.pqMode, 'enable')
+    assert.deepEqual(companionNoise.serverStaticPqKey, new Uint8Array(800).fill(11))
+
+    const companionOff = await loadTestAuthClient({}, registeredCredentials(false))
+    assert.equal((await companionOff.buildCommsConfig(socket)).noise.pqMode, undefined)
 })
 
 test('default option resolution: autoDecrypt on, history on, markOnlineOnConnect off', () => {
@@ -925,146 +1001,167 @@ function getCoordinatorGetterMethod(name: 'chat' | 'group' | 'privacy') {
     return descriptor.get as (this: unknown) => unknown
 }
 
-function createClearStoredStateHarness(logoutStoreClear?: {
-    readonly auth?: boolean
-    readonly signal?: boolean
-    readonly senderKey?: boolean
-    readonly appState?: boolean
-    readonly retry?: boolean
-    readonly groupMetadata?: boolean
-    readonly deviceList?: boolean
-    readonly messages?: boolean
-    readonly threads?: boolean
-    readonly contacts?: boolean
-    readonly privacyToken?: boolean
-}) {
-    const cleared: string[] = []
-    const fakeClient = {
-        options: {
-            logoutStoreClear
-        },
-        pauseIncomingEventsAndWaitDrain: async () => undefined,
-        writeBehind: {
-            destroy: async () => ({ remaining: 0 })
-        },
-        logger: createNoopLogger(),
-        deps: {
-            receiptQueue: {
-                take: () => []
-            },
-            authClient: {
-                clearStoredCredentials: async () => {
-                    cleared.push('auth')
-                }
-            }
-        },
-        stores: {
-            appState: {
-                clear: async () => {
-                    cleared.push('appState')
-                }
-            },
-            contacts: {
-                clear: async () => {
-                    cleared.push('contacts')
-                }
-            },
-            messages: {
-                clear: async () => {
-                    cleared.push('messages')
-                }
-            },
-            groupMetadata: {
-                clear: async () => {
-                    cleared.push('groupMetadata')
-                }
-            },
-            deviceList: {
-                clear: async () => {
-                    cleared.push('deviceList')
-                }
-            },
-            retry: {
-                clear: async () => {
-                    cleared.push('retry')
-                }
-            },
-            signal: {
-                clear: async () => {
-                    cleared.push('signal')
-                }
-            },
-            preKey: {
-                clear: async () => {
-                    cleared.push('preKey')
-                }
-            },
-            session: {
-                clear: async () => {
-                    cleared.push('session')
-                }
-            },
-            identity: {
-                clear: async () => {
-                    cleared.push('identity')
-                }
-            },
-            senderKey: {
-                clear: async () => {
-                    cleared.push('senderKey')
-                }
-            },
-            threads: {
-                clear: async () => {
-                    cleared.push('threads')
-                }
-            },
-            privacyToken: {
-                clear: async () => {
-                    cleared.push('privacyToken')
-                }
-            },
-            messageSecret: {
-                clear: async () => {
-                    cleared.push('messageSecret')
-                }
-            }
-        }
-    }
-    return { fakeClient, cleared }
+// Every member of the session bundle that exposes `clear()`; a new domain shows up here by itself.
+type StoreDomain = {
+    [K in keyof WaStoreSession]: WaStoreSession[K] extends { clear(): Promise<void> } ? K : never
+}[keyof WaStoreSession]
+
+// A new domain without an entry here fails to compile. `mailbox` domains are kept on logout unless
+// their `logoutStoreClear` toggle is on; every other domain must be wiped.
+const CLEAR_DECISIONS: Record<StoreDomain, 'cleared' | 'mailbox'> = {
+    auth: 'cleared',
+    signal: 'cleared',
+    preKey: 'cleared',
+    session: 'cleared',
+    identity: 'cleared',
+    senderKey: 'cleared',
+    appState: 'cleared',
+    retry: 'cleared',
+    groupMetadata: 'cleared',
+    chatMetadata: 'cleared',
+    deviceList: 'cleared',
+    messageSecret: 'cleared',
+    privacyToken: 'cleared',
+    messages: 'mailbox',
+    threads: 'mailbox',
+    contacts: 'mailbox'
 }
 
-test('clearStoredState clears non-mailbox domains by default and preserves mailbox archive', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness()
-    await getClearStoredStateMethod().call(fakeClient)
+// A domain without a `logoutStoreClear` toggle fails to compile here.
+const toToggle = (domain: StoreDomain): keyof WaLogoutStoreClearOptions => domain
 
-    assert.deepEqual(cleared, [
-        'auth',
-        'appState',
-        'messageSecret',
-        'groupMetadata',
-        'deviceList',
-        'retry',
-        'signal',
-        'preKey',
-        'session',
-        'identity',
-        'senderKey',
-        'privacyToken'
-    ])
+function mailboxToggles(): WaLogoutStoreClearOptions {
+    const toggles: Record<string, boolean> = {}
+    for (const [domain, decision] of Object.entries(CLEAR_DECISIONS)) {
+        if (decision === 'mailbox') toggles[toToggle(domain as StoreDomain)] = true
+    }
+    return toggles
+}
+
+function listStoreDomains(session: WaStoreSession): StoreDomain[] {
+    const members = session as unknown as Record<string, { clear?: unknown } | undefined>
+    return Object.keys(members).filter(
+        (key) => typeof members[key]?.clear === 'function'
+    ) as StoreDomain[]
+}
+
+function assertEveryDomainHasADecision(domains: readonly StoreDomain[]): void {
+    const decided = Object.keys(CLEAR_DECISIONS)
+    const undecided = domains.filter((domain) => !decided.includes(domain))
+    assert.deepEqual(
+        undecided,
+        [],
+        `store domains with no entry in CLEAR_DECISIONS: ${undecided.join(', ')}`
+    )
+    const gone = decided.filter((domain) => !domains.includes(domain as StoreDomain))
+    assert.deepEqual(gone, [], `CLEAR_DECISIONS lists domains the store lacks: ${gone.join(', ')}`)
+}
+
+/** Runs the real `clearStoredState` against a real memory session and reports what it cleared. */
+async function runClearStoredState(
+    t: TestContext,
+    logoutStoreClear?: WaLogoutStoreClearOptions
+): Promise<{
+    readonly domains: StoreDomain[]
+    readonly cleared: Set<string>
+    /** Calls to the auth client's `clearStoredCredentials`, the way credentials must be wiped. */
+    readonly credentialsClears: number
+    /** Calls to the auth store's own `clear()`, whoever made them. */
+    readonly authStoreClears: number
+}> {
+    const store = createStore({})
+    t.after(() => store.destroy())
+    const session = store.session('clear-stored-state')
+    const domains = listStoreDomains(session)
+    const cleared = new Set<string>()
+    let authStoreClears = 0
+    let credentialsClears = 0
+    for (const domain of domains) {
+        t.mock.method(session[domain] as { clear(): Promise<void> }, 'clear', async () => {
+            cleared.add(domain)
+            if (domain === 'auth') authStoreClears += 1
+        })
+    }
+    const fakeClient = {
+        options: { logoutStoreClear },
+        pauseIncomingEventsAndWaitDrain: async () => undefined,
+        writeBehind: { destroy: async () => ({ remaining: 0 }) },
+        logger: createNoopLogger(),
+        deps: {
+            receiptQueue: { take: () => [] },
+            // the real client also drops the credentials it holds in memory, then clears the store
+            authClient: {
+                clearStoredCredentials: async () => {
+                    credentialsClears += 1
+                    await session.auth.clear()
+                }
+            }
+        },
+        stores: session
+    }
+    await getClearStoredStateMethod().call(fakeClient)
+    return { domains, cleared, credentialsClears, authStoreClears }
+}
+
+/** A direct `stores.auth.clear()` would leave the credentials and auth state in memory. */
+function assertCredentialsWipedThroughTheAuthClient(
+    run: { readonly credentialsClears: number; readonly authStoreClears: number },
+    expectedCalls: 0 | 1
+): void {
+    assert.equal(run.credentialsClears, expectedCalls, 'calls to clearStoredCredentials')
+    assert.equal(
+        run.authStoreClears,
+        run.credentialsClears,
+        'stores.auth.clear() ran outside AuthClient.clearStoredCredentials'
+    )
+}
+
+test('clearStoredState clears every store domain except the mailbox archive by default', async (t) => {
+    const run = await runClearStoredState(t)
+    const { domains, cleared } = run
+
+    assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
+    for (const domain of domains) {
+        const expected = CLEAR_DECISIONS[domain] === 'cleared'
+        assert.equal(
+            cleared.has(domain),
+            expected,
+            expected
+                ? `${domain} was not cleared by clearStoredState`
+                : `${domain} is mailbox and must be preserved by default`
+        )
+    }
 })
 
-test('clearStoredState wipes mailbox when explicitly opted in', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness({
-        messages: true,
-        threads: true,
-        contacts: true
-    })
-    await getClearStoredStateMethod().call(fakeClient)
+test('clearStoredState clears every store domain once the mailbox toggles are on', async (t) => {
+    const run = await runClearStoredState(t, mailboxToggles())
+    const { domains, cleared } = run
 
-    assert.ok(cleared.includes('messages'))
-    assert.ok(cleared.includes('threads'))
-    assert.ok(cleared.includes('contacts'))
+    assertEveryDomainHasADecision(domains)
+    assertCredentialsWipedThroughTheAuthClient(run, 1)
+    const missed = domains.filter((domain) => !cleared.has(domain))
+    assert.deepEqual(missed, [], `clearStoredState did not clear: ${missed.join(', ')}`)
+})
+
+test('clearStoredState skips exactly the domain whose logoutStoreClear toggle is false', async (t) => {
+    for (const skipped of Object.keys(CLEAR_DECISIONS) as StoreDomain[]) {
+        const run = await runClearStoredState(t, {
+            ...mailboxToggles(),
+            [toToggle(skipped)]: false
+        })
+        const { domains, cleared } = run
+
+        assertEveryDomainHasADecision(domains)
+        assertCredentialsWipedThroughTheAuthClient(run, skipped === 'auth' ? 0 : 1)
+        assert.equal(
+            cleared.has(skipped),
+            false,
+            `${skipped} was cleared although logoutStoreClear.${skipped} is false`
+        )
+        const missed = domains.filter((domain) => domain !== skipped && !cleared.has(domain))
+        assert.deepEqual(missed, [], `opting out of ${skipped} also skipped: ${missed.join(', ')}`)
+    }
 })
 
 test('WaClient exposes chat/group/privacy coordinator getters', () => {
@@ -1082,27 +1179,6 @@ test('WaClient exposes chat/group/privacy coordinator getters', () => {
     assert.equal(getCoordinatorGetterMethod('chat').call(fakeClient), chatCoordinator)
     assert.equal(getCoordinatorGetterMethod('group').call(fakeClient), groupCoordinator)
     assert.equal(getCoordinatorGetterMethod('privacy').call(fakeClient), privacyCoordinator)
-})
-
-test('clearStoredState respects logoutStoreClear domain toggles', async () => {
-    const { fakeClient, cleared } = createClearStoredStateHarness({
-        auth: false,
-        appState: false,
-        retry: false,
-        privacyToken: false
-    })
-    await getClearStoredStateMethod().call(fakeClient)
-
-    assert.deepEqual(cleared, [
-        'messageSecret',
-        'groupMetadata',
-        'deviceList',
-        'signal',
-        'preKey',
-        'session',
-        'identity',
-        'senderKey'
-    ])
 })
 
 test('uploadNewsletterMedia builds plaintext URL and parses response', async () => {
@@ -1389,6 +1465,112 @@ test('history.sink is skipped when history.enabled is false, and the primary is 
 
     assert.equal(calls, 0)
     assert.deepEqual(result.timeline, ['receipt'])
+})
+
+interface ConnectFake {
+    connectPromise: Promise<void> | null
+    disconnects: number
+    readonly events: string[]
+    readonly [key: string]: unknown
+}
+
+function createConnectFake(input: {
+    readonly recoverBeforeOpen: () => Promise<void> | null
+    readonly registered?: boolean
+}): ConnectFake {
+    const events: string[] = []
+    const prototype = WaClient.prototype as unknown as Record<string, unknown>
+    return {
+        connectPromise: null,
+        disconnects: 0,
+        events,
+        disposePlugins: () => undefined,
+        writeBehind: { restart: () => undefined },
+        acceptingIncomingEvents: false,
+        logger: createNoopLogger(),
+        handleIncomingFrame: () => Promise.resolve(),
+        emit: (name: string, payload: { status: string }) =>
+            events.push(`${name}:${payload.status}`),
+        emitConnected: prototype.emitConnected,
+        deps: {
+            connectionManager: {
+                connect: () => {
+                    events.push('socket')
+                    return Promise.resolve()
+                },
+                disconnect: () => {
+                    events.push('socket closed')
+                    return Promise.resolve()
+                }
+            },
+            authClient: {
+                getCurrentCredentials: () => (input.registered === false ? null : { meJid: 'me' })
+            },
+            mobileCoordinator: { recoverBeforeOpen: input.recoverBeforeOpen }
+        }
+    }
+}
+
+function runConnect(fake: ConnectFake): Promise<void> {
+    const connect = (WaClient.prototype as unknown as { connect: (this: unknown) => Promise<void> })
+        .connect
+    return connect.call(fake)
+}
+
+test('connect opens the client at once when nothing needs recovering', async () => {
+    const fake = createConnectFake({ recoverBeforeOpen: () => null })
+
+    await runConnect(fake)
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect waits for the recovery and opens only after it', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(fake.events, ['socket'])
+    finish()
+    await connecting
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect closes the socket and fails when the recovery fails, without opening', async () => {
+    const fake = createConnectFake({
+        recoverBeforeOpen: () => Promise.reject(new Error('identity diverged'))
+    })
+
+    await assert.rejects(() => runConnect(fake), /identity diverged/)
+
+    assert.deepEqual(fake.events, ['socket', 'socket closed'])
+    assert.equal(fake.connectPromise, null)
+})
+
+test('connect does not open a client that was disconnected while its recovery ran', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    const rejected = assert.rejects(connecting, /superseded by disconnect/)
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.disconnects += 1
+    finish()
+    await rejected
+
+    assert.deepEqual(fake.events, ['socket'])
 })
 
 test('buildNewsletterMessageContent rejects unschedule content', async () => {

@@ -324,7 +324,7 @@ camera.stop()
 video.close()
 ```
 
-With remote media, `loadAudio`, `setExternalAudioMode` and `feedLiveAudio` throw, `sendReaction` returns `false`, `feedLiveVideo` returns `0`, and the `voip_call_inbound_*` events never fire: audio, video and reactions live on the media host.
+With remote media, `loadAudio`, `setExternalAudioMode` and `feedLiveAudio` throw, `sendReaction` and `requestVideoKeyFrame` return `false`, `feedLiveVideo` returns `0`, and the `voip_call_inbound_*` events never fire: audio, video, reactions and key frame requests live on the media host, where `receiver.plane.requestVideoKeyFrame()` asks for one.
 
 ## Events
 
@@ -477,6 +477,7 @@ not been confirmed against a two-sided wire capture yet.
 | `setHandRaised(callId, raised)`                              | Raise/lower the local hand and announce it to the peer                     |
 | `setScreenShare(callId, sharing)`                            | Start/stop sharing the screen on the call's video stream and tell the peer |
 | `requestVideoUpgrade(callId)`                                | Ask to turn an audio call into a video call; resolves with the outcome     |
+| `requestVideoKeyFrame(callId, ssrc?)`                        | Ask the peer for a key frame, of one stream or all; `true` if any one left |
 | `setVideoEnabled(callId, enabled)`                           | Turn our camera on or off on a group call                                  |
 | `setVideoSubscriptions(callId, subscriptions \| null)`       | Pick whose video a group call asks for; not sent to the relay yet          |
 | `acceptVideoUpgrade(callId)` / `rejectVideoUpgrade(callId)`  | Answer an upgrade the peer asked for                                       |

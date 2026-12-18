@@ -2,8 +2,18 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createNoopLogger } from '@infra/log/types'
+import {
+    generatePreKeyPair,
+    generateRegistrationInfo,
+    generateSignedPreKey
+} from '@signal/registration/keygen'
 import { createSignalSessionResolver } from '@signal/session/resolver'
-import type { SignalPreKeyBundle } from '@signal/types'
+import { SignalProtocol } from '@signal/session/SignalProtocol'
+import type { SignalAddress, SignalPreKeyBundle } from '@signal/types'
+import { WaIdentityMemoryStore } from '@store/memory/identity.store'
+import { WaPreKeyMemoryStore } from '@store/memory/pre-key.store'
+import { WaSessionMemoryStore } from '@store/memory/session.store'
+import { WaSignalMemoryStore } from '@store/memory/signal.store'
 import { delay } from '@util/async'
 
 async function flushMicrotasks(turns = 3): Promise<void> {
@@ -426,4 +436,110 @@ test('signal session resolver degrades per-target when the local identity load f
 
     const resolved = await resolver.ensureSessionsBatch([jid])
     assert.equal(resolved.length, 0)
+})
+
+const HOSTED_PN_DEVICE = '5511000000000:99@hosted'
+const HOSTED_LID_DEVICE = '111122223333444:99@hosted.lid'
+const HOSTED_LID_ADDRESS: SignalAddress = {
+    user: '111122223333444',
+    server: 'hosted.lid',
+    device: 99
+}
+const HOSTED_PN_ADDRESS: SignalAddress = { user: '5511000000000', server: 'hosted', device: 99 }
+const PEER_DEVICE = '5511999999999:2@s.whatsapp.net'
+
+async function buildSessionKeyHarness(toSessionJid?: (jid: string) => string) {
+    const sessionStore = new WaSessionMemoryStore()
+    const signalStore = new WaSignalMemoryStore()
+    await signalStore.setRegistrationInfo(await generateRegistrationInfo())
+    const peer = await generateRegistrationInfo()
+    const signed = await generateSignedPreKey(1, peer.identityKeyPair.privKey)
+    const oneTime = await generatePreKeyPair(9)
+    const fetched: string[] = []
+    const logger = createNoopLogger()
+    const stores = {
+        signal: signalStore,
+        preKey: new WaPreKeyMemoryStore(),
+        session: sessionStore,
+        identity: new WaIdentityMemoryStore()
+    }
+    const resolver = createSignalSessionResolver({
+        signalProtocol: new SignalProtocol(stores, logger),
+        sessionStore,
+        identityStore: stores.identity,
+        signalIdentitySync: { syncIdentityKeys: async () => undefined } as never,
+        signalSessionSync: {
+            fetchKeyBundles: async (targets: readonly { readonly jid: string }[]) => {
+                fetched.push(...targets.map((target) => target.jid))
+                return targets.map((target) => ({
+                    jid: target.jid,
+                    bundle: {
+                        regId: peer.registrationId,
+                        identity: peer.identityKeyPair.pubKey,
+                        signedKey: {
+                            id: signed.keyId,
+                            publicKey: signed.keyPair.pubKey,
+                            signature: signed.signature
+                        },
+                        oneTimeKey: { id: oneTime.keyId, publicKey: oneTime.keyPair.pubKey }
+                    }
+                }))
+            }
+        } as never,
+        logger,
+        toSessionJid
+    })
+    return { resolver, sessionStore, fetched }
+}
+
+const hostedToLid = (jid: string): string =>
+    jid === HOSTED_PN_DEVICE || jid === HOSTED_LID_DEVICE ? HOSTED_LID_DEVICE : jid
+
+test('signal session resolver keys a session by its session jid but fetches the jid it was given', async () => {
+    const { resolver, sessionStore, fetched } = await buildSessionKeyHarness(hostedToLid)
+
+    const resolved = await resolver.ensureSessionsBatch([PEER_DEVICE, HOSTED_PN_DEVICE])
+
+    assert.deepEqual(fetched, [PEER_DEVICE, HOSTED_PN_DEVICE])
+    assert.deepEqual(
+        resolved.map((target) => [target.jid, target.address]),
+        [
+            [PEER_DEVICE, { user: '5511999999999', server: 's.whatsapp.net', device: 2 }],
+            [HOSTED_PN_DEVICE, HOSTED_LID_ADDRESS]
+        ]
+    )
+    assert.equal(await sessionStore.hasSession(HOSTED_LID_ADDRESS), true)
+    assert.equal(await sessionStore.hasSession(HOSTED_PN_ADDRESS), false)
+
+    const again = await resolver.ensureSessionsBatch([HOSTED_LID_DEVICE])
+    assert.deepEqual(fetched, [PEER_DEVICE, HOSTED_PN_DEVICE], 'the session is reused, not fetched')
+    assert.deepEqual(
+        again.map((target) => target.address),
+        [HOSTED_LID_ADDRESS]
+    )
+})
+
+test('signal session resolver resolves two spellings of one session once', async () => {
+    const { resolver, fetched } = await buildSessionKeyHarness(hostedToLid)
+
+    const resolved = await resolver.ensureSessionsBatch([HOSTED_PN_DEVICE, HOSTED_LID_DEVICE])
+
+    assert.deepEqual(fetched, [HOSTED_PN_DEVICE])
+    assert.deepEqual(
+        resolved.map((target) => target.jid),
+        [HOSTED_PN_DEVICE]
+    )
+})
+
+test('signal session resolver without a session jid mapping keys each spelling as it is', async () => {
+    const { resolver, sessionStore } = await buildSessionKeyHarness()
+
+    const resolved = await resolver.ensureSessionsBatch([HOSTED_PN_DEVICE])
+
+    assert.deepEqual(
+        resolved.map((target) => target.address),
+        [HOSTED_PN_ADDRESS]
+    )
+    assert.equal(await sessionStore.hasSession(HOSTED_PN_ADDRESS), true)
+    assert.equal(await sessionStore.hasSession(HOSTED_LID_ADDRESS), false)
 })

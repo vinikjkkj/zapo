@@ -73,6 +73,13 @@ export interface WaCommsState {
     readonly reconnectAttempts: number
 }
 
+/**
+ * Post-Quantum Noise policy. `enable` runs classic Noise after a failed post-quantum handshake until
+ * a connection succeeds, then tries post-quantum again; `enforce` never runs classic Noise and fails
+ * when ML-KEM-512 is unavailable (Node >= 24.7).
+ */
+export type WaNoisePqMode = 'enable' | 'enforce'
+
 export interface WaNoiseConfig {
     readonly clientStaticKeyPair: SignalKeyPair
     readonly isRegistered: boolean
@@ -81,6 +88,10 @@ export interface WaNoiseConfig {
     readonly loginPayloadConfig?: WaLoginPayloadConfig
     readonly registrationPayloadConfig?: WaRegistrationPayloadConfig
     readonly serverStaticKey?: Uint8Array
+    /** Post-Quantum Noise (`XXkem-FS` / `IKkem-FS` / `XXkem-FSfallback`) policy. Absent means classic Noise. */
+    readonly pqMode?: WaNoisePqMode
+    /** Server's static ML-KEM-512 public key (800 bytes) from the `success` node; only used for `IKkem-FS` resume. */
+    readonly serverStaticPqKey?: Uint8Array
     readonly routingInfo?: Uint8Array
     readonly protocolHeader?: Uint8Array
     readonly verifyCertificateChain?: boolean

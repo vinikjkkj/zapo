@@ -48,6 +48,7 @@ export interface DecryptOutcome {
         readonly newIdentity: Uint8Array | null
         readonly baseSession: SignalSessionRecord
         readonly usedPreKey: number | null
+        readonly usedKyberPreKeyId?: number | null
     } | null
 }
 
@@ -160,6 +161,11 @@ function deriveMsgKeyFromChainKey(
     }
 }
 
+/**
+ * Encrypts one message on `session`. The version byte and the Kyber fields of a
+ * pending pre-key message follow the session, which fixed its key derivation at
+ * creation, never the current 1:1 policy.
+ */
 export function encryptMsg(
     session: SignalSessionRecord,
     plaintext: Uint8Array
@@ -176,9 +182,10 @@ export function encryptMsg(
         previousCounter: session.prevSendChainHighestIndex,
         ciphertext
     }).finish()
+    const version = session.version ?? SIGNAL_VERSION
     const versionedLength = 1 + signalPayload.length
     const signalMessage = new Uint8Array(versionedLength + SIGNAL_MAC_SIZE)
-    signalMessage[0] = ((SIGNAL_VERSION << 4) | SIGNAL_VERSION) & 0xff
+    signalMessage[0] = ((version << 4) | version) & 0xff
     signalMessage.set(signalPayload, 1)
     const mac = hmacSha256Sign(messageKey.macKey, [
         session.local.pubKey,
@@ -196,10 +203,16 @@ export function encryptMsg(
             signedPreKeyId: session.initialExchangeInfo.remoteSignedId,
             baseKey: session.initialExchangeInfo.localOneTimePubKey,
             identityKey: session.local.pubKey,
-            message: signalMessage
+            message: signalMessage,
+            ...(typeof session.initialExchangeInfo.kyberPreKeyId === 'number'
+                ? {
+                      kyberPreKeyId: session.initialExchangeInfo.kyberPreKeyId,
+                      kyberCiphertext: session.initialExchangeInfo.kemCiphertext ?? undefined
+                  }
+                : {})
         }).finish()
         type = 'pkmsg'
-        output = prependVersion(preKeyPayload, SIGNAL_VERSION)
+        output = prependVersion(preKeyPayload, version)
     }
 
     const updated = {
