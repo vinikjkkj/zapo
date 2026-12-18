@@ -1,4 +1,4 @@
-import mysql, { type Pool, type PoolOptions } from 'mysql2/promise'
+import mysql, { type Pool, type PoolConnection, type PoolOptions } from 'mysql2/promise'
 
 import { assertSafeTablePrefix, queryRows } from './helpers'
 import type { WaMysqlMigrationDomain } from './types'
@@ -7,6 +7,7 @@ interface Migration {
     readonly name: string
     readonly domain: WaMysqlMigrationDomain
     readonly sql: string
+    readonly addsColumn?: { readonly table: string; readonly column: string }
 }
 
 const MIGRATIONS: readonly Migration[] = [
@@ -429,6 +430,15 @@ const MIGRATIONS: readonly Migration[] = [
             ALTER TABLE \`__PREFIX__auth_credentials\`
                 ADD COLUMN server_static_pq_key LONGBLOB
         `
+    },
+    {
+        name: '0024_auth_credentials_adv_account_type',
+        domain: 'auth',
+        addsColumn: { table: 'auth_credentials', column: 'adv_account_type' },
+        sql: `
+            ALTER TABLE \`__PREFIX__auth_credentials\`
+                ADD COLUMN adv_account_type BIGINT
+        `
     }
 ]
 
@@ -455,18 +465,79 @@ export function createMysqlPool(options: PoolOptions): Pool {
     })
 }
 
+async function hasColumn(conn: PoolConnection, table: string, column: string): Promise<boolean> {
+    const rows = queryRows(
+        await conn.execute(
+            `SELECT 1 FROM information_schema.columns
+             WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?
+             LIMIT 1`,
+            [table, column]
+        )
+    )
+    return rows.length > 0
+}
+
+const MIGRATION_LOCK_TIMEOUT_SECONDS = 60
+const MIGRATION_LOCK_NAME_SQL = `CONCAT('zapo_migrations:', MD5(CONCAT(COALESCE(DATABASE(), ''), ':', ?)))`
+
+async function acquireMigrationLock(conn: PoolConnection, tablePrefix: string): Promise<void> {
+    const rows = queryRows(
+        await conn.execute(`SELECT GET_LOCK(${MIGRATION_LOCK_NAME_SQL}, ?) AS acquired`, [
+            tablePrefix,
+            MIGRATION_LOCK_TIMEOUT_SECONDS
+        ])
+    )
+    if (Number(rows[0]?.acquired) !== 1) {
+        throw new Error('timed out waiting for another process to finish the mysql migrations')
+    }
+}
+
+/** Resolves `false` when the lock could not be released and the connection must be dropped. */
+async function releaseMigrationLock(conn: PoolConnection, tablePrefix: string): Promise<boolean> {
+    try {
+        await conn.execute(`SELECT RELEASE_LOCK(${MIGRATION_LOCK_NAME_SQL})`, [tablePrefix])
+        return true
+    } catch {
+        return false
+    }
+}
+
+/**
+ * Applies the pending migrations under a server-side lock, so two processes starting together
+ * run them one after the other instead of both issuing the same `ALTER TABLE`.
+ */
 export async function ensureMysqlMigrations(
     pool: Pool,
     domains: readonly WaMysqlMigrationDomain[],
     tablePrefix = ''
 ): Promise<void> {
     assertSafeTablePrefix(tablePrefix)
-    const t = (name: string) => `${tablePrefix}${name}`
     const domainSet = new Set(domains)
     const pending = MIGRATIONS.filter((m) => domainSet.has(m.domain))
     if (pending.length === 0) return
 
-    await pool.execute(`
+    const conn = await pool.getConnection()
+    let reusable = true
+    try {
+        await acquireMigrationLock(conn, tablePrefix)
+        try {
+            await applyMigrations(conn, pending, tablePrefix)
+        } finally {
+            reusable = await releaseMigrationLock(conn, tablePrefix)
+        }
+    } finally {
+        if (reusable) conn.release()
+        else conn.destroy()
+    }
+}
+
+async function applyMigrations(
+    conn: PoolConnection,
+    pending: readonly Migration[],
+    tablePrefix: string
+): Promise<void> {
+    const t = (name: string) => `${tablePrefix}${name}`
+    await conn.execute(`
         CREATE TABLE IF NOT EXISTS \`${t('_migrations')}\` (
             name VARCHAR(255) PRIMARY KEY,
             applied_at BIGINT NOT NULL
@@ -474,7 +545,7 @@ export async function ensureMysqlMigrations(
     `)
 
     const applied = new Set(
-        queryRows(await pool.execute(`SELECT name FROM \`${t('_migrations')}\``)).map(
+        queryRows(await conn.execute(`SELECT name FROM \`${t('_migrations')}\``)).map(
             (r) => r.name as string
         )
     )
@@ -482,7 +553,6 @@ export async function ensureMysqlMigrations(
     for (const migration of pending) {
         if (applied.has(migration.name)) continue
 
-        const conn = await pool.getConnection()
         try {
             await conn.beginTransaction()
             const sql = migration.sql.replace(/__PREFIX__/g, tablePrefix)
@@ -490,8 +560,13 @@ export async function ensureMysqlMigrations(
                 .split(';')
                 .map((s) => s.trim())
                 .filter(Boolean)
-            for (const stmt of statements) {
-                await conn.execute(stmt)
+            const columnPresent =
+                migration.addsColumn !== undefined &&
+                (await hasColumn(conn, t(migration.addsColumn.table), migration.addsColumn.column))
+            if (!columnPresent) {
+                for (const stmt of statements) {
+                    await conn.execute(stmt)
+                }
             }
             await conn.execute(
                 `INSERT IGNORE INTO \`${t('_migrations')}\` (name, applied_at) VALUES (?, ?)`,
@@ -501,8 +576,6 @@ export async function ensureMysqlMigrations(
         } catch (err) {
             await conn.rollback()
             throw err
-        } finally {
-            conn.release()
         }
     }
 }

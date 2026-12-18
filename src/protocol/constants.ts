@@ -8,6 +8,17 @@ export { resolveWaDeviceIdentity } from '@protocol/device-identity'
 export type { WaDeviceIdentity, WaDeviceIdentityOptions } from '@protocol/device-identity'
 export { WA_SIGNALING, WA_PAIRING_KDF_INFO } from '@protocol/auth'
 export {
+    WA_COEX_GRAPH,
+    WA_COEX_GRAPH_DOC_IDS,
+    WA_COEX_ONBOARDING_SURFACES,
+    WA_COEX_PAIRING_PLATFORM,
+    WA_COEX_PAIRING_STATUS,
+    WA_COEX_QR_PREFIX,
+    WA_COEX_SMB_IQ,
+    WA_COEX_SMB_NODE_TAGS,
+    WA_COEX_SMB_RECOVERY_NONCE_USE_CASE
+} from '@protocol/coex-graph'
+export {
     WA_CONNECTION_REASONS,
     WA_DISCONNECT_REASONS,
     WA_FAILURE_REASONS,
@@ -68,10 +79,20 @@ export {
 export {
     WA_BUSINESS_NOTIFICATION_TAGS,
     WA_GROUP_NOTIFICATION_TAGS,
+    WA_HOSTED_NOTIFICATION_TAGS,
     WA_NEWSLETTER_NOTIFICATION_TAGS,
     WA_NOTIFICATION_TYPES,
     WA_REGISTRATION_NOTIFICATION_TAGS
 } from '@protocol/notification'
+export {
+    WA_COEX_ENTRYPOINTS,
+    WA_COEX_HISTORY_DEFAULTS,
+    WA_COEX_ONBOARDING_SURFACE_ENTRYPOINT,
+    WA_COEX_PRODUCT_ENTRYPOINT,
+    WA_COEX_PRODUCT_ENTRYPOINT_IDS,
+    WA_COEX_PRODUCT_SURFACES
+} from '@protocol/coex'
+export type { WaCoexEntrypoint, WaCoexProductSurface } from '@protocol/coex'
 export { WA_BUSINESS_HOURS_DAYS, WA_BUSINESS_HOURS_MODES } from '@protocol/business'
 export type { WaBusinessHoursDay, WaBusinessHoursMode } from '@protocol/business'
 export {

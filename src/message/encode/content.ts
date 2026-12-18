@@ -207,6 +207,19 @@ export function supportsViewOnce(message: Proto.IMessage): boolean {
     return VIEW_ONCE_MEDIA_FIELDS.some((field) => message[field])
 }
 
+/** `true` when a view-once marker sits on any envelope layer or on the media inside it. */
+export function isViewOnceMessage(message: Proto.IMessage): boolean {
+    for (let layer: Proto.IMessage | null = message; layer; layer = unwrapMessageOnce(layer)) {
+        if (layer.viewOnceMessage || layer.viewOnceMessageV2 || layer.viewOnceMessageV2Extension) {
+            return true
+        }
+        for (const field of VIEW_ONCE_MEDIA_FIELDS) {
+            if (layer[field]?.viewOnce === true) return true
+        }
+    }
+    return false
+}
+
 export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {
     if (message.viewOnceMessage || message.viewOnceMessageV2) {
         return message
@@ -249,6 +262,11 @@ export function unwrapMessage(message: Proto.IMessage): Proto.IMessage {
         if (inner === null) return msg
         msg = inner
     }
+}
+
+/** `true` when the message, however wrapped, is a live-location share. */
+export function isLiveLocationMessage(message: Proto.IMessage): boolean {
+    return !!unwrapMessage(message).liveLocationMessage
 }
 
 export function resolveMessageTypeAttr(message: Proto.IMessage): string {

@@ -1,7 +1,9 @@
 import { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
 import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/types'
+import { isHostedAdvAccount } from '@auth/account-type'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
+import { WaMetaGraphClient } from '@client/coex/graph-client'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { WaAbPropsCoordinator } from '@client/coordinators/WaAbPropsCoordinator'
@@ -15,6 +17,7 @@ import {
     createBusinessCoordinator,
     type WaBusinessCoordinator
 } from '@client/coordinators/WaBusinessCoordinator'
+import { WaCoexGraphCoordinator } from '@client/coordinators/WaCoexGraphCoordinator'
 import {
     createEmailCoordinator,
     type WaEmailCoordinator
@@ -64,6 +67,7 @@ import { handleDirtyBits, parseDirtyBits } from '@client/events/dirty'
 import { parseIdentityChangeNotification } from '@client/events/identity'
 import { parsePrivacyTokenNotification } from '@client/events/privacy-token'
 import { parseOwnUsernameNotification } from '@client/events/username'
+import { createStoreCoexHistorySource } from '@client/messaging/coex-history'
 import { createDeviceFanoutResolver } from '@client/messaging/fanout'
 import { createGroupMetadataCache } from '@client/messaging/group-metadata'
 import { createAppStateSyncKeyProtocol } from '@client/messaging/key-protocol'
@@ -71,6 +75,7 @@ import { resolveLinkPreview, type WaLinkPreviewSurface } from '@client/messaging
 import {
     buildMediaMessageContent,
     getMediaConn as getClientMediaConn,
+    uploadMedia,
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
 import type {
@@ -83,6 +88,7 @@ import type {
     WaNewsletterEventAction
 } from '@client/types'
 import type { Logger } from '@infra/log/types'
+import { MEDIA_UPLOAD_PATHS } from '@media/constants'
 import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
 import { createDefaultLinkPreviewFetcher } from '@message/addons/link-preview/fetcher'
@@ -108,9 +114,13 @@ import {
     WA_PRIVACY_TOKEN_NOTIFICATION_TYPE
 } from '@protocol/constants'
 import {
+    canonicalizeOwnHostedJid,
+    isHostedDeviceId,
+    isLidJid,
     isNewsletterJid,
     isOwnAccountJid,
     parseSignalAddressFromJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import { WA_PRESENCE_TYPES } from '@protocol/presence'
@@ -234,7 +244,11 @@ export interface WaClientDependencies {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly peerDataOperation: PeerDataOperationRequester
     readonly mobileCoordinator: WaMobileCoordinator
+    /** Internal: SMB token and Meta Graph operations of the coexistence onboarding. */
+    readonly coexGraphCoordinator: WaCoexGraphCoordinator
     readonly isMobilePrimary: () => boolean
+    /** `true` for a mobile-primary session whose account is flagged hosted (coex). */
+    readonly isHostedPrimary: () => boolean
 }
 
 function assertProxyTransport(value: unknown, path: string): void {
@@ -358,7 +372,10 @@ function createIncomingNodeRuntime(input: {
         handleStreamControlResult: streamControl.handleStreamControlResult,
         persistSuccessAttributes: (attributes) =>
             authClient.persistSuccessAttributes(attributes, { countsAsLogin: true }),
-        emitSuccessNode: (node) => emitEvent('debug_connection_success', { node }),
+        emitSuccessNode: (node) => {
+            connectionManager.markLoginSuccess()
+            emitEvent('debug_connection_success', { node })
+        },
         updateClockSkewFromSuccess: (serverUnixSeconds) =>
             connectionManager.updateClockSkewFromSuccess(serverUnixSeconds),
         shouldWarmupMediaConn: () =>
@@ -433,6 +450,7 @@ function createPassiveTasksRuntime(input: {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly offlineResume: WaOfflineResumeCoordinator
     readonly markOnlineOnConnect: boolean
+    readonly isIdentityUploadOwed: () => boolean | Promise<boolean>
 }): ConstructorParameters<typeof WaPassiveTasksCoordinator>[0]['runtime'] {
     const {
         queryWithContext,
@@ -442,7 +460,8 @@ function createPassiveTasksRuntime(input: {
         getCurrentCredentials,
         abPropsCoordinator,
         offlineResume,
-        markOnlineOnConnect
+        markOnlineOnConnect,
+        isIdentityUploadOwed
     } = input
 
     return {
@@ -458,6 +477,7 @@ function createPassiveTasksRuntime(input: {
         waitForAbPropsSync: () => abPropsCoordinator.waitForSync(),
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
         waitForOfflineDeliveryEnd: () => offlineResume.waitForCompletion(),
+        isIdentityUploadOwed,
         sendInitialPresence: async () => {
             const credentials = getCurrentCredentials()
             const name = credentials?.meDisplayName ?? undefined
@@ -666,6 +686,9 @@ export function buildWaClientDependencies(input: {
     const isMobilePrimary = (): boolean =>
         options.mobileTransport !== undefined || Boolean(getCurrentCredentials()?.deviceInfo)
 
+    const isHostedPrimary = (): boolean =>
+        isMobilePrimary() && isHostedAdvAccount(getCurrentCredentials())
+
     const groupCoordinator = createGroupCoordinator({
         queryWithContext: runtime.queryWithContext,
         mexSocket: { query: runtime.query }
@@ -720,12 +743,17 @@ export function buildWaClientDependencies(input: {
         signalIdentitySync,
         signalSessionSync,
         logger,
-        pqPolicy
+        pqPolicy,
+        toSessionJid: (jid) => {
+            const credentials = getCurrentCredentials()
+            return canonicalizeOwnHostedJid(jid, credentials?.meJid, credentials?.meLid)
+        }
     })
     const fanoutResolver = createDeviceFanoutResolver({
         signalDeviceSync,
         getCurrentCredentials,
-        logger
+        logger,
+        isHostedPrimary
     })
     const groupMetadataCache = createGroupMetadataCache({
         groupMetadataStore: sessionStore.groupMetadata,
@@ -826,6 +854,9 @@ export function buildWaClientDependencies(input: {
             }),
         getIcdcHashLength: () => abPropsCoordinator.getConfigValue('md_icdc_hash_length'),
         mobileMessageIdFormat: isMobilePrimary,
+        isHostedPrimary,
+        isCoexSenderIntentEnabled: () =>
+            abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
         serverClock
     })
 
@@ -896,6 +927,7 @@ export function buildWaClientDependencies(input: {
                 .catch((err) => runtime.handleError(toError(err)))
         },
         isMobilePrimary,
+        isHostedPrimary,
         getAbPropNumber: (name) => abPropsCoordinator.getConfigValue<number>(name),
         pqPolicy
     })
@@ -1006,6 +1038,15 @@ export function buildWaClientDependencies(input: {
         nodeTransport,
         getPassiveTasks: () => passiveTasks,
         clearStoredCredentials: runtime.clearStoredState,
+        onCommsLost: () => {
+            runtime.emitEvent('connection', {
+                status: 'close',
+                reason: WA_DISCONNECT_REASONS.COMMS_STOPPED,
+                code: null,
+                isLogout: false,
+                isNewLogin: false
+            })
+        },
         onPostPairReconnected: () => {
             runtime.emitEvent('connection', {
                 status: 'open',
@@ -1078,6 +1119,13 @@ export function buildWaClientDependencies(input: {
         sendNode: runtime.sendNode,
         getMeJid: () => getCurrentCredentials()?.meJid,
         getMeLid: () => getCurrentCredentials()?.meLid,
+        resolvePeerLidUserJid: async (pnUserJid) => {
+            const snapshot = await sessionStore.deviceList.findByAnyUserJid(pnUserJid)
+            const lidUserJid = [snapshot?.userJid, snapshot?.altUserJid].find(
+                (candidate) => candidate !== undefined && isLidJid(candidate)
+            )
+            return lidUserJid ?? null
+        },
         signalProtocol,
         senderKeyManager,
         onDecryptFailure: (context: WaRetryDecryptFailureContext, error: unknown) =>
@@ -1402,12 +1450,19 @@ export function buildWaClientDependencies(input: {
 
             if (parsed.action === DEVICE_NOTIFICATION_ACTIONS.REMOVE) {
                 const baseAddress = parseSignalAddressFromJid(parsed.fromJid)
+                const credentials = getCurrentCredentials()
                 for (const device of parsed.devices) {
-                    const address = {
-                        user: baseAddress.user,
-                        server: baseAddress.server,
-                        device: device.deviceId
-                    }
+                    const address = isHostedDeviceId(device.deviceId)
+                        ? toSignalSessionAddress(
+                              `${baseAddress.user}:${device.deviceId}@${baseAddress.server}`,
+                              credentials?.meJid,
+                              credentials?.meLid
+                          )
+                        : {
+                              user: baseAddress.user,
+                              server: baseAddress.server,
+                              device: device.deviceId
+                          }
                     await deleteSessionScopes(sessionStore.session, address).catch((error) => {
                         logger.warn('devices-notification: delete session failed', {
                             message: toError(error).message
@@ -1509,7 +1564,8 @@ export function buildWaClientDependencies(input: {
             getCurrentCredentials,
             abPropsCoordinator,
             offlineResume,
-            markOnlineOnConnect: options.markOnlineOnConnect ?? false
+            markOnlineOnConnect: options.markOnlineOnConnect ?? false,
+            isIdentityUploadOwed: () => mobileCoordinator.isIdentityUploadOwed()
         }),
         mobilePrimary: isMobilePrimary,
         appStateSync,
@@ -1525,6 +1581,16 @@ export function buildWaClientDependencies(input: {
         defaultIqTimeoutMs: options.iqTimeoutMs
     })
 
+    const coexGraphCoordinator = new WaCoexGraphCoordinator({
+        logger,
+        authClient,
+        queryWithContext: runtime.queryWithContext,
+        sendNode: runtime.sendNode,
+        registerIncomingHandler: (registration) =>
+            incomingNode.registerIncomingHandler(registration),
+        graphClient: new WaMetaGraphClient({ logger, proxy: options.proxy?.ws })
+    })
+
     const mobileCoordinator = new WaMobileCoordinator({
         logger,
         authClient,
@@ -1537,8 +1603,46 @@ export function buildWaClientDependencies(input: {
         registerIncomingHandler: (registration) =>
             incomingNode.registerIncomingHandler(registration),
         isMobilePrimary,
+        isBusinessPrimary: () =>
+            (options.mobileTransport?.deviceInfo ?? getCurrentCredentials()?.deviceInfo)
+                ?.business === true,
+        subscribeProtocolMessage: runtime.subscribeProtocolMessage,
+        stores: sessionStore,
+        waitForPassiveTasks: () => passiveTasks.whenIdle(),
+        holdPrekeyWork: () => passiveTasks.holdPrekeyWork(),
+        reconnect: async () => {
+            await connectionManager?.restartComms()
+        },
         persistence: options.companionHost?.persistence,
-        includePem: options.companionHost?.includePem
+        includePem: options.companionHost?.includePem,
+        coex: {
+            graph: options.companionHost?.coex?.graph ?? coexGraphCoordinator,
+            parsePairingInfo: options.companionHost?.coex?.parsePairingInfo,
+            prekeyUploadRetry: options.companionHost?.coex?.prekeyUploadRetry
+        },
+        coexHistorySource:
+            options.companionHost?.coexHistorySource ??
+            createStoreCoexHistorySource({
+                threads: sessionStore.threads,
+                messages: sessionStore.messages
+            }),
+        uploadCoexHistoryBlob: async (deflated) => {
+            const upload = await uploadMedia(mediaMessageBuildOptions, {
+                source: deflated,
+                cryptoType: 'md-msg-hist',
+                uploadPath: MEDIA_UPLOAD_PATHS['md-msg-hist'],
+                sidecar: false,
+                logLabel: 'coex history blob upload'
+            })
+            return {
+                directPath: upload.directPath,
+                mediaKey: upload.mediaKey,
+                fileSha256: upload.fileSha256,
+                fileEncSha256: upload.fileEncSha256,
+                fileLength: upload.fileLength
+            }
+        },
+        now: () => serverClock.nowMs()
     })
 
     return {
@@ -1583,6 +1687,8 @@ export function buildWaClientDependencies(input: {
         abPropsCoordinator,
         peerDataOperation,
         mobileCoordinator,
-        isMobilePrimary
+        coexGraphCoordinator,
+        isMobilePrimary,
+        isHostedPrimary
     }
 }

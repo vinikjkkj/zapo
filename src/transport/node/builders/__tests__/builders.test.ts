@@ -61,7 +61,8 @@ import {
     buildDirectMessageFanoutNode,
     buildGroupRetryMessageNode,
     buildGroupSenderKeyMessageNode,
-    buildMetaNode
+    buildMetaNode,
+    mergeMetaNodeAttrs
 } from '@transport/node/builders/message'
 import { buildOfflineBatchNode } from '@transport/node/builders/offline'
 import {
@@ -1344,6 +1345,135 @@ test('status ack and delivery receipt carry class status only on request', () =>
     )
 })
 
+test('delivery receipt of a message from another own device is a sender receipt', () => {
+    const ownHosted = '133300000000000:99@hosted.lid'
+    const chat = '144400000000000@lid'
+
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: {
+                tag: 'message',
+                attrs: { recipient: chat, peer_recipient_pn: '551100000000@s.whatsapp.net' }
+            },
+            id: 'm1',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm1', to: ownHosted, type: 'sender', recipient: chat } }
+    )
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: '551100000000@s.whatsapp.net' } },
+            id: 'm2',
+            to: '5511999999999:12@s.whatsapp.net',
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm2',
+                to: '5511999999999:12@s.whatsapp.net',
+                type: 'sender',
+                recipient: '551100000000@s.whatsapp.net'
+            }
+        }
+    )
+
+    // A recipient given by the caller replaces the one on the message.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: '551100000000@s.whatsapp.net' } },
+            id: 'm2b',
+            to: ownHosted,
+            fromOwnDevice: true,
+            recipient: chat
+        }),
+        { tag: 'receipt', attrs: { id: 'm2b', to: ownHosted, type: 'sender', recipient: chat } }
+    )
+
+    // A stanza with no recipient attr leaves the attr out instead of inventing one.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: {} },
+            id: 'm3',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm3', to: ownHosted, type: 'sender' } }
+    )
+
+    // A group names the author in `participant` and never carries `recipient`.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: {
+                tag: 'message',
+                attrs: { participant: '133300000000000:3@lid', recipient: chat }
+            },
+            id: 'm4',
+            to: '120363000000000001@g.us',
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm4',
+                to: '120363000000000001@g.us',
+                participant: '133300000000000:3@lid',
+                type: 'sender'
+            }
+        }
+    )
+
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { participant: '133300000000000:3@lid' } },
+            id: 'm5',
+            to: 'status@broadcast',
+            isStatus: true,
+            fromOwnDevice: true
+        }),
+        {
+            tag: 'receipt',
+            attrs: {
+                id: 'm5',
+                to: 'status@broadcast',
+                participant: '133300000000000:3@lid',
+                type: 'sender',
+                class: 'status'
+            }
+        }
+    )
+
+    // The peer category wins over sender and never carries `recipient`.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { category: 'peer', recipient: chat } },
+            id: 'm6',
+            to: ownHosted,
+            fromOwnDevice: true
+        }),
+        { tag: 'receipt', attrs: { id: 'm6', to: ownHosted, type: 'peer_msg' } }
+    )
+
+    // A message from someone else keeps the bare delivery receipt.
+    assert.deepEqual(
+        buildReceiptNode({
+            kind: 'delivery',
+            node: { tag: 'message', attrs: { recipient: chat } },
+            id: 'm7',
+            to: '551100000000:2@s.whatsapp.net'
+        }),
+        { tag: 'receipt', attrs: { id: 'm7', to: '551100000000:2@s.whatsapp.net' } }
+    )
+})
+
 test('message builders merge additionalAttributes with user-wins semantics', () => {
     const direct = buildDirectMessageFanoutNode({
         to: '5511@s.whatsapp.net',
@@ -2242,6 +2372,58 @@ test('disallowed-list entries prefer the username identifier under lid addressin
         action: 'remove',
         jid: '88881111@lid'
     })
+})
+
+test('mergeMetaNodeAttrs adds attributes to the existing meta node instead of a second one', () => {
+    const biz = buildButtonAddonNode('list')
+    const merged = mergeMetaNodeAttrs([buildMetaNode({ polltype: 'creation' }), biz], {
+        sender_intent: 'hosted'
+    })
+    assert.equal(merged.length, 2)
+    assert.deepEqual(merged[0].attrs, { polltype: 'creation', sender_intent: 'hosted' })
+    assert.equal(merged[1], biz)
+})
+
+test('mergeMetaNodeAttrs folds several meta nodes into the first one', () => {
+    const biz = buildButtonAddonNode('list')
+    const reporting = { tag: 'reporting', attrs: {}, content: undefined }
+    const input = [
+        buildMetaNode({ polltype: 'creation', view_once: 'true' }),
+        biz,
+        buildMetaNode({ view_once: 'false', status_setting: 'contacts' }),
+        reporting
+    ]
+
+    const merged = mergeMetaNodeAttrs(input, { sender_intent: 'hosted' })
+
+    assert.deepEqual(
+        merged.map((node) => node.tag),
+        ['meta', biz.tag, 'reporting']
+    )
+    assert.deepEqual(merged[0].attrs, {
+        polltype: 'creation',
+        view_once: 'false',
+        status_setting: 'contacts',
+        sender_intent: 'hosted'
+    })
+    assert.equal(merged[1], biz)
+    assert.equal(merged[2], reporting)
+    assert.equal(input.length, 4)
+})
+
+test('mergeMetaNodeAttrs puts a new meta node first when there is none and keeps the input', () => {
+    const biz = buildButtonAddonNode('list')
+    const input = [biz]
+    const merged = mergeMetaNodeAttrs(input, { sender_intent: 'hosted' })
+    assert.equal(merged.length, 2)
+    assert.equal(merged[0].tag, 'meta')
+    assert.deepEqual(merged[0].attrs, { sender_intent: 'hosted' })
+    assert.equal(merged[1], biz)
+    assert.deepEqual(input, [biz])
+
+    assert.deepEqual(mergeMetaNodeAttrs([], { sender_intent: 'hosted' }), [
+        buildMetaNode({ sender_intent: 'hosted' })
+    ])
 })
 
 function kyberKeyRecord(keyId: number, lastResort: boolean) {
