@@ -111,7 +111,7 @@ export async function routeCallReceipt(deps: WaVoipDeps, node: BinaryNode): Prom
             ackClass: 'receipt',
             to: peerJid,
             id: node.attrs.id,
-            type: node.attrs.type || 'retry'
+            type: node.attrs.type
         })
     )
 
