@@ -11,13 +11,12 @@ import type { BinaryNode } from '@transport/types'
 /**
  * Meta business session handed over by the `fb:thrift_iq` token request.
  *
- * @sensitive `accessToken` and `sessionCookies` authenticate calls to Meta as
- * the business account: never log, serialize or persist them unencrypted.
+ * @sensitive `accessToken` authenticates calls to Meta as the business account:
+ * never log, serialize or persist it unencrypted.
  */
 export interface WaSmbSession {
     readonly businessPersonId: string
     readonly accessToken: string
-    readonly sessionCookies: string
 }
 
 /** True when the nonce request answer is `<result status="Success"/>`. */
@@ -59,7 +58,8 @@ export function parseSmbRecoveryNonceBulletin(node: BinaryNode): string | null {
 
 /**
  * Parses the successful token response into a {@link WaSmbSession}. The three
- * pieces may sit directly under the `iq` or under one wrapper child.
+ * pieces may sit directly under the `iq` or under one wrapper child. The cookies
+ * must be present, as the app requires them, but their value is not kept.
  *
  * @throws when any of `business_person`, `access_token` or `session_cookies`
  * is missing or empty.
@@ -73,13 +73,12 @@ export function parseSmbSessionResult(node: BinaryNode): WaSmbSession {
     if (!businessPersonId) {
         throw new Error('smb token response is missing business_person id')
     }
-    const accessToken = getNodeTextContent(locate(WA_COEX_SMB_NODE_TAGS.ACCESS_TOKEN))
+    const accessToken = getNodeTextContent(locate(WA_COEX_SMB_NODE_TAGS.ACCESS_TOKEN))?.trim()
     if (!accessToken) {
         throw new Error('smb token response is missing access_token')
     }
-    const sessionCookies = getNodeTextContent(locate(WA_COEX_SMB_NODE_TAGS.SESSION_COOKIES))
-    if (!sessionCookies) {
+    if (!getNodeTextContent(locate(WA_COEX_SMB_NODE_TAGS.SESSION_COOKIES))?.trim()) {
         throw new Error('smb token response is missing session_cookies')
     }
-    return { businessPersonId, accessToken, sessionCookies }
+    return { businessPersonId, accessToken }
 }

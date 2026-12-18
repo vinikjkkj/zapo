@@ -68,7 +68,7 @@ export interface WaCoexGraphCoordinatorDeps {
     readonly sendNode: (node: BinaryNode) => Promise<void>
     readonly registerIncomingHandler: WaClientPluginContext['registerIncomingHandler']
     readonly graphClient: Pick<WaMetaGraphClient, 'execute'>
-    /** Backoff between SMB IQ retries; its length is the retry count. Defaults to 1s, 2s, 4s. */
+    /** Backoff between access token IQ retries; its length is the retry count. Defaults to 1s, 2s, 4s. */
     readonly retryDelaysMs?: readonly number[]
     /** How long to wait for the nonce once the request is accepted. Defaults to 32s. */
     readonly nonceTimeoutMs?: number
@@ -218,7 +218,7 @@ export class WaCoexGraphCoordinator {
     private async acquireSmbSession(selfJid: string): Promise<CachedSmbSession> {
         const waiter = this.openNonceWaiter()
         try {
-            const accepted = await this.queryWithRetry(
+            const accepted = await this.querySmbIq(
                 'coex.smb-nonce-request',
                 buildSmbNonceRequestIq({ selfJid })
             )
@@ -261,8 +261,8 @@ export class WaCoexGraphCoordinator {
     }
 
     /**
-     * Sends `node`, retrying with backoff on any failure except the
-     * rate-limit codes. Each attempt is a fresh stanza (new id).
+     * Sends the access token request, retrying with backoff on any failure except the
+     * rate-limit codes. The nonce request is never retried. Each attempt is a fresh stanza.
      */
     private async queryWithRetry(context: string, node: BinaryNode): Promise<BinaryNode> {
         for (let attempt = 0; ; attempt += 1) {

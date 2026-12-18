@@ -131,8 +131,10 @@ function createHarness(
     }
 }
 
-function deliverLater(deliver: () => Promise<boolean>, ms = 5): void {
-    setTimeout(() => void deliver(), ms)
+function deliverLater(deliver: () => Promise<boolean>, ms = 5): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+        setTimeout(() => deliver().then(resolve, reject), ms)
+    })
 }
 
 test('registers a prepended business notification handler and an ib handler', () => {
@@ -157,8 +159,7 @@ test('getSmbSession runs nonce request, waits for the notification, then exchang
     const session = await harness.coordinator.getSmbSession()
     assert.deepEqual(session, {
         businessPersonId: '4242',
-        accessToken: 'token-1',
-        sessionCookies: '[{"name":"c_user"}]'
+        accessToken: 'token-1'
     })
     const [request, exchange] = harness.queries
     assert.equal(request.context, 'coex.smb-nonce-request')
@@ -172,20 +173,20 @@ test('getSmbSession runs nonce request, waits for the notification, then exchang
 })
 
 test('the nonce notification is consumed and acked while a handshake waits', async () => {
+    let delivery: Promise<boolean> | undefined
     const harness = createHarness({
         script: ({ context }) => {
             if (context === 'coex.smb-nonce-request') {
-                deliverLater(async () => {
-                    const consumed = await harness.deliverNotification(nonceNotification('NONCE-1'))
-                    assert.equal(consumed, true)
-                    return consumed
-                })
+                delivery = deliverLater(() =>
+                    harness.deliverNotification(nonceNotification('NONCE-1'))
+                )
                 return RESULT
             }
             return sessionResult('token-1')
         }
     })
     await harness.coordinator.getSmbSession()
+    assert.equal(await delivery, true)
     assert.equal(harness.acks.length, 1)
     assert.equal(harness.acks[0].tag, 'ack')
     assert.equal(harness.acks[0].attrs.class, 'notification')
@@ -200,25 +201,28 @@ test('the nonce notification flows on untouched when nobody waits for it', async
 })
 
 test('other business notifications are never consumed', async () => {
-    const harness = createHarness({
-        script: ({ context }) => {
-            if (context === 'coex.smb-nonce-request') {
-                deliverLater(() => harness.deliverNotification(nonceNotification('NONCE-1')), 20)
-                return RESULT
-            }
-            return sessionResult('token-1')
-        }
-    })
-    const pending = harness.coordinator.getSmbSession()
-    await new Promise((resolve) => setTimeout(resolve, 2))
     const profile: BinaryNode = {
         tag: 'notification',
         attrs: { type: 'business', id: 'n2' },
         content: [{ tag: 'profile', attrs: { hash: 'h' } }]
     }
-    assert.equal(await harness.deliverNotification(profile), false)
-    await pending
+    let profileConsumed: boolean | undefined
+    const harness = createHarness({
+        script: ({ context }) => {
+            if (context === 'coex.smb-nonce-request') {
+                void deliverLater(async () => {
+                    profileConsumed = await harness.deliverNotification(profile)
+                    return harness.deliverNotification(nonceNotification('NONCE-1'))
+                })
+                return RESULT
+            }
+            return sessionResult('token-1')
+        }
+    })
+    await harness.coordinator.getSmbSession()
+    assert.equal(profileConsumed, false)
     assert.equal(harness.acks.length, 1)
+    assert.equal(harness.acks[0].attrs.id, 'notif-1')
 })
 
 test('getSmbSession takes the nonce from the recovery_nonce bulletin too', async () => {
@@ -286,44 +290,58 @@ test('getSmbSession fails with nonce_timeout when no nonce arrives', async () =>
     assert.equal(await harness.deliverNotification(nonceNotification('LATE')), false)
 })
 
-test('failed iq attempts are retried and a later success wins', async () => {
-    const harness = createHarness({
-        script: ({ context }, attempt) => {
-            if (context === 'coex.smb-nonce-request') {
-                if (attempt < 3) {
-                    return iqError('500', 'internal-server-error')
-                }
-                deliverLater(() => harness.deliverNotification(nonceNotification('NONCE-1')))
-                return RESULT
-            }
-            return attempt < 2 ? iqError('503', 'service-unavailable') : sessionResult('token-r')
+function scriptNonceThenToken(
+    harness: () => ReturnType<typeof createHarness>,
+    token: (attempt: number) => BinaryNode | Error
+): QueryScript {
+    return ({ context }, attempt) => {
+        if (context === 'coex.smb-nonce-request') {
+            void deliverLater(() => harness().deliverNotification(nonceNotification('NONCE-1')))
+            return RESULT
         }
+        const outcome = token(attempt)
+        if (outcome instanceof Error) {
+            throw outcome
+        }
+        return outcome
+    }
+}
+
+test('failed access token attempts are retried and a later success wins, 403 included', async () => {
+    const codes = ['500', '403', '503']
+    const harness = createHarness({
+        script: scriptNonceThenToken(
+            () => harness,
+            (attempt) =>
+                attempt <= codes.length
+                    ? iqError(codes[attempt - 1], 'failed')
+                    : sessionResult('token-r')
+        )
     })
     const session = await harness.coordinator.getSmbSession()
     assert.equal(session.accessToken, 'token-r')
-    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 3)
+    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 1)
+    assert.equal(harness.queriesFor('coex.smb-access-token').length, 4)
+})
+
+test('a rejected access token query is retried like an iq error', async () => {
+    const harness = createHarness({
+        script: scriptNonceThenToken(
+            () => harness,
+            (attempt) => (attempt === 1 ? new Error('query timeout') : sessionResult('token-q'))
+        )
+    })
+    assert.equal((await harness.coordinator.getSmbSession()).accessToken, 'token-q')
     assert.equal(harness.queriesFor('coex.smb-access-token').length, 2)
 })
 
-test('a rejected query is retried like an iq error', async () => {
+test('gives up on the access token after the retry budget is spent', async () => {
     const harness = createHarness({
-        script: ({ context }, attempt) => {
-            if (context === 'coex.smb-nonce-request') {
-                if (attempt === 1) {
-                    throw new Error('query timeout')
-                }
-                deliverLater(() => harness.deliverNotification(nonceNotification('NONCE-1')))
-                return RESULT
-            }
-            return sessionResult('token-q')
-        }
+        script: scriptNonceThenToken(
+            () => harness,
+            () => iqError('500', 'internal-server-error')
+        )
     })
-    assert.equal((await harness.coordinator.getSmbSession()).accessToken, 'token-q')
-    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 2)
-})
-
-test('gives up after the retry budget is spent', async () => {
-    const harness = createHarness({ script: () => iqError('500', 'internal-server-error') })
     await assert.rejects(
         () => harness.coordinator.getSmbSession(),
         (error: unknown) => {
@@ -333,14 +351,20 @@ test('gives up after the retry budget is spent', async () => {
             return true
         }
     )
-    assert.equal(harness.queries.length, 4)
+    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 1)
+    assert.equal(harness.queriesFor('coex.smb-access-token').length, 4)
 })
 
 test('rate-limit codes 429 and 431 are not retried', async () => {
     for (const code of ['429', '431']) {
-        const harness = createHarness({ script: () => iqError(code, 'rate-overlimit') })
+        const onToken = createHarness({
+            script: scriptNonceThenToken(
+                () => onToken,
+                () => iqError(code, 'rate-overlimit')
+            )
+        })
         await assert.rejects(
-            () => harness.coordinator.getSmbSession(),
+            () => onToken.coordinator.getSmbSession(),
             (error: unknown) => {
                 assert.ok(error instanceof WaCoexSmbTokenError)
                 assert.equal(error.code, 'rate_limited')
@@ -348,7 +372,23 @@ test('rate-limit codes 429 and 431 are not retried', async () => {
                 return true
             }
         )
-        assert.equal(harness.queries.length, 1, code)
+        assert.equal(onToken.queriesFor('coex.smb-access-token').length, 1, code)
+    }
+})
+
+test('the nonce request is never retried', async () => {
+    const answers: Array<() => BinaryNode> = [
+        () => iqError('500', 'internal-server-error'),
+        () => iqError('403', 'Forbidden'),
+        () => iqError('401', 'Recovery Flow Required'),
+        () => {
+            throw new Error('query timeout')
+        }
+    ]
+    for (const answer of answers) {
+        const harness = createHarness({ script: () => answer() })
+        await assert.rejects(() => harness.coordinator.getSmbSession(), WaCoexSmbTokenError)
+        assert.equal(harness.queries.length, 1)
     }
 })
 

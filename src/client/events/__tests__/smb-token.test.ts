@@ -119,8 +119,7 @@ test('parseSmbSessionResult reads the three pieces under the iq', () => {
     const node: BinaryNode = { tag: 'iq', attrs: { type: 'result' }, content: SESSION_CHILDREN }
     assert.deepEqual(parseSmbSessionResult(node), {
         businessPersonId: '1234567890',
-        accessToken: 'EAAG-token',
-        sessionCookies: '[{"name":"c_user"},{"name":"xs"}]'
+        accessToken: 'EAAG-token'
     })
 })
 
@@ -152,4 +151,18 @@ test('parseSmbSessionResult fails when any piece is missing or empty', () => {
         ]
     }
     assert.throws(() => parseSmbSessionResult(emptyToken), /access_token/)
+})
+
+test('parseSmbSessionResult trims the token and rejects a blank one', () => {
+    const withToken = (token: string): BinaryNode => ({
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [
+            { tag: 'business_person', attrs: { id: '1' } },
+            { tag: 'access_token', attrs: {}, content: token },
+            { tag: 'session_cookies', attrs: {}, content: '[]' }
+        ]
+    })
+    assert.equal(parseSmbSessionResult(withToken('  EAAG-token\n')).accessToken, 'EAAG-token')
+    assert.throws(() => parseSmbSessionResult(withToken('  \n')), /access_token/)
 })
