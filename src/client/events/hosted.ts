@@ -154,8 +154,8 @@ const HOSTED_CHILD_PARSERS: ReadonlyMap<string, WaHostedChildParser> = new Map([
 /**
  * Parses a `<notification type="hosted">` into one typed event per known child
  * (`onboarding`, `offboarding`, `onboarding_status`, `auth_challenge_metadata`,
- * `sync`). A known child missing a required field is reported as unhandled;
- * unknown children are skipped and stay readable on the stanza's `rawNode`.
+ * `sync`). A known child missing a required field, and any unknown child, is reported
+ * as unhandled, with the stanza's `rawNode` to read it from.
  */
 export function parseHostedNotificationEvents(node: BinaryNode): WaParseHostedNotificationResult {
     if (node.attrs.type !== WA_NOTIFICATION_TYPES.HOSTED) {
@@ -165,10 +165,7 @@ export function parseHostedNotificationEvents(node: BinaryNode): WaParseHostedNo
     const unhandled: WaIncomingUnhandledStanzaEvent[] = []
     for (const child of getNodeChildren(node)) {
         const parse = HOSTED_CHILD_PARSERS.get(child.tag)
-        if (!parse) {
-            continue
-        }
-        const event = parse(child, node)
+        const event = parse?.(child, node)
         if (event) {
             events.push(event)
         } else {
@@ -178,7 +175,7 @@ export function parseHostedNotificationEvents(node: BinaryNode): WaParseHostedNo
                 chatJid: node.attrs.from,
                 stanzaType: node.attrs.type,
                 offline: node.attrs.offline !== undefined,
-                reason: `notification.${WA_NOTIFICATION_TYPES.HOSTED}.${child.tag}.parse_failed`
+                reason: `notification.${WA_NOTIFICATION_TYPES.HOSTED}.${child.tag}.${parse ? 'parse_failed' : 'not_supported'}`
             })
         }
     }

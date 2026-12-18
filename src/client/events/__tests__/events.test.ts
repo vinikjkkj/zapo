@@ -1593,7 +1593,7 @@ test('hosted parser reads offboarding, onboarding_status and auth_challenge_meta
     )
 })
 
-test('hosted parser reports a known child missing a field and skips unknown children', () => {
+test('hosted parser reports a known child missing a field and an unknown child', () => {
     const parsed = parseHostedNotificationEvents(
         hostedNode(
             { tag: 'onboarding', attrs: { product_surface: 'bb_pro' } },
@@ -1609,7 +1609,8 @@ test('hosted parser reports a known child missing a field and skips unknown chil
         [
             'notification.hosted.onboarding.parse_failed',
             'notification.hosted.offboarding.parse_failed',
-            'notification.hosted.onboarding_status.parse_failed'
+            'notification.hosted.onboarding_status.parse_failed',
+            'notification.hosted.something_new.not_supported'
         ]
     )
 })

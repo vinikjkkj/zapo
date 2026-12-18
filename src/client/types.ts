@@ -114,6 +114,9 @@ export interface WaClientOptions extends WaAuthClientOptions, WaAuthSocketOption
      * it, relinking breaks previously linked devices, the consent is forgotten and a
      * restart mid-transition cannot be resumed); `includePem` adds the
      * experimental `<pem>` node to the pair-device upload.
+     *
+     * @sensitive The persisted epoch carries the `coex_token` of a transition in flight: the
+     * application protects it at rest, like the auth credentials.
      */
     readonly companionHost?: {
         readonly persistence?: CompanionHostPersistence
@@ -1799,7 +1802,7 @@ export interface WaClientEventMap {
      * offboarded, changed onboarding status, raised an auth challenge, or the
      * server sent an empty `sync`. For `offboarding` and a completed
      * `onboarding_status` the primary's history consent state is already
-     * updated when this fires.
+     * updated when this fires (a failed update is only logged as a warning).
      */
     readonly hosted_notification: (event: WaHostedNotificationEvent) => void
     /**
