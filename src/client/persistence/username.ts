@@ -107,12 +107,12 @@ interface WaContactUsernameWriterOptions extends WaApplyContactUsernamesOptions 
     readonly logger: Logger
     /** Longest wait for one batch before later batches go ahead. Default 30 s. */
     readonly batchTimeoutMs?: number
-    /** Times an undecided delete is retried before it is dropped. Default 3. */
-    readonly maxDeleteRetries?: number
+    /** Pause before an undecided delete is tried again. Default 1 s. */
+    readonly deleteRetryDelayMs?: number
 }
 
 const DEFAULT_BATCH_TIMEOUT_MS = 30_000
-const DEFAULT_MAX_DELETE_RETRIES = 3
+const DEFAULT_DELETE_RETRY_DELAY_MS = 1_000
 
 /** Resolves `true` when `promise` settles first, `false` after `timeoutMs`. */
 async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
@@ -131,24 +131,29 @@ async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Prom
 /**
  * The one place username batches are applied. A single serialized chain keeps
  * a later set from overtaking an earlier delete that waits on a store read;
- * each batch is bounded so a stuck read cannot block the rest. A delete that
- * could not be decided is retried at the end of the chain, unless a newer
- * update for the same jid arrives first.
+ * each batch is bounded so a stuck read cannot block the rest.
+ *
+ * A delete that could not be decided because the contact queue did not drain
+ * is kept, at most one per jid, and tried again until the queue drains or a
+ * newer update for the same jid replaces it. {@link WaContactUsernameWriter.drain}
+ * settles the kept deletes too, and drops them only when it runs out of time.
  */
 export function createContactUsernameWriter(
     options: WaContactUsernameWriterOptions
 ): WaContactUsernameWriter {
     const batchTimeoutMs = options.batchTimeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS
-    const maxDeleteRetries = options.maxDeleteRetries ?? DEFAULT_MAX_DELETE_RETRIES
-    const retrying = new Map<string, WaContactUsernameUpdate>()
+    const retryDelayMs = options.deleteRetryDelayMs ?? DEFAULT_DELETE_RETRY_DELAY_MS
+    const pendingDeletes = new Map<string, WaContactUsernameUpdate>()
+    let retryTimer: NodeJS.Timeout | null = null
     let chain: Promise<void> = Promise.resolve()
 
     const run = async (
         updates: readonly WaContactUsernameUpdate[],
-        attempt: number
+        isRetry: boolean
     ): Promise<void> => {
-        const pending = attempt === 0 ? updates : updates.filter((u) => retrying.get(u.jid) === u)
-        for (const update of pending) retrying.delete(update.jid)
+        // A retry only applies the deletes that nothing newer has replaced.
+        const pending = isRetry ? updates.filter((u) => pendingDeletes.get(u.jid) === u) : updates
+        for (const update of pending) pendingDeletes.delete(update.jid)
         if (pending.length === 0) return
         const work = applyContactUsernames(options, pending)
         work.catch((error) => {
@@ -163,37 +168,54 @@ export function createContactUsernameWriter(
         }
         const deferred = await work.catch(() => [])
         if (deferred.length === 0) return
-        if (attempt >= maxDeleteRetries) {
-            options.logger.warn('dropped contact username deletes after retries', {
-                count: deferred.length
-            })
-            return
-        }
-        for (const update of deferred) retrying.set(update.jid, update)
-        enqueue(deferred, attempt + 1)
+        // A newer batch for the same jid runs later on the chain and removes
+        // this entry before the retry, which is always queued after it.
+        for (const update of deferred) pendingDeletes.set(update.jid, update)
+        scheduleRetry()
     }
 
-    const enqueue = (updates: readonly WaContactUsernameUpdate[], attempt: number): void => {
-        chain = chain.then(() => run(updates, attempt))
+    const enqueue = (updates: readonly WaContactUsernameUpdate[], isRetry: boolean): void => {
+        chain = chain.then(() => run(updates, isRetry))
+    }
+
+    const retryNow = (): void => {
+        if (retryTimer) {
+            clearTimeout(retryTimer)
+            retryTimer = null
+        }
+        if (pendingDeletes.size > 0) enqueue([...pendingDeletes.values()], true)
+    }
+
+    const scheduleRetry = (): void => {
+        if (retryTimer || pendingDeletes.size === 0) return
+        retryTimer = setTimeout(retryNow, retryDelayMs)
+        retryTimer.unref?.()
     }
 
     return {
         write: (updates) => {
             if (updates.length === 0) return
-            // A newer update for a jid supersedes a delete waiting to be retried.
-            for (const update of updates) retrying.delete(update.jid)
-            enqueue(updates, 0)
+            // A newer update for a jid replaces a delete waiting to be retried.
+            for (const update of updates) pendingDeletes.delete(update.jid)
+            enqueue(updates, false)
         },
         drain: async (timeoutMs) => {
             const deadline = Date.now() + timeoutMs
-            let current: Promise<void>
-            do {
-                current = chain
-                if (!(await settlesWithin(current, Math.max(0, deadline - Date.now())))) {
-                    options.logger.warn('contact username writes still pending after drain')
-                    return
-                }
-            } while (current !== chain)
+            while (true) {
+                if (retryTimer) retryNow()
+                const current = chain
+                const remainingMs = deadline - Date.now()
+                if (remainingMs <= 0 || !(await settlesWithin(current, remainingMs))) break
+                if (current === chain && pendingDeletes.size === 0 && !retryTimer) return
+            }
+            options.logger.warn('contact username writes still pending after drain', {
+                droppedDeletes: pendingDeletes.size
+            })
+            pendingDeletes.clear()
+            if (retryTimer) {
+                clearTimeout(retryTimer)
+                retryTimer = null
+            }
         }
     }
 }

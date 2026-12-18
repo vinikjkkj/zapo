@@ -154,6 +154,60 @@ test('contact username writer retries a deferred delete once the queue drains', 
     assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
 })
 
+test('contact username writer keeps a deferred delete until the queue drains', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    const flushContacts = options.flushContacts
+    let calls = 0
+    const writer = createContactUsernameWriter({
+        ...options,
+        deleteRetryDelayMs: 1,
+        flushContacts: async () => {
+            calls += 1
+            // Two flushes per attempt: recover only after ten attempts, well past
+            // the old limit of three retries.
+            if (calls > 20) state.stalled = false
+            return flushContacts()
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([{ jid: '1@lid', username: null }])
+    await writer.drain(5_000)
+    assert.ok(calls > 20)
+    await flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
+})
+
+test('contact username writer drops kept deletes when draining runs out of time', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'a',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    const writer = createContactUsernameWriter({
+        ...options,
+        deleteRetryDelayMs: 1,
+        logger: createNoopLogger()
+    })
+    writer.write([{ jid: '1@lid', username: null }])
+    await writer.drain(50)
+    state.stalled = false
+    await options.flushContacts()
+    // Nothing is retried after the drain gave up.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual(state.queued, [])
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, 'a')
+})
+
 test('contact username writer drops a deferred delete superseded by a newer update', async () => {
     const { contactStore, state, options } = queuedStore()
     state.queued.push({
