@@ -245,7 +245,8 @@ export class WaCoexEnrollment {
 
     /**
      * Runs the Business Platform onboarding: consent, pre-onboarding, auth challenge exchange,
-     * hosted pairing, outcome report. A failed flow reports `ERROR` and reverts its consent.
+     * hosted pairing, outcome report. A failed exchange or pairing reports `ERROR`, and any
+     * failure reverts the consent.
      *
      * @throws {WaCoexError} `graph_not_configured`, `unknown_onboarding_surface`, `missing_pairing_info`.
      * @throws when the string is not a valid provider QR.
@@ -293,13 +294,16 @@ export class WaCoexEnrollment {
                 message: toError(error).message
             })
         })
-        const exchanged = await graph.processAuthChallenge(challenge)
-        const pairingInfo = exchanged.companionPairingInfo[0]
-        if (!pairingInfo) {
-            throw new WaCoexError('missing_pairing_info', 'the auth challenge returned no pairing')
-        }
         let linked: LinkCompanionResult
         try {
+            const exchanged = await graph.processAuthChallenge(challenge)
+            const pairingInfo = exchanged.companionPairingInfo[0]
+            if (!pairingInfo) {
+                throw new WaCoexError(
+                    'missing_pairing_info',
+                    'the auth challenge returned no pairing'
+                )
+            }
             linked = await this.linkHosted(parsePairingInfo(pairingInfo))
         } catch (error) {
             await this.reportPairingStatus(graph, {

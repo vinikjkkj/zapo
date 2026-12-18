@@ -1456,6 +1456,31 @@ test('connectBusinessPlatform reports ERROR when the pairing fails, after the ro
     assert.equal(harness.coordinator.isHostedAccount(), false)
 })
 
+test('connectBusinessPlatform reports ERROR when the exchange fails or returns no pairing', async () => {
+    const { info } = await makeHostedInfo()
+    const failing = fakeGraph(info, { process: () => Promise.reject(new Error('challenge down')) })
+    const rejected = await createHarness({ coex: failing.platform })
+    await assert.rejects(
+        () => rejected.coordinator.connectBusinessPlatform(CHALLENGE),
+        /challenge down/
+    )
+    const empty = fakeGraph(info, { pairingInfo: [] })
+    const unpaired = await createHarness({ coex: empty.platform })
+    await assert.rejects(
+        () => unpaired.coordinator.connectBusinessPlatform(CHALLENGE),
+        (error: unknown) => error instanceof WaCoexError && error.code === 'missing_pairing_info'
+    )
+    for (const graph of [failing, empty]) {
+        assert.deepEqual(
+            graph.calls.map((call) => call.kind),
+            ['setup', 'process', 'report']
+        )
+        const input = graph.calls[2].input as { pairingStatus: string; errorMessage: string }
+        assert.equal(input.pairingStatus, 'ERROR')
+        assert.ok(input.errorMessage.length > 0)
+    }
+})
+
 test('connectBusinessPlatform needs a graph client, from options or the client', async () => {
     const { info } = await makeHostedInfo()
     const bare = await createHarness()
