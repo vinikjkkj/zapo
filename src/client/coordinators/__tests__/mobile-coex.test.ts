@@ -152,6 +152,8 @@ interface HarnessConfig {
     readonly syncFailure?: { fail: boolean }
     /** Keeps the first save of the epoch pending until `until` settles; the list `saved` keeps completion order. */
     readonly slowFirstSave?: { readonly until: Promise<void> }
+    /** Runs each time a transition waits for the post-connect tasks. */
+    readonly onPassiveWait?: () => Promise<void>
     /** Runs while a save of the epoch is in flight, before it completes. */
     readonly onSave?: (state: CompanionHostEpochState) => Promise<void>
 }
@@ -301,7 +303,7 @@ async function createHarness(config: HarnessConfig = {}) {
         coex: config.coex,
         waitForPassiveTasks: () => {
             order.push('passive tasks')
-            return Promise.resolve()
+            return config.onPassiveWait?.() ?? Promise.resolve()
         },
         reconnect: () => {
             order.push('reconnect')
@@ -2943,6 +2945,56 @@ test('a retry after the account type failed to save finishes the transition with
     assert.equal(harness.order.filter((entry) => entry === 'reconnect').length, 1)
     assert.equal(harness.epoch()?.pendingTransition, undefined)
     assert.equal(harness.coordinator.isHostedAccount(), false)
+})
+
+test('a new pairing first finishes the transition a failure left on record', async () => {
+    const harness = await createHarness()
+    const persistType = harness.authClient.persistAdvAccountType.bind(harness.authClient)
+    let failOnce = true
+    harness.authClient.persistAdvAccountType = async (type) => {
+        if (failOnce) {
+            failOnce = false
+            throw new Error('disk full')
+        }
+        await persistType(type)
+    }
+    const { info } = await makeHostedInfo()
+    await assert.rejects(() => harness.coordinator.linkHostedDevice(info), /disk full/)
+    assert.equal(harness.epoch()?.pendingTransition?.phase, 'uploaded')
+
+    await harness.coordinator.linkHostedDevice(info)
+
+    const uploads = harness.query('coex.prekeys-upload')
+    const uploaded = findNodeChild(uploads[uploads.length - 1].node, 'identity')?.content
+    assert.ok(uploaded instanceof Uint8Array)
+    assert.ok(
+        uint8Equal(
+            uploaded,
+            toRawPubKey(harness.credentials().registrationInfo.identityKeyPair.pubKey)
+        ),
+        'the server holds the identity the account ended on'
+    )
+    assert.equal(harness.epoch()?.pendingTransition, undefined)
+    assert.equal(harness.coordinator.isHostedAccount(), true)
+})
+
+test('a token that arrives before the way back is recorded still reaches the upload', async () => {
+    let arrived = false
+    const harness = await createHarness({
+        hosted: true,
+        epoch: { rawId: 5, currentKeyIndex: 0, companions: [] },
+        onPassiveWait: async () => {
+            if (!arrived) {
+                arrived = true
+                await harness.incomingHandlers[0](tokenSync(ACCOUNT_SYNC_TOKEN))
+            }
+        }
+    })
+
+    await harness.coordinator.disconnectBusinessPlatform()
+
+    const upload = uploadOp(harness.query('coex.prekeys-upload')[0].node)
+    assert.equal(opToken(upload), ACCOUNT_SYNC_TOKEN)
 })
 
 test('a failed upload is finished by the next disconnect with the identity already rotated', async () => {

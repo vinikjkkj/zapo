@@ -235,7 +235,8 @@ export class WaCoexEnrollment {
     /**
      * Runs `link` after the hosted pairing decision for a QR of the given kind; a hosted QR
      * that fails to pair rolls the account back to `E2EE`. Every link takes the transition
-     * lock, so none signs a device with an identity a transition is swapping.
+     * lock, so none signs a device with an identity a transition is swapping, and first
+     * finishes one a failure left on record: a new one would rotate over its unfinished step.
      *
      * @throws {WaCoexError} `duplicate_hosted_pairing_request` when a hosted device is already linked.
      */
@@ -245,6 +246,7 @@ export class WaCoexEnrollment {
     ): Promise<T> {
         return this.exclusive(async () => {
             await this.host.prepare()
+            await this.continueTransition()
             const accountHosted = this.isHosted()
             const decision = decideHostedPairing({
                 accountHosted,
@@ -699,7 +701,9 @@ export class WaCoexEnrollment {
             return
         }
         const { reason } = pending
-        const coexToken = pending.coexToken ?? null
+        // One that arrived while the record was still being written is only held in memory.
+        const coexToken =
+            pending.coexToken ?? (reason === 'e2ee_transition' ? this.coexToken : null)
         await this.authClient.mirrorSignalIdentity()
         const { signal, preKey } = this.stores
         const [registrationInfo, signedPreKey] = await Promise.all([
