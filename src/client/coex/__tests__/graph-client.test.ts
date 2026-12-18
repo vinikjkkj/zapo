@@ -303,6 +303,32 @@ test('execute routes through an undici-style dispatcher with fetch', async () =>
     )
 })
 
+test('execute never follows a redirect on the dispatcher path', async () => {
+    const dispatcher = { dispatch: () => true } as unknown as WaProxyTransport
+    const calls: Array<Record<string, unknown>> = []
+    const fetchStub = ((_url: string, init: Record<string, unknown>) => {
+        calls.push(init)
+        return Promise.resolve(
+            new Response('', { status: 307, headers: { location: 'https://other.example.test/' } })
+        )
+    }) as unknown as typeof fetch
+    const client = new WaMetaGraphClient({
+        endpoint: 'https://graph.example.test/graphql',
+        proxy: dispatcher,
+        fetch: fetchStub
+    })
+    await assert.rejects(
+        () => client.execute({ docId: DOC_ID, variables: {}, accessToken: 't' }),
+        (error: unknown) => {
+            assert.ok(error instanceof WaMetaGraphError)
+            assert.equal(error.code, 'http_error')
+            assert.equal(error.httpStatus, 307)
+            return true
+        }
+    )
+    assert.equal(calls[0].redirect, 'manual')
+})
+
 test('execute rejects an oversized answer', async () => {
     await withServer(
         () => ({ status: 200, body: `{"data":{"blob":"${'x'.repeat(1_100_000)}"}}` }),

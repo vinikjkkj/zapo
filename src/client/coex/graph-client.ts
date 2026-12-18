@@ -201,7 +201,14 @@ export class WaMetaGraphClient {
         signal: AbortSignal,
         dispatcher: unknown
     ): Promise<RawGraphResponse> {
-        const init = { method: 'POST', headers, body, signal, dispatcher } as RequestInit
+        const init = {
+            method: 'POST',
+            headers,
+            body,
+            signal,
+            dispatcher,
+            redirect: 'manual'
+        } as RequestInit
         const response = await (this.fetchImpl ?? fetch)(this.endpoint, init)
         return { status: response.status, text: await readBoundedText(response.body) }
     }
