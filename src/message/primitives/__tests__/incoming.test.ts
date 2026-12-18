@@ -1155,9 +1155,16 @@ test('1:1 message from my phone in pn addressing keeps the pn receipt when the p
 })
 
 test('a sender receipt to my own phone number chat names my lid', async () => {
+    const asked: string[] = []
     const receipt = await receiptFor(
-        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: OWN_PN })
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: OWN_PN }),
+        async (pnUserJid) => {
+            asked.push(pnUserJid)
+            return null
+        }
     )
+
+    assert.deepEqual(asked, [])
 
     assert.deepEqual(receipt.attrs, {
         id: 'msg-rcpt',
@@ -1168,9 +1175,16 @@ test('a sender receipt to my own phone number chat names my lid', async () => {
 })
 
 test('a sender receipt for a message addressed in lid keeps both ends in lid', async () => {
+    const asked: string[] = []
     const receipt = await receiptFor(
-        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_LID })
+        encNode({ from: '5511999999999:12@s.whatsapp.net', recipient: PEER_LID }),
+        async (pnUserJid) => {
+            asked.push(pnUserJid)
+            return null
+        }
     )
+
+    assert.deepEqual(asked, [])
 
     assert.deepEqual(receipt.attrs, {
         id: 'msg-rcpt',

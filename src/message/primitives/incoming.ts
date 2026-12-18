@@ -22,6 +22,7 @@ import {
     isNewsletterJid,
     isOwnAccountJid,
     isStatusBroadcastJid,
+    isUserJid,
     parseJidFull,
     parseSignalAddressFromJid,
     resolveSelfLidReceiptJids,
@@ -917,7 +918,10 @@ async function resolveSenderReceiptAddressing(
     const meJid = options.getMeJid?.()
     const meLid = options.getMeLid?.()
     let recipientLid: string | null = null
-    if (recipient && options.resolvePeerLidUserJid) {
+    // Only a phone number other than the account's own is ever mapped to a lid.
+    const mapsToLid =
+        !!recipient && isUserJid(recipient) && !(meJid && isOwnAccountJid(recipient, meJid, null))
+    if (recipient && mapsToLid && options.resolvePeerLidUserJid) {
         try {
             recipientLid = await options.resolvePeerLidUserJid(toUserJid(recipient))
         } catch (error) {
