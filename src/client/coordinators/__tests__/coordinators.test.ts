@@ -3381,6 +3381,64 @@ test('syncSignalSession rejects group jids before touching the session', async (
     assert.deepEqual(harness.calls, [])
 })
 
+test('app-state contact sink stores a non-empty contact handle and never deletes one', () => {
+    const sunk: Array<{ readonly jid: string; readonly username?: string | null }> = []
+    const coordinator = new WaAppStateMutationCoordinator({
+        serverClock: { nowMs: () => 1_000, nowSeconds: () => 1 },
+        logger: createNoopLogger(),
+        messageStore: new WaMessageMemoryStore(),
+        contactSink: (record) => sunk.push(record),
+        ...fakeSyncImpl(async () => ({ collections: [] }))
+    })
+    const contactMutation = (
+        jid: string,
+        username: string | undefined,
+        operation: 'set' | 'remove' = 'set'
+    ) => ({
+        collection: 'critical_unblock_low' as const,
+        operation,
+        source: 'patch' as const,
+        index: JSON.stringify(['contact', jid]),
+        value: { contactAction: { fullName: 'Alice', ...(username ? { username } : {}) } },
+        version: 1,
+        indexMac: new Uint8Array(0),
+        valueMac: new Uint8Array(0),
+        keyId: new Uint8Array(0),
+        timestamp: 1_000
+    })
+
+    coordinator.emitEventsFromSyncResult({
+        collections: [
+            {
+                collection: 'critical_unblock_low',
+                state: WA_APP_STATE_COLLECTION_STATES.SUCCESS,
+                mutations: [
+                    contactMutation('5511@s.whatsapp.net', '@alice'),
+                    contactMutation('5522@s.whatsapp.net', undefined),
+                    contactMutation('5533@s.whatsapp.net', ''),
+                    contactMutation('5544@s.whatsapp.net', '@'),
+                    contactMutation('5555@s.whatsapp.net', 'eve', 'remove')
+                ]
+            }
+        ]
+    })
+
+    assert.deepEqual(
+        sunk.map((record) => [record.jid, record.username]),
+        [
+            ['5511@s.whatsapp.net', 'alice'],
+            ['5522@s.whatsapp.net', undefined],
+            ['5533@s.whatsapp.net', undefined],
+            ['5544@s.whatsapp.net', undefined]
+        ]
+    )
+    // A missing or empty handle leaves the stored one, and a remove writes nothing.
+    assert.deepEqual(
+        sunk.map((record) => 'username' in record),
+        [true, false, false, false]
+    )
+})
+
 const SCHEDULE_NOW = 1_800_000_000
 const SCHEDULE_AT = SCHEDULE_NOW + 600
 const SCHEDULE_ME = '5511000000000@s.whatsapp.net'

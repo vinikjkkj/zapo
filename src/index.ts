@@ -383,6 +383,7 @@ export type {
     WaAuthStore,
     WaCacheDomain,
     WaContactStore,
+    WaContactUpsert,
     WaCreateStoreOptions,
     WaCreateStoreOptionsStrict,
     WaCreateStoreOptionsStrictFor,

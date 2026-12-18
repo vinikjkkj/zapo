@@ -4,12 +4,12 @@ import test from 'node:test'
 import { persistIncomingMailboxEntities } from '@client/persistence/mailbox'
 import type { WaIncomingMessageEvent } from '@client/types'
 import { createNoopLogger } from '@infra/log/types'
-import type { WaStoredContactRecord } from '@store/contracts/contact.store'
+import type { WaContactUpsert } from '@store/contracts/contact.store'
 import type { WaStoredMessageRecord } from '@store/contracts/message.store'
 
 interface Captured {
     readonly messages: WaStoredMessageRecord[]
-    readonly contacts: WaStoredContactRecord[]
+    readonly contacts: WaContactUpsert[]
 }
 
 function captureWriteBehind(): {
@@ -21,7 +21,7 @@ function captureWriteBehind(): {
         persistMessage: (record: WaStoredMessageRecord) => {
             captured.messages.push(record)
         },
-        persistContact: (record: WaStoredContactRecord) => {
+        persistContact: (record: WaContactUpsert) => {
             captured.contacts.push(record)
         }
     }
@@ -351,4 +351,83 @@ test('mailbox persist attributes an own 1:1 message to the own account with PN a
     })
 
     assert.equal(captured.messages[0].senderJid, '5511999999999@s.whatsapp.net')
+})
+
+function persistedSenderUsernames(
+    events: readonly WaIncomingMessageEvent[]
+): ReadonlyArray<string | null | undefined> {
+    const { captured, writeBehind } = captureWriteBehind()
+    for (const event of events) {
+        persistIncomingMailboxEntities({
+            logger: createNoopLogger(),
+            writeBehind: writeBehind as never,
+            messageSecretStore: { set: async () => undefined } as never,
+            event
+        })
+    }
+    return captured.contacts.map((record) => record.username)
+}
+
+test('mailbox persist learns and deletes the sender username like wa-web', () => {
+    const lidPeer = (username: string | undefined, senderPn: string | undefined) =>
+        baseEvent({
+            keyOverrides: {
+                remoteJid: '111111111111111@lid',
+                remoteJidAlt: '5511999999999@s.whatsapp.net',
+                isGroup: false,
+                ...(username !== undefined ? { senderUsername: username } : {})
+            },
+            rawNode: {
+                tag: 'message',
+                attrs: senderPn !== undefined ? { sender_pn: senderPn } : {}
+            }
+        })
+
+    assert.deepEqual(
+        persistedSenderUsernames([
+            lidPeer('alice', '5511999999999@s.whatsapp.net'),
+            lidPeer(undefined, '5511999999999@s.whatsapp.net'),
+            lidPeer(undefined, undefined),
+            lidPeer('', '5511999999999@s.whatsapp.net'),
+            lidPeer('', undefined)
+        ]),
+        ['alice', null, undefined, null, undefined]
+    )
+})
+
+test('mailbox persist learns a group participant username but never deletes it', () => {
+    const groupMessage = (username: string | undefined) =>
+        baseEvent({
+            keyOverrides: {
+                participant: '111111111111111@lid',
+                participantAlt: '5511999999999@s.whatsapp.net',
+                ...(username !== undefined ? { senderUsername: username } : {})
+            },
+            rawNode: { tag: 'message', attrs: { sender_pn: '5511999999999@s.whatsapp.net' } }
+        })
+
+    assert.deepEqual(persistedSenderUsernames([groupMessage('alice'), groupMessage(undefined)]), [
+        'alice',
+        undefined
+    ])
+})
+
+test('mailbox persist leaves the username of a pn-addressed or own 1:1 message alone', () => {
+    assert.deepEqual(
+        persistedSenderUsernames([
+            baseEvent({
+                keyOverrides: { remoteJid: '5511999999999@s.whatsapp.net', isGroup: false },
+                rawNode: { tag: 'message', attrs: { sender_pn: '5511999999999@s.whatsapp.net' } }
+            }),
+            baseEvent({
+                keyOverrides: {
+                    remoteJid: '111111111111111@lid',
+                    isGroup: false,
+                    fromMe: true
+                },
+                rawNode: { tag: 'message', attrs: { sender_pn: '5500000000000@s.whatsapp.net' } }
+            })
+        ]),
+        [undefined, undefined]
+    )
 })
