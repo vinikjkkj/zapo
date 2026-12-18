@@ -72,6 +72,8 @@ export class WaAuthClient {
     private readonly socket: WaAuthClientDeps['socket']
     private readonly shortcakeFlow: WaShortcakeFlow | null
     private credentials: WaAuthCredentials | null
+    /** The credentials in memory were refused by the store: the next patch saves them again. */
+    private credentialsUnsaved = false
     private versionOverride: string | null = null
     private mobileAppVersionOverride: string | null = null
     /**
@@ -590,7 +592,11 @@ export class WaAuthClient {
     ): Promise<WaAuthCredentials> {
         const current = this.requireCredentials()
         const next = buildNext(current)
-        if (options.shouldPersist && !options.shouldPersist(current, next)) {
+        if (
+            options.shouldPersist &&
+            !this.credentialsUnsaved &&
+            !options.shouldPersist(current, next)
+        ) {
             return current
         }
         options.onPersist?.(current, next)
@@ -612,6 +618,7 @@ export class WaAuthClient {
             registered: !!credentials?.meJid
         })
         this.credentials = credentials
+        this.credentialsUnsaved = true
         await persistCredentials(
             {
                 logger: this.logger,
@@ -621,6 +628,7 @@ export class WaAuthClient {
             },
             credentials
         )
+        this.credentialsUnsaved = false
     }
 
     private requireConnected(): void {

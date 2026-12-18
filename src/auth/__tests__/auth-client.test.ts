@@ -183,6 +183,40 @@ test('WaAuthClient persists the adv account type and reads an unflagged account 
     assert.equal(isHostedAdvAccount(auth.getCurrent()), false)
 })
 
+test('WaAuthClient saves the adv account type again after the store refused it', async () => {
+    const auth = createInMemoryAuthStore(null)
+    let refuse = false
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                ...auth.store,
+                save: (credentials) =>
+                    refuse ? Promise.reject(new Error('disk full')) : auth.store.save(credentials)
+            },
+            signalStore: new WaSignalMemoryStore(),
+            preKeyStore: new WaPreKeyMemoryStore(),
+            socket: {
+                sendNode: async () => undefined,
+                query: async () => ({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    await client.loadOrCreateCredentials()
+
+    refuse = true
+    await assert.rejects(
+        () => client.persistAdvAccountType(proto.ADVEncryptionType.HOSTED),
+        /disk full/
+    )
+    assert.equal(auth.getCurrent()?.advAccountType, undefined)
+
+    refuse = false
+    await client.persistAdvAccountType(proto.ADVEncryptionType.HOSTED)
+    assert.equal(auth.getCurrent()?.advAccountType, proto.ADVEncryptionType.HOSTED)
+})
+
 test('WaAuthClient keeps the adv account type loaded from a stored session', async () => {
     const seed = new WaAuthClient(
         { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
