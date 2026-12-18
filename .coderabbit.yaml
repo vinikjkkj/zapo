@@ -1,0 +1,5 @@
+# Temporary for this branch: keeps the pull request under CodeRabbit's 100-file limit.
+# Remove before merging to master.
+reviews:
+    path_filters:
+        - '!packages/fake-server/**'
