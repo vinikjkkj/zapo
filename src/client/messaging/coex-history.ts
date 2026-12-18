@@ -145,7 +145,8 @@ function isShareableHistoryMessage(
     window: WaCoexHistoryWindow
 ): boolean {
     const timestampMs = messageTimestampMs(info)
-    if (timestampMs === null || timestampMs < window.fromMs || timestampMs > window.toMs) {
+    // The timestamp has whole seconds: the message is in the window when any millisecond of its second is.
+    if (timestampMs === null || timestampMs + 999 < window.fromMs || timestampMs > window.toMs) {
         return false
     }
     const message = info.message
@@ -286,7 +287,9 @@ async function readThreadMessagesInWindow(
         if (fresh === 0) {
             // The page lies inside one timestamp: read it again wider, to reach past the tie.
             if (pageSize >= STORE_MAX_PAGE_SIZE) {
-                return found
+                throw new Error(
+                    `chat ${threadJid} has more than ${STORE_MAX_PAGE_SIZE} messages at one timestamp: the store cannot read past it, so its history would be incomplete`
+                )
             }
             pageSize *= 2
             continue

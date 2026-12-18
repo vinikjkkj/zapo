@@ -338,6 +338,64 @@ test('the default store source reads past more equal-timestamp messages than a p
     assert.equal(yielded[0]?.messages?.length, total)
 })
 
+test('the default store source keeps a message a millisecond inside a window that starts mid-second', async () => {
+    const threads = new WaThreadMemoryStore()
+    const messages = new WaMessageMemoryStore()
+    await threads.upsert({ jid: PEER })
+    const window = { fromMs: WINDOW.fromMs + 500, toMs: WINDOW.toMs + 500 }
+    const encode = (text: string) => proto.Message.encode({ conversation: text }).finish()
+    await messages.upsert({
+        id: 'EDGE-START',
+        threadJid: PEER,
+        fromMe: false,
+        timestampMs: window.fromMs + 1,
+        messageBytes: encode('start')
+    })
+    await messages.upsert({
+        id: 'EDGE-END',
+        threadJid: PEER,
+        fromMe: false,
+        timestampMs: window.toMs,
+        messageBytes: encode('end')
+    })
+    await messages.upsert({
+        id: 'BEFORE',
+        threadJid: PEER,
+        fromMe: false,
+        timestampMs: window.fromMs - 1_000,
+        messageBytes: encode('before')
+    })
+
+    const conversations = await collectCoexHistory(
+        createStoreCoexHistorySource({ threads, messages }),
+        window
+    )
+
+    const ids = conversations[0]?.messages?.map((entry) => entry.message?.key?.id)
+    assert.deepEqual([...(ids ?? [])].sort(), ['EDGE-END', 'EDGE-START'])
+})
+
+test('the default store source fails a chat it cannot read past one timestamp instead of returning part of it', async () => {
+    const threads = new WaThreadMemoryStore()
+    await threads.upsert({ jid: PEER })
+    const encode = proto.Message.encode({ conversation: 'x' }).finish()
+    const messages = {
+        listByThread: async (_thread: string, limit = 1_000) =>
+            Array.from({ length: limit }, (_, index) => ({
+                id: `S${index}`,
+                threadJid: PEER,
+                fromMe: false,
+                timestampMs: WINDOW.toMs - 5,
+                messageBytes: encode
+            }))
+    } as unknown as WaMessageMemoryStore
+
+    await assert.rejects(
+        collectCoexHistory(createStoreCoexHistorySource({ threads, messages }), WINDOW),
+        /more than 64000 messages at one timestamp/
+    )
+})
+
 test('the default store source yields nothing for empty stores', async () => {
     const source = createStoreCoexHistorySource({
         threads: new WaThreadMemoryStore(),
