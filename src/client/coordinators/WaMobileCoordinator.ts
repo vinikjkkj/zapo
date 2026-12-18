@@ -586,7 +586,8 @@ export class WaMobileCoordinator {
      *
      * @throws {WaCoexError} `identity_diverged` when the prekey upload that follows the rotation
      * kept failing: the local identity is then new while the server still holds the old one, the
-     * account stays flagged `HOSTED`, and calling this again runs the unpairing once more.
+     * account stays flagged `HOSTED`, and calling this again uploads that identity, without
+     * rotating it again. After `reconnect_failed` the client is closed: `connect()` finishes the login.
      */
     async disconnectBusinessPlatform(): Promise<void> {
         await this.runCoexOperation('disconnect business platform', () =>
@@ -665,19 +666,11 @@ export class WaMobileCoordinator {
      * @throws when the recovery fails, `identity_diverged` once the upload retries are spent.
      */
     recoverBeforeOpen(): Promise<void> | null {
-        if (!this.isRecoverable()) {
-            return null
-        }
-        return this.recover()
-    }
-
-    /** A mobile primary that tracks nothing yet and has nowhere to read a record from has none. */
-    private isRecoverable(): boolean {
-        return (
+        const canHaveOne =
             this.isMobilePrimary() &&
             Boolean(this.authClient.getCurrentCredentials()?.meJid) &&
             (this.persistence !== undefined || this.epoch?.pendingTransition !== undefined)
-        )
+        return canHaveOne ? this.recover() : null
     }
 
     private async recover(): Promise<void> {
@@ -1104,17 +1097,44 @@ export class WaMobileCoordinator {
 
     /**
      * Applies `update` to the latest coex products and persists the epoch when it returns a
-     * new array; the commits run in turn, so none is lost to another.
+     * new array; the commits run in turn, so none is lost to another. A save the persistence
+     * refuses leaves a refusal in effect until it is saved, but takes a grant back: a consent
+     * the caller was told failed must not authorize a history transfer.
      */
     private async updateCoexProducts(
         update: (products: readonly CoexProductState[]) => readonly CoexProductState[]
     ): Promise<readonly CoexProductState[]> {
+        let previous: readonly CoexProductState[] = []
         let next: readonly CoexProductState[] = []
-        await this.commitEpoch((epoch) => {
-            const current = epoch.coexProducts ?? []
-            next = update(current)
-            return next === current ? epoch : { ...epoch, coexProducts: next }
-        })
+        try {
+            await this.commitEpoch((epoch) => {
+                previous = epoch.coexProducts ?? []
+                next = update(previous)
+                return next === previous ? epoch : { ...epoch, coexProducts: next }
+            })
+        } catch (error) {
+            const grants = next.filter(
+                (written) =>
+                    written.chatHistorySharedTs > 0 &&
+                    findCoexProduct(previous, written) !== written
+            )
+            if (grants.length > 0) {
+                await this.commitEpoch((epoch) => {
+                    let products = epoch.coexProducts ?? []
+                    for (const written of grants) {
+                        if (findCoexProduct(products, written) === written) {
+                            products = restoreCoexProduct(
+                                products,
+                                written,
+                                findCoexProduct(previous, written)
+                            )
+                        }
+                    }
+                    return { ...epoch, coexProducts: products }
+                }).catch(() => undefined)
+            }
+            throw error
+        }
         return next
     }
 

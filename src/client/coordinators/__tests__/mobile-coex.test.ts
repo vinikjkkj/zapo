@@ -2867,6 +2867,26 @@ test('a failed connect leaves the consent decision made while it ran', async () 
     assert.equal(product?.chatHistorySharedTs, 0, 'the refusal stands, not the earlier grant')
 })
 
+test('a grant whose save was refused is taken back, a refusal is not', async () => {
+    const failingSaves = { count: 1 }
+    const harness = await createHarness({
+        failingSaves,
+        epoch: { rawId: 3, currentKeyIndex: 0, companions: [], coexProducts: [consented(1, 99)] }
+    })
+
+    await assert.rejects(() => harness.coordinator.grantCoexHistoryConsent(3), /disk full/)
+    assert.deepEqual(
+        await harness.coordinator.listCoexProducts(),
+        [consented(1, 99)],
+        'the grant that failed is not in effect'
+    )
+
+    failingSaves.count = 1
+    await assert.rejects(() => harness.coordinator.declineCoexHistoryConsent(1), /disk full/)
+    const [product] = await harness.coordinator.listCoexProducts()
+    assert.equal(product.chatHistorySharedTs, 0, 'the refusal holds until it is saved')
+})
+
 test('a refused save of the epoch is saved again by the next change, even one that changes nothing', async () => {
     const failingSaves = { count: 1 }
     const harness = await createHarness({
