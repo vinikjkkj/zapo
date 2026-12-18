@@ -266,8 +266,12 @@ test('contact username writer keeps going after a batch whose store read throws'
     const { contactStore, options } = queuedStore()
     await contactStore.upsert({ jid: '5511@s.whatsapp.net', lastUpdatedMs: 1 })
     const getByJid = contactStore.getByJid.bind(contactStore)
+    let failed = false
     contactStore.getByJid = async (jid) => {
-        if (jid === '5599@s.whatsapp.net') throw new Error('store down')
+        if (jid === '5599@s.whatsapp.net' && !failed) {
+            failed = true
+            throw new Error('store down')
+        }
         return getByJid(jid)
     }
     const writer = createContactUsernameWriter({ ...options, logger: createNoopLogger() })
@@ -276,6 +280,73 @@ test('contact username writer keeps going after a batch whose store read throws'
     await writer.drain(1_000)
     await options.flushContacts()
     assert.equal((await getByJid('5511@s.whatsapp.net'))?.username, 'y')
+})
+
+test('contact username writer retries the deletes of a batch that failed part way', async () => {
+    const { contactStore, state, options } = queuedStore()
+    for (const n of [1, 2]) {
+        state.queued.push({
+            jid: `${n}@lid`,
+            phoneNumber: `55${n}@s.whatsapp.net`,
+            username: `old${n}`,
+            lastUpdatedMs: 1
+        })
+    }
+    const flushContacts = options.flushContacts
+    let calls = 0
+    const writer = createContactUsernameWriter({
+        ...options,
+        deleteRetryDelayMs: 1,
+        flushContacts: async () => {
+            calls += 1
+            // 1@lid is deferred on a stalled queue, then the flush for 2@lid fails.
+            if (calls <= 2) return { remaining: 1 }
+            if (calls === 3) throw new Error('store down')
+            return flushContacts()
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([
+        { jid: '1@lid', username: null },
+        { jid: '2@lid', username: null }
+    ])
+    await writer.drain(1_000)
+    await flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
+    assert.equal((await contactStore.getByJid('2@lid'))?.username, undefined)
+})
+
+test('contact username writer stops flushing and reading once a drain cancels it', async () => {
+    const { contactStore, options } = queuedStore()
+    let reads = 0
+    contactStore.getByJid = async () => {
+        reads += 1
+        return null
+    }
+    let flushes = 0
+    let releaseFlush: () => void = () => undefined
+    const flushGate = new Promise<void>((resolve) => {
+        releaseFlush = resolve
+    })
+    const writer = createContactUsernameWriter({
+        ...options,
+        flushContacts: async () => {
+            flushes += 1
+            await flushGate
+            return { remaining: 0 }
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([
+        { jid: '1@lid', username: null },
+        { jid: '2@lid', username: null },
+        { jid: '5511@s.whatsapp.net', username: 'x' }
+    ])
+    await writer.drain(20)
+    releaseFlush()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(flushes, 1)
+    assert.equal(reads, 0)
 })
 
 test('contact username writer cancels running work when the drain runs out of time', async () => {

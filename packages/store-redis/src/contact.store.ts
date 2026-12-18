@@ -70,11 +70,15 @@ export class WaContactRedisStore extends BaseRedisStore implements WaContactStor
             for (const [field, value] of Object.entries(newFields)) {
                 merged[field] = value
             }
-            if (record.username === null && merged.username !== undefined) {
+            // Write only the fields this record sets, in one transaction with
+            // the username delete, so a concurrent upsert cannot write back a
+            // username it merely read.
+            const transaction = this.redis.multi().hset(key, newFields)
+            if (record.username === null) {
                 delete merged.username
-                await this.redis.hdel(key, 'username')
+                transaction.hdel(key, 'username')
             }
-            await this.redis.hset(key, merged)
+            await transaction.exec()
             mergedRecord = hashToRecord(merged)
         } else {
             await this.redis.hset(key, newFields)

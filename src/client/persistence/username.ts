@@ -32,9 +32,13 @@ interface WaApplyContactUsernamesOptions {
 /** Flush attempts before a read. Each one is bounded by the write-behind flush timeout. */
 const FLUSH_ATTEMPTS = 2
 
-async function drainQueuedContacts(options: WaApplyContactUsernamesOptions): Promise<boolean> {
+async function drainQueuedContacts(
+    options: WaApplyContactUsernamesOptions,
+    isCancelled: () => boolean
+): Promise<boolean> {
     if (!options.flushContacts) return true
     for (let attempt = 0; attempt < FLUSH_ATTEMPTS; attempt += 1) {
+        if (isCancelled()) return false
         const result = await options.flushContacts()
         if (result.remaining === 0) return true
     }
@@ -76,7 +80,10 @@ export async function applyContactUsernames(
             })
             continue
         }
-        const drained = await drainQueuedContacts(options)
+        // A cancelled batch stops before any further flush or store read.
+        if (isCancelled()) return deferred
+        const drained = await drainQueuedContacts(options, isCancelled)
+        if (isCancelled()) return deferred
         if (!drained && update.username === null) {
             deferred.push(update)
             continue
@@ -121,12 +128,21 @@ interface WaContactUsernameWriterOptions extends WaApplyContactUsernamesOptions 
 const DEFAULT_BATCH_TIMEOUT_MS = 30_000
 const DEFAULT_DELETE_RETRY_DELAY_MS = 1_000
 
-/** Resolves `true` when `promise` settles (either way) first, `false` after `timeoutMs`. */
-async function settlesWithin(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+/**
+ * Resolves `true` when `promise` settles (either way) first, `false` after
+ * `timeoutMs`. With `keepAlive` the timer holds the process open, so a caller
+ * awaiting the result (the shutdown drain) always gets it; background waits
+ * leave it unreferenced.
+ */
+async function settlesWithin(
+    promise: Promise<unknown>,
+    timeoutMs: number,
+    keepAlive = false
+): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined
     const timeout = new Promise<false>((resolve) => {
         timer = setTimeout(() => resolve(false), timeoutMs)
-        timer.unref?.()
+        if (!keepAlive) timer.unref?.()
     })
     try {
         return await Promise.race([
@@ -186,14 +202,19 @@ export function createContactUsernameWriter(
                 message: toError(error).message
             })
         })
-        let deferred: readonly WaContactUsernameUpdate[]
+        let deferred: readonly WaContactUsernameUpdate[] | null
         if (await settlesWithin(work, batchTimeoutMs)) {
-            deferred = await work.catch(() => [])
+            deferred = await work.catch(() => null)
         } else {
-            // Stop its late writes and keep the whole batch for a retry: applying
-            // an update twice is harmless, and a newer one still replaces it.
-            cancelled = true
+            deferred = null
             options.logger.warn('contact username batch timed out', { count: pending.length })
+        }
+        if (deferred === null) {
+            // A batch that failed or timed out may have stopped part way:
+            // stop any late writes and keep the whole batch for a retry.
+            // Applying an update twice is harmless, and a newer one still
+            // replaces it.
+            cancelled = true
             deferred = pending
         }
         if (deferred.length === 0 || runGeneration !== generation) return
@@ -247,7 +268,7 @@ export function createContactUsernameWriter(
                 if (retryTimer) retryNow()
                 const current = chain
                 const remainingMs = deadline - Date.now()
-                if (remainingMs <= 0 || !(await settlesWithin(current, remainingMs))) break
+                if (remainingMs <= 0 || !(await settlesWithin(current, remainingMs, true))) break
                 if (current === chain && pendingRetries.size === 0 && !retryTimer) return
             }
             options.logger.warn('contact username writes still pending after drain', {
