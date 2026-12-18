@@ -262,6 +262,55 @@ test('contact username writer applies batches in arrival order', async () => {
     assert.equal((await getByJid('1@lid'))?.username, 'later')
 })
 
+test('contact username writer keeps deletes when slow flushes outlast the batch timeout', async () => {
+    const { contactStore, state, options } = queuedStore()
+    for (const n of [1, 2, 3, 4]) {
+        state.queued.push({
+            jid: `${n}@lid`,
+            phoneNumber: `55${n}@s.whatsapp.net`,
+            username: `old${n}`,
+            lastUpdatedMs: 1
+        })
+    }
+    state.stalled = true
+    const flushContacts = options.flushContacts
+    const writer = createContactUsernameWriter({
+        ...options,
+        // Each stalled flush takes longer than a whole batch may run.
+        flushContacts: async () => {
+            if (state.stalled) await new Promise((resolve) => setTimeout(resolve, 30))
+            return flushContacts()
+        },
+        logger: createNoopLogger(),
+        batchTimeoutMs: 20,
+        deleteRetryDelayMs: 1
+    })
+    writer.write([
+        { jid: '1@lid', username: null },
+        { jid: '2@lid', username: null },
+        { jid: '3@lid', username: null },
+        { jid: '4@lid', username: null }
+    ])
+    // A newer set during the stall replaces the pending delete for 3@lid.
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    writer.write([{ jid: '3@lid', username: 'newer' }])
+    setTimeout(() => {
+        state.stalled = false
+    }, 150)
+    await writer.drain(3_000)
+    // Let any abandoned flush or read finish: its writes are cancelled.
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    await flushContacts()
+    assert.deepEqual(
+        await Promise.all(
+            ['1@lid', '2@lid', '3@lid', '4@lid'].map(
+                async (jid) => (await contactStore.getByJid(jid))?.username
+            )
+        ),
+        [undefined, undefined, 'newer', undefined]
+    )
+})
+
 test('contact username writer retries a timed-out batch and cancels its late writes', async () => {
     const { contactStore, options } = queuedStore()
     await contactStore.upsertBatch([
