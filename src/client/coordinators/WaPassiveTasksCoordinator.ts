@@ -72,6 +72,7 @@ export class WaPassiveTasksCoordinator {
     private passiveTasksPromise: Promise<void> | null
     private pqUploadPromise: Promise<void> | null
     private preKeyUploadTail: Promise<void>
+    private pqHolds = 0
     private pqReplenishPromise: Promise<void> | null
     /** Bumped by every accepted SET; a pool fill belongs to the value it started under. */
     private pqSetGeneration: number
@@ -136,12 +137,36 @@ export class WaPassiveTasksCoordinator {
     }
 
     /**
-     * Resolves once the post-connect tasks in flight (if any) are done. They work
-     * from a prefetched Signal key bundle, so anything that replaces the identity
-     * waits here first.
+     * Resolves once the post-connect run in flight (if any) is done. It works from a
+     * prefetched Signal key bundle, so anything that replaces the identity waits here first.
+     * The post-quantum uploads it starts run on their own: {@link holdPqWork} covers them.
      */
     public whenIdle(): Promise<void> {
         return this.passiveTasksPromise ?? Promise.resolve()
+    }
+
+    /**
+     * Keeps post-quantum prekey work off the identity while it is replaced: resolves once the
+     * upload running is done, refuses new ones until the returned release is called, and makes
+     * that release supersede any pool fill that began under the old identity. The next login
+     * provisions the pool again, since the replacement clears the migrated marker.
+     */
+    public async holdPqWork(): Promise<() => void> {
+        this.pqHolds += 1
+        await Promise.allSettled([
+            this.pqUploadPromise,
+            this.pqReplenishPromise,
+            this.preKeyUploadTail
+        ])
+        let released = false
+        return () => {
+            if (released) {
+                return
+            }
+            released = true
+            this.pqHolds -= 1
+            this.pqSetGeneration += 1
+        }
     }
 
     public async handlePreKeyLowNotification(): Promise<void> {
@@ -366,7 +391,7 @@ export class WaPassiveTasksCoordinator {
     /** Single-flight: a concurrent caller waits for the run already going. */
     private uploadPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
+        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqHolds > 0) {
             return Promise.resolve()
         }
         this.pqUploadPromise ??= this.runPreKeyUploadExclusive(() =>
@@ -470,7 +495,9 @@ export class WaPassiveTasksCoordinator {
                     identityPrivKey
                 )
                 const uploaded = await this.runPreKeyUploadExclusive(async () =>
-                    generation === this.pqSetGeneration && (await pqStore.getPqMigrated())
+                    generation === this.pqSetGeneration &&
+                    this.pqHolds === 0 &&
+                    (await pqStore.getPqMigrated())
                         ? this.addStoredPqPreKeys(pqStore, keys)
                         : false
                 )
@@ -497,7 +524,7 @@ export class WaPassiveTasksCoordinator {
     /** One batch for a post-quantum low-pool notification; a no-op before the first upload. */
     private replenishPqPreKeys(): Promise<void> {
         const pqStore = this.pqStore
-        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled()) {
+        if (!pqStore || !this.pqPolicy.isKeyUploadEnabled() || this.pqHolds > 0) {
             return Promise.resolve()
         }
         this.pqReplenishPromise ??= this.runPreKeyUploadExclusive(() =>

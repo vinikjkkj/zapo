@@ -630,6 +630,63 @@ test(
     }
 )
 
+test(
+    'holding the post-quantum work stops new uploads and the pool fill until released',
+    { skip },
+    async () => {
+        const harness = await buildHarness({ batchSize: 5, maxKeys: 20 })
+        harness.coordinator.startPassiveTasksAfterConnect()
+        await waitFor(
+            async () => await harness.preKeyStore.getPqMigrated(),
+            'first upload did not finish'
+        )
+        const sentBeforeHold = harness.pqSent().length
+
+        const release = await harness.coordinator.holdPqWork()
+        await harness.coordinator.handlePqPreKeyLowNotification()
+        harness.releaseOffline()
+        await delay(50)
+
+        assert.equal(harness.pqSent().length, sentBeforeHold, 'nothing goes out while held')
+
+        release()
+        release()
+        await delay(50)
+        assert.equal(harness.pqSent().length, sentBeforeHold, 'the fill that began before is gone')
+
+        await harness.coordinator.handlePqPreKeyLowNotification()
+        assert.equal(harness.pqSent().length, sentBeforeHold + 1, 'new work runs again')
+    }
+)
+
+test('holding the post-quantum work waits for the upload already running', { skip }, async () => {
+    let answer!: () => void
+    const answered = new Promise<void>((resolve) => {
+        answer = resolve
+    })
+    const harness = await buildHarness({
+        respond: async () => {
+            await answered
+            return RESULT
+        }
+    })
+    harness.coordinator.startPassiveTasksAfterConnect()
+    await waitFor(() => harness.pqSent().length === 1, 'no upload was sent')
+
+    let held = false
+    const holding = harness.coordinator.holdPqWork().then((release) => {
+        held = true
+        return release
+    })
+    await delay(30)
+    assert.equal(held, false, 'the upload in flight is not cut short')
+
+    answer()
+    const release = await holding
+    assert.equal(await harness.preKeyStore.getPqMigrated(), true)
+    release()
+})
+
 test('a low-pool notification adds one batch of keys', { skip }, async () => {
     const harness = await buildHarness({ batchSize: 4 })
     await harness.preKeyStore.setPqMigrated(true)
