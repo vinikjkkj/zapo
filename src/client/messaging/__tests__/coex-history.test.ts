@@ -168,6 +168,24 @@ test('collectCoexHistory keeps only in-window, non-ephemeral, non-view-once chat
                     viewOnceMessage: { message: { imageMessage: {} } }
                 }),
                 historyMessage('VIEW-ONCE-FLAG', NOW - DAY, { videoMessage: { viewOnce: true } }),
+                historyMessage('NESTED-VIEW-ONCE', NOW - DAY, {
+                    deviceSentMessage: {
+                        destinationJid: PEER,
+                        message: { viewOnceMessageV2: { message: { imageMessage: {} } } }
+                    }
+                }),
+                historyMessage('NESTED-EPHEMERAL', NOW - DAY, {
+                    deviceSentMessage: {
+                        destinationJid: PEER,
+                        message: { ephemeralMessage: { message: { conversation: 'x' } } }
+                    }
+                }),
+                historyMessage('NESTED-PLAIN', NOW - 4 * DAY, {
+                    deviceSentMessage: {
+                        destinationJid: PEER,
+                        message: { imageMessage: {} }
+                    }
+                }),
                 historyMessage('PROTOCOL', NOW - DAY, {
                     protocolMessage: {
                         type: proto.Message.ProtocolMessage.Type.EPHEMERAL_SETTING
@@ -191,7 +209,7 @@ test('collectCoexHistory keeps only in-window, non-ephemeral, non-view-once chat
             conversation.messages?.map((entry) => entry.message?.key?.id)
         ]),
         [
-            [PEER, ['EDGE-FROM', 'A', 'B', 'EDGE-TO']],
+            [PEER, ['EDGE-FROM', 'NESTED-PLAIN', 'A', 'B', 'EDGE-TO']],
             ['5511777777777@lid', ['L']]
         ]
     )
@@ -237,6 +255,9 @@ test('chunkCoexHistory splits at the message cap, continues a chat across chunks
             ]
         ]
     )
+    for (const size of [0, -3, Number.NaN, 2.5, Number.POSITIVE_INFINITY]) {
+        assert.throws(() => chunkCoexHistory([chat('a', 1)], size), RangeError, String(size))
+    }
     assert.equal(chunkCoexHistory([], 5).length, 1)
     assert.deepEqual(chunkCoexHistory([], 5)[0], [])
     assert.equal(chunkCoexHistory([chat('x', 5)], 5).length, 1)
@@ -291,6 +312,30 @@ test('the default store source reads 1:1 threads, pages back to the window and d
     assert.equal(first?.message?.key?.fromMe, true)
     assert.equal(first?.message?.key?.remoteJid, PEER)
     assert.equal(first?.message?.message?.conversation, 'm0')
+})
+
+test('the default store source reads past more equal-timestamp messages than a page holds', async () => {
+    const messages = new WaMessageMemoryStore()
+    const threads = new WaThreadMemoryStore()
+    await threads.upsert({ jid: PEER })
+    const encode = (text: string) => proto.Message.encode({ conversation: text }).finish()
+    const total = 2_600
+    for (let index = 0; index < total; index += 1) {
+        await messages.upsert({
+            id: `T${index}`,
+            threadJid: PEER,
+            fromMe: false,
+            timestampMs: WINDOW.toMs - 5,
+            messageBytes: encode(`t${index}`)
+        })
+    }
+
+    const yielded: Proto.IConversation[] = []
+    for await (const conversation of createStoreCoexHistorySource({ threads, messages })(WINDOW)) {
+        yielded.push(conversation)
+    }
+
+    assert.equal(yielded[0]?.messages?.length, total)
 })
 
 test('the default store source yields nothing for empty stores', async () => {

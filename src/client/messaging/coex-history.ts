@@ -3,7 +3,7 @@ import { findCoexProduct } from '@client/persistence/coex-consent'
 import type { CoexProductState } from '@client/persistence/companion-host'
 import type { Logger } from '@infra/log/types'
 import { pickIncomingExpirationSeconds } from '@message/context-info'
-import { isViewOnceMessage } from '@message/encode/content'
+import { isViewOnceMessage, unwrapMessageOnce } from '@message/encode/content'
 import { proto, type Proto } from '@proto'
 import { WA_COEX_HISTORY_DEFAULTS, WA_COEX_PRODUCT_ENTRYPOINT } from '@protocol/constants'
 import { isLidJid, isUserJid } from '@protocol/jid'
@@ -13,6 +13,8 @@ import { longToNumber } from '@util/primitives'
 
 const DAY_MS = 86_400_000
 const STORE_PAGE_SIZE = 1_000
+/** Most a single store read grows to, to get past more equal-timestamp messages than a page holds. */
+const STORE_MAX_PAGE_SIZE = 64 * STORE_PAGE_SIZE
 
 const RESPONSE_CODES =
     proto.Message.PeerDataOperationRequestResponseMessage.PeerDataOperationResult
@@ -128,6 +130,16 @@ function messageTimestampMs(info: Proto.IWebMessageInfo): number | null {
     return seconds > 0 ? seconds * 1_000 : null
 }
 
+/** `true` when any envelope layer is a protocol message, an ephemeral or a view-once one. */
+function hasUnshareableLayer(message: Proto.IMessage): boolean {
+    for (let layer: Proto.IMessage | null = message; layer; layer = unwrapMessageOnce(layer)) {
+        if (layer.protocolMessage || layer.ephemeralMessage || isViewOnceMessage(layer)) {
+            return true
+        }
+    }
+    return false
+}
+
 function isShareableHistoryMessage(
     info: Proto.IWebMessageInfo,
     window: WaCoexHistoryWindow
@@ -137,16 +149,13 @@ function isShareableHistoryMessage(
         return false
     }
     const message = info.message
-    if (!message || message.protocolMessage) {
+    if (!message || hasUnshareableLayer(message)) {
         return false
     }
-    if (message.ephemeralMessage || (pickIncomingExpirationSeconds(message) ?? 0) > 0) {
+    if ((pickIncomingExpirationSeconds(message) ?? 0) > 0) {
         return false
     }
-    if (info.ephemeralDuration || info.ephemeralStartTimestamp) {
-        return false
-    }
-    return !isViewOnceMessage(message)
+    return !info.ephemeralDuration && !info.ephemeralStartTimestamp
 }
 
 /**
@@ -199,6 +208,11 @@ export function chunkCoexHistory(
     conversations: readonly Proto.IConversation[],
     chunkMessages: number
 ): readonly (readonly Proto.IConversation[])[] {
+    if (!Number.isInteger(chunkMessages) || chunkMessages < 1) {
+        throw new RangeError(
+            `chunkMessages must be a whole number of at least 1, got ${chunkMessages}`
+        )
+    }
     const chunks: Proto.IConversation[][] = []
     let current: Proto.IConversation[] = []
     let room = chunkMessages
@@ -247,8 +261,9 @@ async function readThreadMessagesInWindow(
     const found: Proto.IHistorySyncMsg[] = []
     const seen = new Set<string>()
     let before = window.toMs + 1
+    let pageSize = STORE_PAGE_SIZE
     for (;;) {
-        const page = await messages.listByThread(threadJid, STORE_PAGE_SIZE, before)
+        const page = await messages.listByThread(threadJid, pageSize, before)
         let fresh = 0
         for (const record of page) {
             if (seen.has(record.id)) {
@@ -265,13 +280,16 @@ async function readThreadMessagesInWindow(
             }
         }
         const oldest = page.length > 0 ? page[page.length - 1].timestampMs : undefined
-        if (
-            page.length < STORE_PAGE_SIZE ||
-            fresh === 0 ||
-            oldest === undefined ||
-            oldest < window.fromMs
-        ) {
+        if (page.length < pageSize || oldest === undefined || oldest < window.fromMs) {
             return found
+        }
+        if (fresh === 0) {
+            // The page lies inside one timestamp: read it again wider, to reach past the tie.
+            if (pageSize >= STORE_MAX_PAGE_SIZE) {
+                return found
+            }
+            pageSize *= 2
+            continue
         }
         before = oldest + 1
     }
