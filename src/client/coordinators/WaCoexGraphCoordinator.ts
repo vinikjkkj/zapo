@@ -46,6 +46,7 @@ export type WaCoexSmbTokenErrorCode =
     | 'iq_failed'
     | 'nonce_timeout'
     | 'invalid_response'
+    | 'superseded'
 
 /** Failure to obtain the SMB access token through the WhatsApp session. */
 export class WaCoexSmbTokenError extends Error {
@@ -80,11 +81,20 @@ interface NonceWaiter {
     /** Starts the timeout; a nonce that already arrived is kept. */
     readonly arm: () => void
     readonly cancel: () => void
+    /** Fails the wait: a newer handshake took over the notification. */
+    readonly supersede: () => void
 }
 
 interface CachedSmbSession {
     readonly session: WaSmbSession
     readonly selfJid: string
+}
+
+/** An acquisition in flight, tied to the account it runs for and the invalidation it started under. */
+interface SmbAcquisition {
+    readonly selfJid: string
+    readonly generation: number
+    readonly promise: Promise<CachedSmbSession>
 }
 
 /**
@@ -101,7 +111,9 @@ export class WaCoexGraphCoordinator {
     private readonly retryDelaysMs: readonly number[]
     private readonly nonceTimeoutMs: number
     private cached: CachedSmbSession | null = null
-    private acquiring: Promise<CachedSmbSession> | null = null
+    private acquiring: SmbAcquisition | null = null
+    /** Bumped by every invalidation: an acquisition that started before it is stale. */
+    private generation = 0
     private nonceWaiter: NonceWaiter | null = null
 
     public constructor(deps: WaCoexGraphCoordinatorDeps) {
@@ -125,9 +137,11 @@ export class WaCoexGraphCoordinator {
     }
 
     /**
-     * Returns the cached SMB session or runs the nonce handshake, shared by concurrent callers.
+     * Returns the cached SMB session or runs the nonce handshake, shared by concurrent callers
+     * of the same account. A handshake an invalidation overtook is discarded, not cached.
      *
-     * @throws {WaCoexSmbTokenError} when the handshake fails.
+     * @throws {WaCoexSmbTokenError} when the handshake fails, `superseded` when an
+     * invalidation overtook it.
      */
     public async getSmbSession(
         options: { readonly forceRefresh?: boolean } = {}
@@ -136,20 +150,45 @@ export class WaCoexGraphCoordinator {
         if (!options.forceRefresh && this.cached?.selfJid === selfJid) {
             return this.cached.session
         }
-        this.acquiring ??= this.acquireSmbSession(selfJid)
-            .then((cached) => {
-                this.cached = cached
-                return cached
-            })
-            .finally(() => {
-                this.acquiring = null
-            })
-        return (await this.acquiring).session
+        let acquisition = this.acquiring
+        if (
+            !acquisition ||
+            acquisition.selfJid !== selfJid ||
+            acquisition.generation !== this.generation
+        ) {
+            acquisition = this.startAcquisition(selfJid)
+        }
+        return (await acquisition.promise).session
     }
 
-    /** Drops the cached token so the next call runs the handshake again. */
+    private startAcquisition(selfJid: string): SmbAcquisition {
+        const generation = this.generation
+        const promise = this.acquireSmbSession(selfJid).then((cached) => {
+            if (generation !== this.generation) {
+                throw new WaCoexSmbTokenError(
+                    'superseded',
+                    'the smb session was invalidated while it was being obtained'
+                )
+            }
+            this.cached = cached
+            return cached
+        })
+        const acquisition: SmbAcquisition = { selfJid, generation, promise }
+        this.acquiring = acquisition
+        void promise
+            .finally(() => {
+                if (this.acquiring === acquisition) {
+                    this.acquiring = null
+                }
+            })
+            .catch(() => undefined)
+        return acquisition
+    }
+
+    /** Drops the cached token and the handshake in flight, so the next call runs a new one. */
     public invalidateSmbSession(): void {
         this.cached = null
+        this.generation += 1
     }
 
     /**
@@ -163,6 +202,7 @@ export class WaCoexGraphCoordinator {
         docId: string,
         variables: Readonly<Record<string, unknown>>
     ): Promise<WaCoexGraphData> {
+        const selfJid = this.requireSelfJid()
         const session = await this.getSmbSession()
         try {
             return await this.graphClient.execute({
@@ -172,6 +212,15 @@ export class WaCoexGraphCoordinator {
             })
         } catch (error) {
             if (!(error instanceof WaMetaGraphError) || !error.isOAuthError) {
+                throw error
+            }
+            if (this.requireSelfJid() !== selfJid) {
+                this.logger.debug(
+                    'smb access token rejected after an account change, not renewing',
+                    {
+                        docId
+                    }
+                )
                 throw error
             }
             this.logger.debug('smb access token rejected, renewing', { docId })
@@ -305,6 +354,7 @@ export class WaCoexGraphCoordinator {
     }
 
     private openNonceWaiter(): NonceWaiter {
+        this.nonceWaiter?.supersede()
         let settled = false
         let timer: ReturnType<typeof setTimeout> | undefined
         let resolvePromise!: (nonce: string) => void
@@ -341,6 +391,16 @@ export class WaCoexGraphCoordinator {
                 if (this.nonceWaiter === waiter) {
                     this.nonceWaiter = null
                 }
+            },
+            supersede: () => {
+                settled = true
+                clearTimeout(timer)
+                rejectPromise(
+                    new WaCoexSmbTokenError(
+                        'superseded',
+                        'a newer smb handshake took over the nonce'
+                    )
+                )
             }
         }
         this.nonceWaiter = waiter

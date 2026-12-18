@@ -546,6 +546,94 @@ test('callGraph renews the token once on OAuth error 190 and retries', async () 
     assert.equal((await harness.coordinator.getSmbSession()).accessToken, 'token-2')
 })
 
+test('an invalidation overtakes the handshake in flight and its token is never cached', async () => {
+    let started = 0
+    const harness = createHarness({
+        script: ({ context }) => {
+            if (context === 'coex.smb-nonce-request') {
+                started += 1
+                if (started === 2) {
+                    void deliverLater(() =>
+                        harness.deliverNotification(nonceNotification('NONCE-2'))
+                    )
+                }
+                return RESULT
+            }
+            return sessionResult('token-new')
+        }
+    })
+
+    const first = harness.coordinator.getSmbSession()
+    const firstFailed = assert.rejects(
+        first,
+        (error: unknown) => error instanceof WaCoexSmbTokenError && error.code === 'superseded'
+    )
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    harness.coordinator.invalidateSmbSession()
+    const second = await harness.coordinator.getSmbSession()
+
+    await firstFailed
+    assert.equal(second.accessToken, 'token-new')
+    assert.equal(await harness.coordinator.getSmbSession(), second)
+    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 2)
+})
+
+test('an account that asks while another one is still being served gets its own handshake', async () => {
+    let started = 0
+    const harness = createHarness({
+        script: ({ context, node }) => {
+            if (context === 'coex.smb-nonce-request') {
+                started += 1
+                if (started === 2) {
+                    void deliverLater(() =>
+                        harness.deliverNotification(nonceNotification('NONCE-B'))
+                    )
+                }
+                return RESULT
+            }
+            return sessionResult(
+                node.attrs.from === '5511888888888@s.whatsapp.net' ? 'token-b' : 'token-a'
+            )
+        }
+    })
+
+    const first = harness.coordinator.getSmbSession()
+    const firstFailed = assert.rejects(first, WaCoexSmbTokenError)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    harness.state.meJid = '5511888888888@s.whatsapp.net'
+    const second = await harness.coordinator.getSmbSession()
+
+    await firstFailed
+    assert.equal(second.accessToken, 'token-b')
+    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 2)
+})
+
+test('callGraph does not renew a rejected token with the handshake of another account', async () => {
+    const oauth = new WaMetaGraphError('oauth_error', 'meta graph error 190: expired', {
+        errors: [{ message: 'expired', errorCode: 190 }]
+    })
+    const harness = createHarness({
+        script: ({ context }) => {
+            if (context === 'coex.smb-nonce-request') {
+                void deliverLater(() => harness.deliverNotification(nonceNotification('NONCE-1')))
+                return RESULT
+            }
+            return sessionResult('token-a')
+        },
+        graph: () => {
+            harness.state.meJid = '5511888888888@s.whatsapp.net'
+            return oauth
+        }
+    })
+
+    await assert.rejects(
+        () => harness.coordinator.callGraph('123', {}),
+        (error: unknown) => error === oauth
+    )
+    assert.equal(harness.graphRequests.length, 1, 'no retry under the other account')
+    assert.equal(harness.queriesFor('coex.smb-nonce-request').length, 1)
+})
+
 test('callGraph gives up when the renewed token is rejected too', async () => {
     const oauth = new WaMetaGraphError('oauth_error', 'meta graph error 190: expired', {
         errors: [{ message: 'expired', errorCode: 190 }]
