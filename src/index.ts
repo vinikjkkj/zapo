@@ -304,7 +304,8 @@ export type {
     WaSendStickerPackMessage,
     WaSendStickerPackStickerInput,
     WaSendStickerPackTrayIcon,
-    WaSendTextMessage
+    WaSendTextMessage,
+    WaSendUnscheduleMessage
 } from '@message/types'
 export {
     getContentType,

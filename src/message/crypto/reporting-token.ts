@@ -125,7 +125,8 @@ function isMessageReportingTokenCompatible(message: Proto.IMessage): boolean {
         !message.reactionMessage &&
         !message.encReactionMessage &&
         !message.encEventResponseMessage &&
-        !message.pollUpdateMessage
+        !message.pollUpdateMessage &&
+        message.protocolMessage?.type !== proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE
     )
 }
 

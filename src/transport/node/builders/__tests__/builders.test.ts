@@ -17,6 +17,7 @@ import {
     WA_USYNC_MODES,
     WA_XMLNS
 } from '@protocol/constants'
+import { decodeBinaryNode, encodeBinaryNode } from '@transport/binary'
 import {
     buildAccountBlocklistSyncIq,
     buildAccountDevicesSyncIq,
@@ -62,6 +63,7 @@ import {
     buildGroupRetryMessageNode,
     buildGroupSenderKeyMessageNode,
     buildMetaNode,
+    buildScheduledMessageMetaNode,
     mergeMetaNodeAttrs
 } from '@transport/node/builders/message'
 import { buildOfflineBatchNode } from '@transport/node/builders/offline'
@@ -2411,6 +2413,26 @@ test('mergeMetaNodeAttrs folds several meta nodes into the first one', () => {
     assert.equal(input.length, 4)
 })
 
+test('mergeMetaNodeAttrs keeps the reveal key of a scheduled message meta node', () => {
+    const scheduled = buildScheduledMessageMetaNode({
+        revealKeyId: 'rk-1',
+        schedule: { revealKey: new Uint8Array(32).fill(7), scheduleAt: 1_800_000_000 }
+    })
+
+    const merged = mergeMetaNodeAttrs([buildMetaNode({ view_once: 'true' }), scheduled], {
+        sender_intent: 'hosted'
+    })
+
+    assert.equal(merged.length, 1)
+    assert.deepEqual(merged[0].attrs, {
+        view_once: 'true',
+        type: 'scheduled_message',
+        st: '1800000000',
+        sender_intent: 'hosted'
+    })
+    assert.deepEqual(merged[0].content, scheduled.content)
+})
+
 test('mergeMetaNodeAttrs puts a new meta node first when there is none and keeps the input', () => {
     const biz = buildButtonAddonNode('list')
     const input = [biz]
@@ -2562,4 +2584,43 @@ test('group retry enc carries session_type pq only for a version 4 ciphertext', 
         type: 'msg',
         count: '1'
     })
+})
+
+test('scheduled message meta node carries st and the reveal key', () => {
+    const revealKey = new Uint8Array(32).fill(7)
+    assert.deepEqual(
+        buildScheduledMessageMetaNode({
+            revealKeyId: 'rk-1',
+            schedule: { revealKey, scheduleAt: 1_800_000_000 }
+        }),
+        {
+            tag: 'meta',
+            attrs: { type: 'scheduled_message', st: '1800000000' },
+            content: [{ tag: 'key', attrs: { rkid: 'rk-1' }, content: revealKey }]
+        }
+    )
+})
+
+test('unschedule meta node carries only the reveal key id', () => {
+    assert.deepEqual(buildScheduledMessageMetaNode({ revealKeyId: 'rk-1' }), {
+        tag: 'meta',
+        attrs: { type: 'scheduled_message' },
+        content: [{ tag: 'key', attrs: { rkid: 'rk-1' }, content: undefined }]
+    })
+})
+
+test('scheduled message meta node survives a binary round trip', () => {
+    const revealKey = new Uint8Array(32).fill(9)
+    const decoded = decodeBinaryNode(
+        encodeBinaryNode(
+            buildScheduledMessageMetaNode({
+                revealKeyId: 'rk-1',
+                schedule: { revealKey, scheduleAt: 1_800_000_000 }
+            })
+        )
+    )
+    assert.deepEqual(decoded.attrs, { type: 'scheduled_message', st: '1800000000' })
+    assert.ok(Array.isArray(decoded.content))
+    assert.deepEqual(decoded.content[0].attrs, { rkid: 'rk-1' })
+    assert.deepEqual(decoded.content[0].content, revealKey)
 })
