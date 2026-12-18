@@ -53,11 +53,12 @@ export function parsePairDeviceResult(result: BinaryNode): PairDeviceResult {
     const wrapper = getFirstNodeChild(result)
     const find = (tag: string): BinaryNode | undefined =>
         findNodeChild(result, tag) ?? (wrapper ? findNodeChild(wrapper, tag) : undefined)
-    const retryTs = find(WA_NODE_TAGS.RETRY_TS)?.attrs.ts
+    const retryNode = find(WA_NODE_TAGS.RETRY_TS)
+    const retryTimestampSeconds = parseOptionalInt(retryNode?.attrs.ts) ?? null
     return {
         deviceJid: find(WA_NODE_TAGS.DEVICE)?.attrs.jid ?? null,
         companionPropsBytes: getNodeBytesContent(find(WA_NODE_TAGS.COMPANION_PROPS)) ?? null,
-        retryTimestampSeconds: parseOptionalInt(retryTs) ?? null,
-        malformedRetryTimestamp: retryTs !== undefined && parseOptionalInt(retryTs) === undefined
+        retryTimestampSeconds,
+        malformedRetryTimestamp: retryNode !== undefined && retryTimestampSeconds === null
     }
 }

@@ -111,4 +111,11 @@ test('parsePairDeviceResult flags a retry-ts that holds no timestamp', () => {
     }
     const missing = parsePairDeviceResult({ tag: 'iq', attrs: { type: 'result' } })
     assert.equal(missing.malformedRetryTimestamp, false)
+    const noTs = parsePairDeviceResult({
+        tag: 'iq',
+        attrs: { type: 'result' },
+        content: [{ tag: 'retry-ts', attrs: {} }]
+    })
+    assert.equal(noTs.retryTimestampSeconds, null)
+    assert.equal(noTs.malformedRetryTimestamp, true, 'a retry-ts without ts is malformed')
 })
