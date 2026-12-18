@@ -165,11 +165,11 @@ export class WaCallMediaSession {
 
     private acceptedByJid: string | null = null
     /**
-     * The device of the called user whose `<mute_v2>` arrived while our 1:1 call still rang. The
+     * Devices of the called user whose `<mute_v2>` arrived while our 1:1 call still rang. The
      * answering device sends it a couple of ms before its `<accept>`, so the accept from that
      * device takes it as the born-video sign.
      */
-    private ringingMuteFrom: string | null = null
+    private readonly ringingMuteFrom = new Set<string>()
     private readonly now: () => number
     /** Whether a repeated `<video>` transaction id is dropped rather than only logged. */
     private videoStateTxnEnforced = false
@@ -571,16 +571,17 @@ export class WaCallMediaSession {
             this.info.mediaType === CallMediaType.Video
         ) {
             this.video.holdBornVideoSend()
-            const mutedFrom = this.ringingMuteFrom
-            if (
-                mutedFrom !== null &&
-                (isSameDeviceJid(mutedFrom, peerJid) ||
-                    isSameDeviceJid(mutedFrom, acceptedPeerDeviceJid))
-            ) {
-                this.video.markPeerReady('born-video')
+            for (const mutedFrom of this.ringingMuteFrom) {
+                if (
+                    isSameDeviceJid(mutedFrom, peerJid) ||
+                    isSameDeviceJid(mutedFrom, acceptedPeerDeviceJid)
+                ) {
+                    this.video.markPeerReady('born-video')
+                    break
+                }
             }
         }
-        this.ringingMuteFrom = null
+        this.ringingMuteFrom.clear()
 
         let keys: WaCallMediaKeys | null = null
 
@@ -1308,8 +1309,9 @@ export class WaCallMediaSession {
 
     /**
      * A peer device announced its microphone, the born-video sign. On a 1:1 call we placed and
-     * that still rings, the device about to answer sends it just ahead of its `<accept>`: it is
-     * kept for that accept instead of being dropped before the hold it answers exists.
+     * that still rings, the device about to answer sends it just ahead of its `<accept>`, before
+     * the hold it answers exists: it is kept for that accept. With the accept already being
+     * handled the hold is on, and the sign counts at once.
      */
     private onPeerMuteAnnounced(peerDeviceJid: string): void {
         if (
@@ -1317,10 +1319,8 @@ export class WaCallMediaSession {
             this.info.direction === CallDirection.Outgoing &&
             this.info.stateData.state === CallState.Ringing
         ) {
-            if (isUserJidOf(peerDeviceJid, this.info.peerJid, this.logger)) {
-                this.ringingMuteFrom = peerDeviceJid
-            }
-            return
+            if (!isUserJidOf(peerDeviceJid, this.info.peerJid, this.logger)) return
+            this.ringingMuteFrom.add(peerDeviceJid)
         }
         this.video.markPeerReady('born-video')
     }

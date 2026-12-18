@@ -58,9 +58,6 @@ class FakeRelay {
     hasConnection(): boolean {
         return true
     }
-    sendBacklog(): number {
-        return 0
-    }
     getConnectedCount(): number {
         return 1
     }
@@ -171,8 +168,12 @@ function settle(): Promise<void> {
 }
 
 /** `onSend` sees every stanza the session sends, as it leaves. */
-function createDeps(onSend: (node: BinaryNode) => void = () => {}): WaVoipDeps {
+function createDeps(
+    onSend: (node: BinaryNode) => void = () => {},
+    decryptMessage?: () => Promise<Uint8Array>
+): WaVoipDeps {
     return {
+        signalProtocol: { decryptMessage },
         authClient: {
             getCurrentCredentials: () => ({ meJid: SELF_DEVICE_JID, meLid: SELF_DEVICE_JID })
         },
@@ -186,7 +187,11 @@ function createDeps(onSend: (node: BinaryNode) => void = () => {}): WaVoipDeps {
 }
 
 /** A session for `call` over a real plane, on a relay that is always up. */
-function createHarness(call: CallInfo, onSend?: (node: BinaryNode) => void): Harness {
+function createHarness(
+    call: CallInfo,
+    onSend?: (node: BinaryNode) => void,
+    decryptMessage?: () => Promise<Uint8Array>
+): Harness {
     const released: Released[] = []
     const logger: Logger = {
         ...createNoopLogger(),
@@ -202,7 +207,7 @@ function createHarness(call: CallInfo, onSend?: (node: BinaryNode) => void): Har
     }
     let link: PlaneMediaLink | null = null
     const session = new WaCallMediaSession({
-        deps: createDeps(onSend),
+        deps: createDeps(onSend, decryptMessage),
         logger,
         info: call,
         delegate: createSessionDelegate(),
@@ -251,7 +256,9 @@ async function createActiveCall(mediaType: CallMediaType = CallMediaType.Audio):
 }
 
 /** A video call this side placed, ringing at the peer, its media readied. */
-async function createOutgoingVideoCall(): Promise<Harness> {
+async function createOutgoingVideoCall(
+    decryptMessage?: () => Promise<Uint8Array>
+): Promise<Harness> {
     const call = CallInfo.newOutgoing(
         CALL_ID,
         PEER_DEVICE_JID,
@@ -259,13 +266,13 @@ async function createOutgoingVideoCall(): Promise<Harness> {
         CallMediaType.Video
     )
     call.applyTransition({ type: 'offer_sent' })
-    const harness = createHarness(call)
+    const harness = createHarness(call, undefined, decryptMessage)
     await harness.session.initMedia(SELF_DEVICE_JID, PEER_DEVICE_JID)
     return harness
 }
 
 /** The peer answers the call this side placed. */
-async function peerAccepts(harness: Harness): Promise<void> {
+async function peerAccepts(harness: Harness, content: BinaryNode[] = []): Promise<void> {
     const node: BinaryNode = {
         tag: 'call',
         attrs: { from: PEER_DEVICE_JID, id: 'ACCEPT1' },
@@ -273,7 +280,7 @@ async function peerAccepts(harness: Harness): Promise<void> {
             {
                 tag: 'accept',
                 attrs: { 'call-id': CALL_ID, 'call-creator': SELF_DEVICE_JID },
-                content: []
+                content
             }
         ]
     }
@@ -690,6 +697,49 @@ test('the mute_v2 the answering device sends just before its accept counts', asy
 
     t.mock.timers.tick(1)
     await settle()
+    assert.equal(harness.feed(KEY_FRAME), 1)
+    assert.deepEqual(harness.released, [
+        { reason: 'peer-ready', trigger: 'born-video', sinceAcceptMs: BORN_VIDEO_READY_GUARD_MS }
+    ])
+
+    harness.session.cleanup()
+})
+
+test('another ringing device announcing itself does not hide the one that answers', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const harness = await createOutgoingVideoCall()
+
+    muteV2(harness.session)
+    muteV2(harness.session, { 'mute-state': '0' }, OTHER_PEER_DEVICE_JID)
+    await peerAccepts(harness)
+    t.mock.timers.tick(BORN_VIDEO_READY_GUARD_MS)
+    await settle()
+
+    assert.equal(harness.feed(KEY_FRAME), 1)
+
+    harness.session.cleanup()
+})
+
+/** The call still rings while the accept's call key is decrypted, with our video already held. */
+test('a mute_v2 that lands while the accept is being decrypted counts', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let finishDecrypt = (): void => undefined
+    const decrypting = new Promise<void>((resolve) => (finishDecrypt = resolve))
+    const harness = await createOutgoingVideoCall(async () => {
+        await decrypting
+        throw new Error('no call key in it')
+    })
+
+    const accepting = peerAccepts(harness, [
+        { tag: 'enc', attrs: { type: 'msg' }, content: new Uint8Array(8) }
+    ])
+    await settle()
+    muteV2(harness.session)
+    finishDecrypt()
+    await accepting
+    t.mock.timers.tick(BORN_VIDEO_READY_GUARD_MS)
+    await settle()
+
     assert.equal(harness.feed(KEY_FRAME), 1)
     assert.deepEqual(harness.released, [
         { reason: 'peer-ready', trigger: 'born-video', sinceAcceptMs: BORN_VIDEO_READY_GUARD_MS }
