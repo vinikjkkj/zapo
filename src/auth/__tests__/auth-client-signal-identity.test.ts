@@ -62,3 +62,52 @@ test('persistSignalIdentity swaps the identity in credentials and the signal sto
     assert.equal((await signalStore.getSignedPreKey())?.keyId, signedPreKey.keyId)
     assert.equal(await preKeyStore.getServerHasPreKeys(), false)
 })
+
+test('mirrorSignalIdentity repairs a mirror a failed write left on the previous identity', async () => {
+    const saved: { current: WaAuthCredentials | null } = { current: null }
+    const signalStore = new WaSignalMemoryStore()
+    const preKeyStore = new WaPreKeyMemoryStore()
+    const client = new WaAuthClient(
+        { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Windows' },
+        {
+            logger: createNoopLogger(),
+            authStore: {
+                load: () => Promise.resolve(saved.current),
+                save: (credentials) => {
+                    saved.current = credentials
+                    return Promise.resolve()
+                },
+                clear: () => Promise.resolve()
+            },
+            signalStore,
+            preKeyStore,
+            socket: {
+                sendNode: () => Promise.resolve(),
+                query: () => Promise.resolve({ tag: 'iq', attrs: { type: 'result' } })
+            }
+        }
+    )
+    await client.loadOrCreateCredentials()
+    const previous = await signalStore.getSignedPreKey()
+    const registrationInfo = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(1, registrationInfo.identityKeyPair.privKey)
+    const setSignedPreKey = signalStore.setSignedPreKey.bind(signalStore)
+    signalStore.setSignedPreKey = () => Promise.reject(new Error('disk full'))
+
+    await assert.rejects(
+        () => client.persistSignalIdentity(registrationInfo, signedPreKey),
+        /disk full/
+    )
+
+    assert.equal(
+        (await signalStore.getRegistrationInfo())?.registrationId,
+        registrationInfo.registrationId
+    )
+    assert.deepEqual((await signalStore.getSignedPreKey())?.signature, previous?.signature)
+
+    signalStore.setSignedPreKey = setSignedPreKey
+    await client.mirrorSignalIdentity()
+
+    assert.deepEqual((await signalStore.getSignedPreKey())?.signature, signedPreKey.signature)
+    assert.equal(await preKeyStore.getServerHasPreKeys(), false)
+})

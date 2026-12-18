@@ -360,15 +360,24 @@ export class WaAuthClient {
             signedPreKey,
             serverHasPreKeys: false
         }))
-        await Promise.all([
-            this.signalStore.setRegistrationInfo(registrationInfo),
-            this.signalStore.setSignedPreKey(signedPreKey),
-            this.preKeyStore.setServerHasPreKeys(false)
-        ])
+        await this.mirrorSignalIdentity()
         this.logger.info('persisted rotated signal identity', {
             registrationId: registrationInfo.registrationId,
             signedPreKeyId: signedPreKey.keyId
         })
+    }
+
+    /**
+     * Writes the identity of the saved credentials into the signal stores. Run it again to repair
+     * a mirror a failed write left half done, before anything reads the stores.
+     */
+    public async mirrorSignalIdentity(): Promise<void> {
+        const credentials = this.requireCredentials()
+        await Promise.all([
+            this.signalStore.setRegistrationInfo(credentials.registrationInfo),
+            this.signalStore.setSignedPreKey(credentials.signedPreKey),
+            this.preKeyStore.setServerHasPreKeys(credentials.serverHasPreKeys === true)
+        ])
     }
 
     /**
