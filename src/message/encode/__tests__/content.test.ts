@@ -275,6 +275,21 @@ test('resolveEditAttr maps protobuf to correct edit attribute values', () => {
     assert.equal(resolveEditAttr({ reactionMessage: { text: '' } }), '7')
 })
 
+test('resolveButtonAddonKind singles out standalone copy buttons through wrappers', () => {
+    const copy = { name: 'cta_copy', buttonParamsJson: '{"copy_code":"TEST-123"}' }
+    const message = { interactiveMessage: { nativeFlowMessage: { buttons: [copy] } } }
+    assert.equal(resolveButtonAddonKind(message), 'cta_copy')
+    assert.equal(resolveButtonAddonKind({ ephemeralMessage: { message } }), 'cta_copy')
+    assert.equal(
+        resolveButtonAddonKind({
+            interactiveMessage: {
+                nativeFlowMessage: { buttons: [copy, { name: 'cta_url' }] }
+            }
+        }),
+        'interactive'
+    )
+})
+
 test('resolveEncMediaType maps protobuf to correct media type string', () => {
     assert.equal(resolveEncMediaType({ imageMessage: {} }), 'image')
     assert.equal(resolveEncMediaType({ videoMessage: { gifPlayback: true } }), 'gif')

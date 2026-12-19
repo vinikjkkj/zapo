@@ -10,6 +10,7 @@ import { parseSignalAddressFromJid } from '@protocol/jid'
 import type { WaRetryReplayPayload } from '@retry/types'
 import { WaChatMetadataMemoryStore } from '@store/memory/chat-metadata.store'
 import { WaGroupMetadataMemoryStore } from '@store/memory/group-metadata.store'
+import { findNodeChild } from '@transport/node/helpers'
 import type { BinaryNode } from '@transport/types'
 
 const ME_JID = '5511000000000:0@s.whatsapp.net'
@@ -169,6 +170,42 @@ function recipientMessage(harness: Harness): Proto.IMessage {
     assert.ok(plaintext, 'the peer device was encrypted for')
     return proto.Message.decode(unpadPkcs7(plaintext))
 }
+
+test('a linked session publishes standalone copy buttons with third-party quality metadata', async () => {
+    const button = { name: 'cta_copy', buttonParamsJson: '{"copy_code":"ZAPO-TEST"}' }
+    const harness = createHarness({
+        hostedPrimary: false,
+        fanout: [...PEER_DEVICES, ...OWN_DEVICES],
+        message: {
+            interactiveMessage: { nativeFlowMessage: { buttons: [button], messageVersion: 1 } }
+        }
+    })
+    await harness.coordinator.sendMessage(PEER_JID, { text: 'test' } as never, {})
+    await harness.coordinator.sendMessage(PEER_JID, { text: 'test' } as never, {})
+
+    assert.equal(harness.nodes.length, 2)
+    const decisions = harness.nodes.map((node) => {
+        assert.equal(node.attrs.device_fanout, undefined)
+        const biz = findNodeChild(node, 'biz')
+        assert.ok(biz)
+        const interactive = findNodeChild(biz, 'interactive')
+        assert.ok(interactive)
+        assert.deepEqual(findNodeChild(interactive, 'native_flow')?.attrs, {
+            v: '9',
+            name: 'mixed'
+        })
+        const quality = findNodeChild(biz, 'quality_control')
+        assert.ok(quality)
+        assert.equal(quality.attrs.source_type, 'third_party')
+        assert.match(quality.attrs.decision_id, /^[0-9a-f]{40}$/)
+        assert.deepEqual(findNodeChild(quality, 'decision_source')?.attrs, { value: 'df' })
+        return quality.attrs.decision_id
+    })
+    assert.notEqual(decisions[0], decisions[1])
+    const delivered = recipientMessage(harness).interactiveMessage?.nativeFlowMessage
+    assert.equal(delivered?.messageVersion, 1)
+    assert.equal(delivered?.buttons?.[0]?.buttonParamsJson, button.buttonParamsJson)
+})
 
 test('hosted primary tags a 1:1 send that reaches its hosted device with sender_intent=hosted', async () => {
     const harness = createHarness({
