@@ -507,6 +507,7 @@ function resolveEncMediaTypeFrom(msg: Proto.IMessage): string | null {
 export type WaButtonAddonKind =
     | 'list'
     | 'interactive'
+    | 'cta_copy'
     | 'payment_info'
     | 'order_details'
     | 'form_message'
@@ -519,6 +520,7 @@ function resolveNativeFlowAddonKind(
     nativeFlow: Proto.Message.InteractiveMessage.INativeFlowMessage
 ): WaButtonAddonKind {
     const firstButtonName = nativeFlow.buttons?.[0]?.name
+    if (firstButtonName === 'cta_copy' && nativeFlow.buttons?.length === 1) return 'cta_copy'
     if (firstButtonName === 'payment_info') return 'payment_info'
     if (firstButtonName === 'review_and_pay') return 'order_details'
     if (firstButtonName === 'form_message') return 'form_message'

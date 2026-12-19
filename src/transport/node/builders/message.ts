@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto'
+
 import type { WaButtonAddonKind } from '@message/encode/content'
 import {
     WA_MESSAGE_TAGS,
@@ -215,27 +217,31 @@ export function buildButtonAddonNode(kind: WaButtonAddonKind): BinaryNode {
         }
     }
 
-    const nativeFlowName = kind === 'interactive' ? 'mixed' : kind
+    const nativeFlowName = kind === 'interactive' || kind === 'cta_copy' ? 'mixed' : kind
     const nativeFlowAttrs: Record<string, string> =
         nativeFlowName === 'mixed' ? { v: '9', name: 'mixed' } : { name: nativeFlowName }
 
-    return {
-        tag: WA_NODE_TAGS.BIZ,
-        attrs: {},
-        content: [
-            {
-                tag: WA_NODE_TAGS.INTERACTIVE,
-                attrs: { type: WA_NODE_TAGS.NATIVE_FLOW, v: '1' },
-                content: [
-                    {
-                        tag: WA_NODE_TAGS.NATIVE_FLOW,
-                        attrs: nativeFlowAttrs,
-                        content: undefined
-                    }
-                ]
-            }
-        ]
+    const content: BinaryNode[] = [
+        {
+            tag: WA_NODE_TAGS.INTERACTIVE,
+            attrs: { type: WA_NODE_TAGS.NATIVE_FLOW, v: '1' },
+            content: [
+                {
+                    tag: WA_NODE_TAGS.NATIVE_FLOW,
+                    attrs: nativeFlowAttrs,
+                    content: undefined
+                }
+            ]
+        }
+    ]
+    if (kind === 'cta_copy') {
+        content.push({
+            tag: 'quality_control',
+            attrs: { decision_id: randomBytes(20).toString('hex'), source_type: 'third_party' },
+            content: [{ tag: 'decision_source', attrs: { value: 'df' } }]
+        })
     }
+    return { tag: WA_NODE_TAGS.BIZ, attrs: {}, content }
 }
 
 export function buildDirectMessageFanoutNode(input: GroupMessageFanoutInput): BinaryNode {
