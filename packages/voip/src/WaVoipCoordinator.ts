@@ -4,7 +4,8 @@ import { WA_MESSAGE_TAGS } from 'zapo-js/protocol'
 import type {
     MLowRedOptions,
     WaCallMediaEventMessage,
-    WaCallMediaMessage
+    WaCallMediaMessage,
+    WaMediaHost
 } from '@zapo-js/voip-media'
 
 import type { CallInfo } from './call/call-state.js'
@@ -57,6 +58,14 @@ export interface WaVoipCoordinatorOptions {
      * With remote media, pass it to the host's `WaCallMediaReceiver` as `mlowRed` instead.
      */
     readonly mlowRed?: boolean | MLowRedOptions
+    /**
+     * Builds the `RTCPeerConnection` of each WebRTC relay leg, in place of the Node host's own.
+     * One process serving several accounts can give each call a connection shaped for its account -
+     * for instance its own TURN server and `iceTransportPolicy: 'relay'`, so the media leaves from
+     * the same address as that account's signalling. Defaults to the Node host's factory.
+     * Ignored with remote media, where the host builds the connection itself.
+     */
+    readonly createPeerConnection?: WaMediaHost['createPeerConnection']
     /**
      * Where call media runs. `local` (default) carries it in this process on `@roamhq/wrtc` and
      * `libmlow-wasm-fork`. `remote` emits each plan change as `voip_call_media` for a host
@@ -111,6 +120,7 @@ export class WaVoipCoordinator {
             useRawUdpTransport: options.useRawUdpTransport,
             mlowCompanionModel: options.mlowCompanionModel,
             mlowRed: options.mlowRed,
+            createPeerConnection: options.createPeerConnection,
             mediaMode: options.media?.mode,
             participantAudio: options.participantAudio
         })

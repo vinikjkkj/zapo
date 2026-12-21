@@ -4,7 +4,8 @@ import { test } from 'node:test'
 
 import { createNoopLogger } from 'zapo-js'
 
-import type { WaCallMediaMessage, WaCallReaction } from '@zapo-js/voip-media'
+import type { WaCallMediaMessage, WaCallReaction, WaMediaHost } from '@zapo-js/voip-media'
+import { nodeMediaHost } from '@zapo-js/voip-media/node'
 
 import {
     toCompanionModelSource,
@@ -236,4 +237,42 @@ test('local media copies inbound audio only while something takes it', () => {
     assert.equal(received.length, 1)
     assert.notEqual(received[0], pcm, 'the engine buffer is never handed out')
     assert.deepEqual([...received[0]], [0.25, 0.5])
+})
+
+/** The factory the relay legs are dialled with, as `WaLocalCallMedia` wired it. */
+const legFactoryOf = (link: WaLocalCallMedia): WaMediaHost['createPeerConnection'] =>
+    (
+        link as unknown as {
+            plane: {
+                sctpRelay: { dialer: { createPeerConnection: WaMediaHost['createPeerConnection'] } }
+            }
+        }
+    ).plane.sctpRelay.dialer.createPeerConnection
+
+test('local media dials its relay legs with the given peer-connection factory', () => {
+    const createPeerConnection: WaMediaHost['createPeerConnection'] = () => {
+        throw new Error('not dialled in this test')
+    }
+    const link = new WaLocalCallMedia({
+        logger: createNoopLogger(),
+        events: recordLinkEvents().events,
+        useOriginalRelayPort: false,
+        useRawUdpTransport: false,
+        createPeerConnection
+    })
+
+    assert.equal(legFactoryOf(link), createPeerConnection)
+    link.stop()
+})
+
+test("local media without one keeps the Node host's factory", () => {
+    const link = new WaLocalCallMedia({
+        logger: createNoopLogger(),
+        events: recordLinkEvents().events,
+        useOriginalRelayPort: false,
+        useRawUdpTransport: false
+    })
+
+    assert.equal(legFactoryOf(link), nodeMediaHost.createPeerConnection)
+    link.stop()
 })
