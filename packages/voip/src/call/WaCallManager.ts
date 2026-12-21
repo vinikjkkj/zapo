@@ -8,7 +8,8 @@ import type {
     MLowCompanionModelSource,
     MLowRedOptions,
     WaCallMediaEvent,
-    WaCallMediaMessage
+    WaCallMediaMessage,
+    WaMediaHost
 } from '@zapo-js/voip-media'
 
 import { generateCallKey } from '../crypto/encryption.js'
@@ -82,6 +83,8 @@ export interface WaCallManagerConfig {
     mlowCompanionModel?: Uint8Array | ArrayBuffer | string
     /** See `WaVoipCoordinatorOptions.mlowRed`. */
     mlowRed?: boolean | MLowRedOptions
+    /** See `WaVoipCoordinatorOptions.createPeerConnection`. */
+    createPeerConnection?: WaMediaHost['createPeerConnection']
     /** Where call media runs; see `WaVoipCoordinatorOptions.media`. */
     mediaMode?: WaCallMediaMode
     /** See `WaVoipCoordinatorOptions.participantAudio`. */
@@ -101,6 +104,7 @@ export class WaCallManager extends EventEmitter {
     private readonly useRawUdpTransport: boolean
     private readonly mlowCompanionModel: MLowCompanionModelSource | undefined
     private readonly mlowRed: boolean | MLowRedOptions | undefined
+    private readonly createPeerConnection: WaMediaHost['createPeerConnection'] | undefined
     private readonly mediaMode: WaCallMediaMode
     private readonly participantAudio: boolean
     private readonly signalingLogger: Logger
@@ -127,6 +131,7 @@ export class WaCallManager extends EventEmitter {
         this.useRawUdpTransport = config.useRawUdpTransport ?? false
         this.mlowCompanionModel = toCompanionModelSource(config.mlowCompanionModel)
         this.mlowRed = config.mlowRed
+        this.createPeerConnection = config.createPeerConnection
         this.mediaMode = config.mediaMode ?? 'local'
         this.participantAudio = config.participantAudio ?? false
         this.reporter = new WaCallReporter({
@@ -994,7 +999,8 @@ export class WaCallManager extends EventEmitter {
             useOriginalRelayPort: this.useOriginalRelayPort ?? !this.deps.isMobilePrimary(),
             useRawUdpTransport: this.useRawUdpTransport,
             mlowCompanionModel: this.mlowCompanionModel,
-            mlowRed: this.mlowRed
+            mlowRed: this.mlowRed,
+            createPeerConnection: this.createPeerConnection
         })
     }
 
