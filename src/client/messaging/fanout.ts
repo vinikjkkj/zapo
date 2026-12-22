@@ -1,13 +1,7 @@
 import type { WaAuthCredentials } from '@auth/types'
 import type { Logger } from '@infra/log/types'
 import { PromiseDedup } from '@infra/perf/PromiseDedup'
-import {
-    isHostedDeviceJid,
-    isOwnAccountJid,
-    normalizeDeviceJid,
-    splitJid,
-    toUserJid
-} from '@protocol/jid'
+import { isHostedDeviceJid, isOwnAccountJid, normalizeDeviceJid, toUserJid } from '@protocol/jid'
 import type { SignalDeviceSyncApi } from '@signal/api/SignalDeviceSyncApi'
 import { toError } from '@util/primitives'
 
@@ -262,10 +256,11 @@ export function createDeviceFanoutResolver(options: {
         meJid: string,
         meLid: string | null | undefined
     ): string => {
-        if (splitJid(recipientJid).server !== 'lid') {
-            return meJid
-        }
-        if (!meLid || !meLid.includes('@')) {
+        // WhatsApp Web addresses the account's own devices by LID in every direct send
+        // (`getMeDeviceLidOrThrow` in `WAWebSendUserMsgJob`), and the server answers 400 to a
+        // key bundle asked by phone number. When this account is itself the recipient by phone
+        // number, both sides stay in that form, or each own device would be listed twice.
+        if (!meLid || !meLid.includes('@') || toUserJid(recipientJid) === toUserJid(meJid)) {
             return meJid
         }
         return meLid

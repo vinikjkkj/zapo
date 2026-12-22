@@ -46,30 +46,56 @@ function createGroupEvent(input: {
     }
 }
 
-test('device fanout resolver picks meLid only when recipient is lid', () => {
-    const resolver = createDeviceFanoutResolver({
+function buildSelfAddressResolver() {
+    return createDeviceFanoutResolver({
         signalDeviceSync: {} as never,
-        getCurrentCredentials: () =>
-            ({
-                meJid: '551100000000:1@s.whatsapp.net',
-                meLid: '551100000000:1@lid'
-            }) as never,
+        getCurrentCredentials: () => null,
         logger: createNoopLogger()
     })
+}
+
+test('device fanout resolver addresses own devices by lid in every direct send', () => {
+    const resolver = buildSelfAddressResolver()
+    const recipients = [
+        '551199999999:2@lid',
+        '551199999999:2@s.whatsapp.net',
+        '1807055946647697@bot'
+    ]
+
+    for (const recipient of recipients) {
+        assert.equal(
+            resolver.resolveSelfDeviceJidForRecipient(
+                recipient,
+                '551100000000:1@s.whatsapp.net',
+                '111100000000:1@lid'
+            ),
+            '111100000000:1@lid',
+            recipient
+        )
+    }
+})
+
+test('device fanout resolver falls back to the phone number without an own lid', () => {
+    const resolver = buildSelfAddressResolver()
 
     assert.equal(
         resolver.resolveSelfDeviceJidForRecipient(
-            '551199999999:2@lid',
+            '1807055946647697@bot',
             '551100000000:1@s.whatsapp.net',
-            '551100000000:1@lid'
+            null
         ),
-        '551100000000:1@lid'
+        '551100000000:1@s.whatsapp.net'
     )
+})
+
+test('device fanout resolver keeps one address form when this account is the recipient', () => {
+    const resolver = buildSelfAddressResolver()
+
     assert.equal(
         resolver.resolveSelfDeviceJidForRecipient(
-            '551199999999:2@s.whatsapp.net',
+            '551100000000@s.whatsapp.net',
             '551100000000:1@s.whatsapp.net',
-            '551100000000:1@lid'
+            '111100000000:1@lid'
         ),
         '551100000000:1@s.whatsapp.net'
     )
