@@ -1509,7 +1509,7 @@ test('message builders merge additionalAttributes with user-wins semantics', () 
     assert.equal(group.attrs.type, 'text')
 })
 
-test('direct fanout stamps peer_recipient_pn when provided and omits it otherwise', () => {
+test('direct fanout stamps peer_recipient_pn and peer_recipient_username when provided and omits it otherwise', () => {
     const participants = [
         {
             jid: '88880000:1@lid',
@@ -1522,10 +1522,12 @@ test('direct fanout stamps peer_recipient_pn when provided and omits it otherwis
         type: 'text',
         id: 'm1',
         participants,
-        peerRecipientPn: '5511999999999@s.whatsapp.net'
+        peerRecipientPn: '5511999999999@s.whatsapp.net',
+        peerRecipientUsername: 'joao'
     })
     assert.equal(withPn.attrs.to, '88880000@lid')
     assert.equal(withPn.attrs.peer_recipient_pn, '5511999999999@s.whatsapp.net')
+    assert.equal(withPn.attrs.peer_recipient_username, 'joao')
 
     const withoutPn = buildDirectMessageFanoutNode({
         to: '88880000@lid',
@@ -1534,6 +1536,7 @@ test('direct fanout stamps peer_recipient_pn when provided and omits it otherwis
         participants
     })
     assert.equal(withoutPn.attrs.peer_recipient_pn, undefined)
+    assert.equal('peer_recipient_username' in withoutPn.attrs, false)
 })
 
 test('pairing builders generate link-code nodes and ack helpers', () => {

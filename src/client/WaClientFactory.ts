@@ -79,6 +79,13 @@ import {
     uploadMedia,
     type WaMediaMessageOptions
 } from '@client/messaging/messages'
+import {
+    collectMexUsernameUpdates,
+    createContactUsernameWriter,
+    type WaContactFlushResult,
+    type WaContactUsernameUpdate,
+    type WaContactUsernameWriter
+} from '@client/persistence/username'
 import type {
     WaClientEventMap,
     WaClientOptions,
@@ -136,7 +143,7 @@ import { SenderKeyManager } from '@signal/group/SenderKeyManager'
 import { createSignalPqPolicy, deleteSessionScopes } from '@signal/session/pq-scope'
 import { createSignalSessionResolver, type SignalSessionResolver } from '@signal/session/resolver'
 import { SignalProtocol } from '@signal/session/SignalProtocol'
-import type { WaStoredContactRecord } from '@store/contracts/contact.store'
+import type { WaContactUpsert } from '@store/contracts/contact.store'
 import { WaKeepAlive } from '@transport/keepalive/WaKeepAlive'
 import { buildAckNode } from '@transport/node/builders/global'
 import { findNodeChild, getFirstNodeChild } from '@transport/node/helpers'
@@ -192,7 +199,9 @@ interface WaClientBuildRuntime {
      * mutations land in the contact store at pair-time (snapshot) and on
      * every incremental sync.
      */
-    readonly persistContact: (record: WaStoredContactRecord) => void
+    readonly persistContact: (record: WaContactUpsert) => void
+    /** Waits for the queued contact writes to reach the contact store. */
+    readonly flushContacts?: () => Promise<WaContactFlushResult>
 }
 
 /**
@@ -201,6 +210,8 @@ interface WaClientBuildRuntime {
  * coordinators may appear in minor releases.
  */
 export interface WaClientDependencies {
+    /** Applies contact username changes in order; drained before write-behind shuts down. */
+    readonly contactUsernames: WaContactUsernameWriter
     readonly nodeTransport: WaNodeTransport
     readonly nodeOrchestrator: WaNodeOrchestrator
     readonly keepAlive: WaKeepAlive
@@ -344,6 +355,7 @@ function createIncomingNodeRuntime(input: {
         dirtyBits: Parameters<typeof handleDirtyBits>[1]
     ) => Promise<void>
     readonly incomingMessageAckOptions: Parameters<typeof handleIncomingMessageAck>[1]
+    readonly storeContactUsernames: (updates: readonly WaContactUsernameUpdate[]) => void
 }): ConstructorParameters<typeof WaIncomingNodeCoordinator>[0]['runtime'] {
     const {
         logger,
@@ -362,7 +374,8 @@ function createIncomingNodeRuntime(input: {
         clearStoredCredentials,
         getCurrentCredentials,
         handleClientDirtyBits,
-        incomingMessageAckOptions
+        incomingMessageAckOptions,
+        storeContactUsernames
     } = input
 
     return {
@@ -402,7 +415,12 @@ function createIncomingNodeRuntime(input: {
         emitIncomingErrorStanza: (event) => emitEvent('stanza_error', event),
         emitIncomingNotification: (event) => emitEvent('debug_notification', event),
         emitOfflineThreadMetadata: (event) => emitEvent('offline_thread_metadata', event),
-        emitMexNotification: (event) => emitEvent('mex_notification', event),
+        emitMexNotification: (event) => {
+            storeContactUsernames(
+                collectMexUsernameUpdates(event, getCurrentCredentials()?.meLid ?? null)
+            )
+            emitEvent('mex_notification', event)
+        },
         emitRegistrationCode: (event) => emitEvent('mobile_registration_code', event),
         emitAccountTakeoverNotice: (event) => emitEvent('mobile_account_takeover_notice', event),
         emitGroupEvent: (event) => {
@@ -674,9 +692,18 @@ export function buildWaClientDependencies(input: {
     const isHostedPrimary = (): boolean =>
         isMobilePrimary() && isHostedAdvAccount(getCurrentCredentials())
 
+    const contactUsernames = createContactUsernameWriter({
+        contactStore: sessionStore.contacts,
+        persistContact: runtime.persistContact,
+        flushContacts: runtime.flushContacts,
+        logger
+    })
+    const storeContactUsernames = contactUsernames.write
+
     const groupCoordinator = createGroupCoordinator({
         queryWithContext: runtime.queryWithContext,
-        mexSocket: { query: runtime.query }
+        mexSocket: { query: runtime.query },
+        storeContactUsernames
     })
 
     const newsletterCoordinator = createNewsletterCoordinator({
@@ -816,6 +843,7 @@ export function buildWaClientDependencies(input: {
         identityStore: sessionStore.identity,
         deviceListStore: sessionStore.deviceList,
         threadStore: sessionStore.threads,
+        contactStore: sessionStore.contacts,
         chatMetadataStore: sessionStore.chatMetadata,
         signalDeviceSync,
         messageSecretStore: sessionStore.messageSecret,
@@ -842,6 +870,8 @@ export function buildWaClientDependencies(input: {
         isHostedPrimary,
         isCoexSenderIntentEnabled: () =>
             abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
+        isUsernameDisplayEnabled: () =>
+            abPropsCoordinator.getConfigValue<boolean>('username_contact_display'),
         serverClock
     })
 
@@ -902,6 +932,8 @@ export function buildWaClientDependencies(input: {
         sendNode: runtime.sendNode,
         getCurrentCredentials,
         resolveUserIcdc: (userJid) => messageDispatch.resolveUserIcdc(userJid),
+        resolvePeerRecipient: (lidUserJid) =>
+            messageDispatch.resolvePeerRecipient(lidUserJid, lidUserJid),
         resolvePrivacyTokenNode: (recipientJid) =>
             trustedContactToken.resolveTokenForMessage(recipientJid),
         // Placeholder resend asks the primary phone (a peer) for the plaintext.
@@ -998,6 +1030,17 @@ export function buildWaClientDependencies(input: {
         mutations: appStateMutations,
         applyOwnPushName,
         resolvePrivacyTokenNode: (jid) => trustedContactToken.resolveReceiverTokenNode(jid),
+        // WhatsApp Web's handleUsernameSync never deletes the own account's handle.
+        storeContactUsernames: (updates) => {
+            const credentials = getCurrentCredentials()
+            storeContactUsernames(
+                updates.filter(
+                    (update) =>
+                        update.username !== null ||
+                        !isOwnAccountJid(update.jid, credentials?.meJid, credentials?.meLid)
+                )
+            )
+        },
         logger
     })
 
@@ -1183,7 +1226,8 @@ export function buildWaClientDependencies(input: {
             clearStoredCredentials: clearStoredCredentialsWithClientSideEffects,
             getCurrentCredentials,
             handleClientDirtyBits,
-            incomingMessageAckOptions
+            incomingMessageAckOptions,
+            storeContactUsernames
         })
     })
 
@@ -1674,6 +1718,7 @@ export function buildWaClientDependencies(input: {
         mobileCoordinator,
         coexGraphCoordinator,
         isMobilePrimary,
-        isHostedPrimary
+        isHostedPrimary,
+        contactUsernames
     }
 }

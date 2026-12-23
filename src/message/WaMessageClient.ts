@@ -214,6 +214,18 @@ export class WaMessageClient {
         if (input.participant) {
             attrs.participant = input.participant
         }
+        if (input.recipient) {
+            attrs.recipient = input.recipient
+        }
+        if (input.peerRecipientPn) {
+            attrs.peer_recipient_pn = input.peerRecipientPn
+        }
+        if (input.peerRecipientLid) {
+            attrs.peer_recipient_lid = input.peerRecipientLid
+        }
+        if (input.peerRecipientUsername) {
+            attrs.peer_recipient_username = input.peerRecipientUsername
+        }
         if (input.addressingMode) {
             attrs.addressing_mode = input.addressingMode
         }

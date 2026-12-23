@@ -42,6 +42,8 @@ function createHarness(options: {
     readonly message?: Proto.IMessage
     readonly fanout: readonly string[]
     readonly meLid?: string
+    readonly peerLid?: string
+    readonly peerUsername?: string
 }): Harness {
     const nodes: BinaryNode[] = []
     const signalSends: Harness['signalSends'] = []
@@ -140,9 +142,19 @@ function createHarness(options: {
             ]
         } as never,
         threadStore: { getByJid: async () => null } as never,
+        contactStore: {
+            getByJid: async (jid: string) =>
+                jid === options.peerLid
+                    ? { jid, username: options.peerUsername, lastUpdatedMs: 1 }
+                    : null
+        },
+        isUsernameDisplayEnabled: () => true,
         chatMetadataStore: new WaChatMetadataMemoryStore(60_000),
         signalDeviceSync: {
-            resolveUserJidPair: async (userJid: string) => ({ lidJid: null, pnJid: userJid })
+            resolveUserJidPair: async (userJid: string) => ({
+                lidJid: options.peerLid ?? null,
+                pnJid: userJid
+            })
         } as never,
         messageSecretStore: { set: async () => undefined } as never,
         getCurrentCredentials: () =>
@@ -382,4 +394,21 @@ test('hosted primary cancels a scheduled message with the reveal key id next to 
     assert.deepEqual(metas[0].content, [
         { tag: 'key', attrs: { rkid: 'rk-1' }, content: undefined }
     ])
+})
+
+test('a 1:1 send switched to the peer LID carries its phone number and username', async () => {
+    const peerLid = '88880000@lid'
+    const harness = createHarness({
+        hostedPrimary: false,
+        fanout: [peerLid, ...OWN_DEVICES],
+        peerLid,
+        peerUsername: 'joao'
+    })
+    await harness.coordinator.sendMessage(PEER_JID, { text: 'oi' } as never, {})
+
+    const { to, peer_recipient_pn, peer_recipient_username } = harness.nodes[0].attrs
+    assert.deepEqual(
+        { to, peer_recipient_pn, peer_recipient_username },
+        { to: peerLid, peer_recipient_pn: PEER_JID, peer_recipient_username: 'joao' }
+    )
 })

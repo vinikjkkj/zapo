@@ -183,6 +183,8 @@ function createCoordinator(
             ]
         } as never,
         threadStore: { getByJid: async () => null } as never,
+        contactStore: { getByJid: async () => null },
+        isUsernameDisplayEnabled: () => true,
         chatMetadataStore: new WaChatMetadataMemoryStore(60_000),
         signalDeviceSync: {
             resolveUserJidPair: async (userJid: string) => ({ lidJid: null, pnJid: userJid })

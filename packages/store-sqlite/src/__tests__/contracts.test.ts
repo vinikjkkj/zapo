@@ -171,16 +171,18 @@ async function runContactStoreContract(
             upsert: (record: {
                 jid: string
                 pushName?: string
+                username?: string | null
                 lastUpdatedMs: number
             }) => Promise<void>
             upsertBatch: (
                 records: readonly {
                     jid: string
                     pushName?: string
+                    username?: string | null
                     lastUpdatedMs: number
                 }[]
             ) => Promise<void>
-            getByJid: (jid: string) => Promise<unknown>
+            getByJid: (jid: string) => Promise<{ pushName?: string; username?: string } | null>
             deleteByJid: (jid: string) => Promise<number>
             clear: () => Promise<void>
         } & Destroyable
@@ -193,6 +195,22 @@ async function runContactStoreContract(
         ])
         assert.ok(await store.getByJid('5511@s.whatsapp.net'))
         assert.equal(await store.deleteByJid('5511@s.whatsapp.net'), 1)
+
+        await store.upsert({ jid: '1@lid', pushName: 'A', username: 'alice', lastUpdatedMs: 1 })
+        await store.upsert({ jid: '1@lid', lastUpdatedMs: 2 })
+        assert.equal((await store.getByJid('1@lid'))?.username, 'alice')
+        await store.upsert({ jid: '1@lid', username: null, lastUpdatedMs: 3 })
+        const cleared = await store.getByJid('1@lid')
+        assert.equal(cleared?.username, undefined)
+        assert.equal(cleared?.pushName, 'A')
+        await store.upsertBatch([
+            { jid: '1@lid', username: 'alice2', lastUpdatedMs: 4 },
+            { jid: '2@lid', username: null, lastUpdatedMs: 4 }
+        ])
+        assert.equal((await store.getByJid('1@lid'))?.username, 'alice2')
+        assert.equal((await store.getByJid('2@lid'))?.username, undefined)
+        await store.upsertBatch([{ jid: '1@lid', username: null, lastUpdatedMs: 5 }])
+        assert.equal((await store.getByJid('1@lid'))?.username, undefined)
         await store.clear()
     } finally {
         await store.destroy?.()

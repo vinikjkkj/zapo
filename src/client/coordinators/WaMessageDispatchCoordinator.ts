@@ -50,6 +50,7 @@ import type {
     WaMessageBuildResult,
     WaMessagePublishOptions,
     WaMessagePublishResult,
+    WaPeerRecipient,
     WaSendMessageContent,
     WaSendReceiptInput,
     WaSendUnscheduleMessage
@@ -92,6 +93,7 @@ import type {
     WaChatMetadataSnapshot,
     WaChatMetadataStore
 } from '@store/contracts/chat-metadata.store'
+import type { WaContactStore } from '@store/contracts/contact.store'
 import type { WaDeviceListStore } from '@store/contracts/device-list.store'
 import type { WaIdentityStore } from '@store/contracts/identity.store'
 import type { WaMessageSecretStore } from '@store/contracts/message-secret.store'
@@ -137,6 +139,7 @@ interface WaMessageDispatchCoordinatorOptions {
     readonly identityStore: WaIdentityStore
     readonly deviceListStore: WaDeviceListStore
     readonly threadStore: WaThreadStore
+    readonly contactStore: Pick<WaContactStore, 'getByJid'>
     readonly chatMetadataStore: WaChatMetadataStore
     readonly signalDeviceSync: SignalDeviceSyncApi
     readonly messageSecretStore: WaMessageSecretStore
@@ -170,6 +173,8 @@ interface WaMessageDispatchCoordinatorOptions {
      * when the hosted device is not in that send's fanout.
      */
     readonly isCoexSenderIntentEnabled?: () => boolean
+    /** Server-synced `username_contact_display` AB prop. */
+    readonly isUsernameDisplayEnabled: () => boolean
     readonly serverClock: ServerClock
 }
 
@@ -754,9 +759,9 @@ export class WaMessageDispatchCoordinator {
             scheduleMetaNode
         }
 
-        const peerRecipientPn = isGroup
+        const peerRecipient = isGroup
             ? undefined
-            : await this.resolvePeerRecipientPn(toUserJid(recipientJid), directRecipientJid)
+            : await this.resolvePeerRecipient(toUserJid(recipientJid), directRecipientJid)
         const publishResult = isGroup
             ? this.shouldUseGroupDirectPath(messageWithIcdc)
                 ? await this.publishGroupDirectMessage(recipientJid, envelope)
@@ -764,7 +769,7 @@ export class WaMessageDispatchCoordinator {
             : await this.publishDirectSignalMessageWithFanout(
                   directRecipientJid,
                   envelope,
-                  peerRecipientPn
+                  peerRecipient
               )
         const withUpload = upload ? { ...publishResult, upload } : publishResult
         return schedule ? { ...withUpload, schedule } : withUpload
@@ -821,6 +826,39 @@ export class WaMessageDispatchCoordinator {
         if (isUserJid(recipientUserJid)) return recipientUserJid
         const pair = await this.deps.signalDeviceSync.resolveUserJidPair(directRecipientJid)
         return pair.pnJid ?? undefined
+    }
+
+    /**
+     * The stored username of a LID, which wa-web stamps as
+     * `peer_recipient_username` while its username display AB prop is on. A
+     * failed lookup only drops the attribute.
+     */
+    private async resolvePeerRecipientUsername(jid: string): Promise<string | undefined> {
+        if (!isLidJid(jid) || !this.deps.isUsernameDisplayEnabled()) return undefined
+        try {
+            return (await this.deps.contactStore.getByJid(toUserJid(jid)))?.username
+        } catch (error) {
+            this.deps.logger.debug('peer recipient username lookup failed', {
+                jid,
+                message: toError(error).message
+            })
+            return undefined
+        }
+    }
+
+    /**
+     * Resolves the `peer_recipient_*` attributes of a LID-addressed 1:1 copy.
+     * Both are absent when `directRecipientJid` is not a LID.
+     */
+    public async resolvePeerRecipient(
+        recipientUserJid: string,
+        directRecipientJid: string
+    ): Promise<WaPeerRecipient> {
+        const [peerRecipientPn, peerRecipientUsername] = await Promise.all([
+            this.resolvePeerRecipientPn(recipientUserJid, directRecipientJid),
+            this.resolvePeerRecipientUsername(directRecipientJid)
+        ])
+        return { peerRecipientPn, peerRecipientUsername }
     }
 
     public async syncSignalSession(
@@ -1847,7 +1885,7 @@ export class WaMessageDispatchCoordinator {
     private async publishDirectSignalMessageWithFanout(
         recipientJid: string,
         envelope: WaOutboundEnvelope,
-        peerRecipientPn?: string
+        peerRecipient?: WaPeerRecipient
     ): Promise<WaMessagePublishResult> {
         const { message, plaintext, type, edit, mediatype, sendOptions } = envelope
         const meJid = this.requireCurrentMeJid('sendMessage')
@@ -2065,7 +2103,7 @@ export class WaMessageDispatchCoordinator {
             customNodes: customNodes.length > 0 ? customNodes : undefined,
             mediatype,
             decryptFail: envelope.decryptFail,
-            peerRecipientPn,
+            ...peerRecipient,
             additionalAttributes: sendOptions.additionalAttributes
         })
 

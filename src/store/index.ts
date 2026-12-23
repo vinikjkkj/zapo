@@ -16,7 +16,11 @@ export type {
 } from '@store/types'
 export { createStore } from '@store/createStore'
 export type { WaAuthStore } from '@store/contracts/auth.store'
-export type { WaContactStore, WaStoredContactRecord } from '@store/contracts/contact.store'
+export type {
+    WaContactStore,
+    WaContactUpsert,
+    WaStoredContactRecord
+} from '@store/contracts/contact.store'
 export type { WaDeviceListSnapshot, WaDeviceListStore } from '@store/contracts/device-list.store'
 export type {
     WaMessageSecretEntry,
