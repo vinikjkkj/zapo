@@ -165,11 +165,13 @@ export {
     parseUsernameHandle,
     splitUsernameHandle,
     validateUsernameLocally,
+    WA_USERNAME_ERROR_CODES,
     WA_USERNAME_LIMITS,
     WA_USERNAME_VALIDATION_ERRORS
 } from '@protocol/username'
 export type {
     ParsedUsernameHandle,
+    WaUsernameErrorCode,
     WaUsernameValidation,
     WaUsernameValidationError
 } from '@protocol/username'

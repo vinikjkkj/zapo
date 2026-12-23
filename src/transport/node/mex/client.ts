@@ -7,7 +7,7 @@ import { WA_DEFAULTS, WA_IQ_TYPES, WA_NODE_TAGS, WA_XMLNS } from '@protocol/cons
 import { decodeNodeContentUtf8OrBytes, findNodeChild } from '@transport/node/helpers'
 import { decodeMexArgoResponse, type WaMexArgoResponse } from '@transport/node/mex/argo-decoder'
 import { resolveMexArgoWireType } from '@transport/node/mex/argo-wire'
-import { assertIqResult } from '@transport/node/query'
+import { assertIqResult, WaServerStatusError } from '@transport/node/query'
 import type { BinaryNode } from '@transport/types'
 import { TEXT_DECODER } from '@util/bytes'
 import { toError } from '@util/primitives'
@@ -36,7 +36,7 @@ export interface WaMexResponse {
 interface MexGraphQlError {
     readonly message?: string
     readonly path?: readonly string[]
-    readonly extensions?: { readonly error_code?: number; readonly severity?: string }
+    readonly extensions?: Readonly<Record<string, unknown>> | null
 }
 
 export type WaMexOpKey = keyof WaMexOperationVariables
@@ -141,9 +141,29 @@ function parseMexArgoPayload(rawBytes: Uint8Array, opName: string): unknown {
                 return `${code}${severity ? `/${String(severity)}` : ''}: ${error.message} @${path}`
             })
             .join('; ')
-        throw new Error(`mex/${opName} errors: ${summary}`)
+        throw createMexError(opName, decoded.errors, summary)
     }
     return decoded.data
+}
+
+/**
+ * Takes the status code from the error flagged `is_summary`, else from the
+ * first one that has a code, which is how WhatsApp Web picks it.
+ */
+function createMexError(
+    opName: string,
+    errors: readonly Pick<MexGraphQlError, 'extensions'>[],
+    summary: string
+): Error {
+    const message = `mex/${opName} errors: ${summary}`
+    const extensions = (
+        errors.find((error) => error.extensions?.is_summary === true) ??
+        errors.find((error) => (error.extensions?.error_code ?? null) !== null)
+    )?.extensions
+    const code = Number(extensions?.error_code ?? Number.NaN)
+    if (!Number.isSafeInteger(code)) return new Error(message)
+    const backoffSeconds = Number(extensions?.backoff_sec)
+    return new WaServerStatusError(code, message, backoffSeconds > 0 ? backoffSeconds : null)
 }
 
 function extractVisibleStrings(bytes: Uint8Array): string {
@@ -165,7 +185,7 @@ function extractGraphQlData(payload: unknown, opName: string): unknown {
                     `${e.extensions?.error_code ?? '?'}: ${e.message ?? '?'} @${(e.path ?? []).join('.')}`
             )
             .join('; ')
-        throw new Error(`mex/${opName} errors: ${summary}`)
+        throw createMexError(opName, json.errors, summary)
     }
     return json.data ?? null
 }

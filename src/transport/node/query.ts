@@ -49,8 +49,27 @@ export function parseIqError(node: BinaryNode): {
 }
 
 /**
+ * A request the server answered with a numeric error code: an IQ error, a MEX
+ * GraphQL error or a usync protocol error.
+ */
+export class WaServerStatusError extends Error {
+    public readonly code: number
+    /** Seconds the server asked to wait before retrying, `null` when it named none. */
+    public readonly backoffSeconds: number | null
+
+    public constructor(code: number, message: string, backoffSeconds: number | null = null) {
+        super(message)
+        this.name = 'WaServerStatusError'
+        this.code = code
+        this.backoffSeconds = backoffSeconds
+    }
+}
+
+/**
  * Throws when `node` is not a successful IQ result, embedding the parsed
  * error envelope and the `context` label in the message.
+ *
+ * @throws {WaServerStatusError} when the error envelope has a numeric code.
  */
 export function assertIqResult(node: BinaryNode, context: string): void {
     if (node.tag !== WA_NODE_TAGS.IQ) {
@@ -60,7 +79,10 @@ export function assertIqResult(node: BinaryNode, context: string): void {
         return
     }
     const error = parseIqError(node)
-    throw new Error(`${context} iq failed (${error.code}: ${error.text})`)
+    const message = `${context} iq failed (${error.code}: ${error.text})`
+    throw error.numericCode !== undefined
+        ? new WaServerStatusError(error.numericCode, message)
+        : new Error(message)
 }
 
 /**
