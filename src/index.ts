@@ -268,6 +268,7 @@ export type {
     WaUsernameResult
 } from '@client/coordinators/WaProfileCoordinator'
 export type { WaProfilePictureType } from '@transport/node/builders/profile'
+export { WaServerStatusError } from '@transport/node/query'
 export { listMexArgoWireTypeNames, registerMexArgoWireType } from '@transport/node/mex/argo-wire'
 export type { WaArgoWire, WaArgoWireField } from '@transport/node/mex/argo-wire'
 export { parseUsyncResultEnvelope } from '@transport/node/builders/usync'
@@ -473,6 +474,7 @@ export {
     WA_SIGNALING,
     WA_STREAM_SIGNALING,
     WA_SUPPORTED_DIRTY_TYPES,
+    WA_USERNAME_ERROR_CODES,
     WA_PRIVACY_ACCOUNT_SYNC_DISALLOWED_LISTS,
     WA_PRIVACY_CATEGORIES,
     WA_PRIVACY_CATEGORY_TO_SETTING,
@@ -497,7 +499,8 @@ export type {
     WaPrivacyCategory,
     WaPrivacySettingName,
     WaPrivacyValue,
-    WaStreamErrorCode
+    WaStreamErrorCode,
+    WaUsernameErrorCode
 } from '@protocol'
 export { proto } from '@proto'
 export type { Proto } from '@proto'

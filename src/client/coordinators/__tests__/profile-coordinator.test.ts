@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import { createProfileCoordinator } from '@client/coordinators/WaProfileCoordinator'
 import { createNoopLogger } from '@infra/log/types'
-import { WA_XMLNS } from '@protocol/constants'
+import { WA_USERNAME_ERROR_CODES, WA_XMLNS } from '@protocol/constants'
 import type { BinaryNode } from '@transport/types'
 import { TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 
@@ -1443,4 +1443,41 @@ test('profile coordinator does not read a contact error as key-required', async 
     ).resolveUsername({ username: 'joao' })
 
     assert.deepEqual(result, { status: 'not-found' })
+})
+
+test('profile coordinator throws the lookup error code instead of reporting not-found', async () => {
+    const lookup = (error: Record<string, string>) =>
+        createResolveUsernameCoordinator(
+            createIqResult([
+                {
+                    tag: 'usync',
+                    attrs: {},
+                    content: [
+                        {
+                            tag: 'result',
+                            attrs: {},
+                            content: [
+                                {
+                                    tag: 'contact',
+                                    attrs: {},
+                                    content: [{ tag: 'error', attrs: error }]
+                                }
+                            ]
+                        },
+                        { tag: 'list', attrs: {}, content: [] }
+                    ]
+                }
+            ])
+        ).resolveUsername({ username: 'joao', usernameKey: '1234' })
+
+    await assert.rejects(() => lookup({ code: '42901', text: 'rate-overlimit', backoff: '60' }), {
+        name: 'WaServerStatusError',
+        code: WA_USERNAME_ERROR_CODES.KEY_REQUESTOR_RATE_LIMITED,
+        backoffSeconds: 60
+    })
+    await assert.rejects(() => lookup({ code: '42902', text: 'rate-overlimit' }), {
+        name: 'WaServerStatusError',
+        code: WA_USERNAME_ERROR_CODES.KEY_REQUESTEE_RATE_LIMITED,
+        backoffSeconds: null
+    })
 })
