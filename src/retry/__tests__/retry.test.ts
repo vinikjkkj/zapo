@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { Logger } from '@infra/log/types'
-import type { WaMessageClient } from '@message/WaMessageClient'
+import { WaMessageClient } from '@message/WaMessageClient'
 import { decodeRetryReplayPayload, encodeRetryReplayPayload } from '@retry/codec'
 import { RETRY_REASON } from '@retry/constants'
 import { parseRetryReceiptRequest, pickRetryStateMax } from '@retry/parse'
@@ -311,6 +311,68 @@ test('retry replay service resends plaintext when requester matches destination 
     assert.equal(sendEncryptedCalls.length, 1)
     assert.equal(sendNodeCalls.length, 0)
     assert.equal(sendEncryptedCalls[0].encCount, 2)
+})
+
+test('retry replay service names the chat peer on a resend to an own device', async () => {
+    const sent: BinaryNode[] = []
+    const messageClient = new WaMessageClient({
+        logger: createLogger(),
+        sendNode: async (node) => {
+            sent.push(node)
+        },
+        query: async (node) => node
+    })
+    const resolvedFor: string[] = []
+    const service = new WaRetryReplayService({
+        logger: createLogger(),
+        messageClient,
+        signalProtocol: {
+            encryptMessage: async () => ({
+                type: 'msg' as const,
+                ciphertext: new Uint8Array([9, 9])
+            })
+        } as unknown as SignalProtocol,
+        getCurrentCredentials: () =>
+            ({ meJid: '5511000000000:1@s.whatsapp.net', meLid: '11110000:1@lid' }) as never,
+        sessionResolver: NOOP_SESSION_RESOLVER,
+        resolvePeerRecipient: async (lidUserJid) => {
+            resolvedFor.push(lidUserJid)
+            return {
+                peerRecipientPn: '5511999999999@s.whatsapp.net',
+                peerRecipientUsername: 'joao'
+            }
+        }
+    })
+    const outbound = buildOutboundRecord('m-own-device', {
+        mode: 'plaintext',
+        to: '88880000@lid',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    })
+    const resend = async (requesterJid: string, recipient?: string) => {
+        assert.equal(
+            await service.resendOutboundMessage(outbound, requesterJid, 1, recipient),
+            'resent'
+        )
+        const { attrs } = sent[sent.length - 1]
+        assert.equal(attrs.to, requesterJid)
+        return Object.fromEntries(
+            Object.entries(attrs).filter(([name]) => name.includes('recipient'))
+        )
+    }
+
+    assert.deepEqual(await resend('11110000:2@lid', '88880000@lid'), {
+        recipient: '88880000@lid',
+        peer_recipient_pn: '5511999999999@s.whatsapp.net',
+        peer_recipient_username: 'joao'
+    })
+    assert.deepEqual(await resend('11110000:2@lid', '5511999999999@s.whatsapp.net'), {
+        recipient: '5511999999999@s.whatsapp.net',
+        peer_recipient_lid: '88880000@lid'
+    })
+    assert.deepEqual(await resend('11110000:2@lid'), {})
+    assert.deepEqual(await resend('88880000:3@lid', '88880000@lid'), {})
+    assert.deepEqual(resolvedFor, ['88880000@lid'])
 })
 
 test('retry replay service accepts raw replay payloads from memory store', async () => {

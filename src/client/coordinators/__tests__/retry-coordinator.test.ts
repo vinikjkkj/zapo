@@ -1064,3 +1064,74 @@ test('retry session update resets the session once the base key repeats at retry
     assert.equal(deleteCount, 1)
     assert.equal(fetchCount, 1)
 })
+
+test('retry from an own device is resent with the recipient its receipt names', async () => {
+    const sent: Array<Record<string, unknown>> = []
+    const now = Date.now()
+    const outbound: WaRetryOutboundMessageRecord = {
+        messageId: 'msg-own',
+        toJid: '88880000@lid',
+        replayMode: 'plaintext',
+        replayPayload: {
+            mode: 'plaintext',
+            to: '88880000@lid',
+            type: 'text',
+            plaintext: new Uint8Array([1, 2, 3])
+        },
+        state: 'pending',
+        updatedAtMs: now,
+        expiresAtMs: now + 60_000
+    }
+    const coordinator = new WaRetryCoordinator({
+        logger: createNoopLogger(),
+        retryStore: {
+            getTtlMs: () => 60_000,
+            getOutboundMessage: async () => outbound,
+            getOutboundRequesterStatus: async () => ({ eligible: true, delivered: false })
+        } as unknown as WaRetryStore,
+        signalStore: {} as never,
+        preKeyStore: {} as never,
+        sessionStore: {
+            getSession: async () => ({
+                remote: { regId: 555, pubKey: new Uint8Array(33) },
+                aliceBaseKey: new Uint8Array([9])
+            })
+        } as never,
+        senderKeyStore: {} as never,
+        signalProtocol: {
+            encryptMessage: async () => ({ type: 'msg', ciphertext: new Uint8Array([1]) })
+        } as never,
+        sessionResolver: { ensureSession: async () => undefined } as never,
+        signalDeviceSync: {} as never,
+        signalMissingPreKeysSync: {} as never,
+        messageClient: {
+            sendEncrypted: async (input: Record<string, unknown>) => {
+                sent.push(input)
+            }
+        } as never,
+        sendNode: async () => undefined,
+        getCurrentCredentials: () =>
+            ({ meJid: '5511000000000:1@s.whatsapp.net', meLid: '11110000:1@lid' }) as never,
+        resolvePeerRecipient: async () => ({ peerRecipientUsername: 'joao' })
+    })
+    await (
+        coordinator as unknown as {
+            processRetryRequest: (request: WaParsedRetryRequest) => Promise<void>
+        }
+    ).processRetryRequest({
+        type: WA_MESSAGE_TYPES.RECEIPT_TYPE_RETRY,
+        stanzaId: 'retry-own',
+        from: '11110000:2@lid',
+        recipient: '88880000@lid',
+        offline: false,
+        isLid: true,
+        originalMsgId: 'msg-own',
+        retryCount: 1,
+        regId: 555
+    })
+
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].to, '11110000:2@lid')
+    assert.equal(sent[0].recipient, '88880000@lid')
+    assert.equal(sent[0].peerRecipientUsername, 'joao')
+})

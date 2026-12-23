@@ -858,6 +858,7 @@ export function buildWaClientDependencies(input: {
         identityStore: sessionStore.identity,
         deviceListStore: sessionStore.deviceList,
         threadStore: sessionStore.threads,
+        contactStore: sessionStore.contacts,
         chatMetadataStore: sessionStore.chatMetadata,
         signalDeviceSync,
         messageSecretStore: sessionStore.messageSecret,
@@ -884,6 +885,8 @@ export function buildWaClientDependencies(input: {
         isHostedPrimary,
         isCoexSenderIntentEnabled: () =>
             abPropsCoordinator.getConfigValue<boolean>('backfill_supports_coex_companion'),
+        isUsernameDisplayEnabled: () =>
+            abPropsCoordinator.getConfigValue<boolean>('username_contact_display'),
         serverClock
     })
 
@@ -944,6 +947,8 @@ export function buildWaClientDependencies(input: {
         sendNode: runtime.sendNode,
         getCurrentCredentials,
         resolveUserIcdc: (userJid) => messageDispatch.resolveUserIcdc(userJid),
+        resolvePeerRecipient: (lidUserJid) =>
+            messageDispatch.resolvePeerRecipient(lidUserJid, lidUserJid),
         resolvePrivacyTokenNode: (recipientJid) =>
             trustedContactToken.resolveTokenForMessage(recipientJid),
         // Placeholder resend asks the primary phone (a peer) for the plaintext.

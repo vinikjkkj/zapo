@@ -54,6 +54,7 @@ import { createSignalSessionResolver } from '@signal/session/resolver'
 import type { SignalAddress, SignalSessionRecord } from '@signal/types'
 import type { WaStoredThreadRecord, WaThreadStore } from '@store/contracts/thread.store'
 import { WaChatMetadataMemoryStore } from '@store/memory/chat-metadata.store'
+import { WaContactMemoryStore } from '@store/memory/contact.store'
 import { WaGroupMetadataMemoryStore } from '@store/memory/group-metadata.store'
 import { WaIdentityMemoryStore } from '@store/memory/identity.store'
 import { WaMessageMemoryStore } from '@store/memory/message.store'
@@ -172,6 +173,8 @@ function createMessageDispatchCoordinator(
         }
         readonly emitMessageSend?: (event: WaOutgoingMessageEvent) => void
         readonly threadStore?: WaThreadStore
+        readonly contactStore?: Pick<WaContactMemoryStore, 'getByJid'>
+        readonly isUsernameDisplayEnabled?: () => boolean
         readonly chatMetadataStore?: WaChatMetadataMemoryStore
         readonly buildMessageContent?: (
             content: WaSendMessageContent,
@@ -212,6 +215,8 @@ function createMessageDispatchCoordinator(
         identityStore: (overrides?.identityStore ?? {}) as never,
         deviceListStore: (overrides?.deviceListStore ?? {}) as never,
         threadStore: overrides?.threadStore ?? createStubThreadStore(),
+        contactStore: overrides?.contactStore ?? { getByJid: async () => null },
+        isUsernameDisplayEnabled: overrides?.isUsernameDisplayEnabled ?? (() => true),
         chatMetadataStore: overrides?.chatMetadataStore ?? new WaChatMetadataMemoryStore(60_000),
         signalDeviceSync: (overrides?.signalDeviceSync ?? {
             resolveUserJidPair: async (userJid: string) => ({ lidJid: null, pnJid: userJid })
@@ -580,6 +585,47 @@ test('resolvePeerRecipientPn: a PN-addressed envelope stamps nothing', async () 
         '5511999999999@s.whatsapp.net'
     )
     assert.equal(pn, undefined)
+})
+
+test('resolvePeerRecipient: a LID envelope carries the stored username', async () => {
+    const contactStore = new WaContactMemoryStore()
+    await contactStore.upsert({ jid: '88880000@lid', username: 'joao', lastUpdatedMs: 1 })
+    const resolve = (
+        directRecipientJid: string,
+        overrides: Parameters<typeof createMessageDispatchCoordinator>[1] = {}
+    ) =>
+        createMessageDispatchCoordinator(new WaGroupMetadataMemoryStore(), {
+            contactStore,
+            ...overrides
+        }).resolvePeerRecipient('5511999999999@s.whatsapp.net', directRecipientJid)
+
+    assert.deepEqual(await resolve('88880000@lid'), {
+        peerRecipientPn: '5511999999999@s.whatsapp.net',
+        peerRecipientUsername: 'joao'
+    })
+    const withoutUsername = {
+        peerRecipientPn: '5511999999999@s.whatsapp.net',
+        peerRecipientUsername: undefined
+    }
+    assert.deepEqual(await resolve('77770000@lid'), withoutUsername)
+    assert.deepEqual(
+        await resolve('88880000@lid', { isUsernameDisplayEnabled: () => false }),
+        withoutUsername
+    )
+    assert.deepEqual(
+        await resolve('88880000@lid', {
+            contactStore: {
+                getByJid: async () => {
+                    throw new Error('store down')
+                }
+            }
+        }),
+        withoutUsername
+    )
+    assert.deepEqual(await resolve('5511999999999@s.whatsapp.net'), {
+        peerRecipientPn: undefined,
+        peerRecipientUsername: undefined
+    })
 })
 
 test('incoming node coordinator supports dynamic handler registration and unregistration', async () => {

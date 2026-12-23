@@ -371,6 +371,12 @@ export type WaSendTypedMessage =
 
 export type WaSendMessageContent = string | WaSendTypedMessage | Proto.IMessage
 
+/** Cross-references of a LID-addressed 1:1 peer. */
+export type WaPeerRecipient = Pick<
+    WaEncryptedMessageInput,
+    'peerRecipientPn' | 'peerRecipientUsername'
+>
+
 export interface WaEncryptedMessageInput {
     readonly to: string
     readonly encType: 'msg' | 'pkmsg' | 'skmsg'
@@ -385,6 +391,14 @@ export interface WaEncryptedMessageInput {
     readonly category?: string
     readonly pushPriority?: string
     readonly participant?: string
+    /** Chat peer of a copy sent to one of our own devices. */
+    readonly recipient?: string
+    /** Phone-number JID of a LID {@link recipient}. */
+    readonly peerRecipientPn?: string
+    /** LID of a phone-number {@link recipient}. */
+    readonly peerRecipientLid?: string
+    /** Stored username of a LID {@link recipient}. */
+    readonly peerRecipientUsername?: string
     readonly deviceFanout?: string
     readonly metaNode?: BinaryNode
     /**

@@ -11,6 +11,7 @@ import {
     resolveUnavailableMessageKind
 } from '@message/primitives/incoming'
 import type { PeerDataOperationRequester } from '@message/primitives/peer-data-operation'
+import type { WaPeerRecipient } from '@message/types'
 import type { WaMessageClient } from '@message/WaMessageClient'
 import { proto } from '@proto'
 import { WA_MESSAGE_TAGS, WA_MESSAGE_TYPES, WA_NACK_REASONS } from '@protocol/constants'
@@ -101,6 +102,8 @@ interface WaRetryCoordinatorOptions {
      * or privacy-gated recipients nack them with error 463.
      */
     readonly resolvePrivacyTokenNode?: (recipientJid: string) => Promise<BinaryNode | null>
+    /** Resolves the `peer_recipient_*` attributes for a LID; passed through to retry replay. */
+    readonly resolvePeerRecipient?: (lidUserJid: string) => Promise<WaPeerRecipient>
     /**
      * Server-synced AB props. Only `placeholder_message_resend_maximum_days_limit`
      * is read; falls back to the spec default when unwired.
@@ -232,6 +235,7 @@ export class WaRetryCoordinator {
             isHostedPrimary: options.isHostedPrimary,
             resolveUserIcdc: options.resolveUserIcdc,
             resolvePrivacyTokenNode: options.resolvePrivacyTokenNode,
+            resolvePeerRecipient: options.resolvePeerRecipient,
             sessionStore: options.sessionStore,
             pqPolicy: this.pqPolicy
         })
@@ -511,7 +515,8 @@ export class WaRetryCoordinator {
         const resendResult = await this.retryReplayService.resendOutboundMessage(
             prepared.outbound,
             prepared.requesterJid,
-            request.retryCount
+            request.retryCount,
+            request.recipient
         )
         if (resendResult === 'ineligible') {
             requestLogger.debug('retry request marked ineligible for resend', {

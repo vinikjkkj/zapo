@@ -26,6 +26,8 @@ type DirectMessageFanoutInput = {
     readonly decryptFail?: string
     // 1:1 only: PN counterpart stamped as `peer_recipient_pn` when `to` is a LID.
     readonly peerRecipientPn?: string
+    // 1:1 only: stored username of a LID `to`, stamped as `peer_recipient_username`.
+    readonly peerRecipientUsername?: string
     readonly additionalAttributes?: Readonly<Record<string, string>>
 }
 
@@ -106,6 +108,7 @@ function buildMessageAttrs(input: {
     readonly phash?: string
     readonly addressingMode?: string
     readonly peerRecipientPn?: string
+    readonly peerRecipientUsername?: string
     readonly additionalAttributes?: Readonly<Record<string, string>>
 }): Record<string, string> {
     const attrs: Record<string, string> = {
@@ -126,6 +129,9 @@ function buildMessageAttrs(input: {
     }
     if (input.peerRecipientPn) {
         attrs.peer_recipient_pn = input.peerRecipientPn
+    }
+    if (input.peerRecipientUsername) {
+        attrs.peer_recipient_username = input.peerRecipientUsername
     }
     if (input.additionalAttributes) {
         Object.assign(attrs, input.additionalAttributes)

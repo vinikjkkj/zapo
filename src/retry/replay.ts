@@ -4,6 +4,7 @@ import { type IcdcMeta, injectDeviceListMetadata } from '@message/crypto/icdc'
 import { isLiveLocationMessage } from '@message/encode/content'
 import { wrapDeviceSentMessage } from '@message/encode/device-sent'
 import { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
+import type { WaEncryptedMessageInput, WaPeerRecipient } from '@message/types'
 import type { WaMessageClient } from '@message/WaMessageClient'
 import { proto, type Proto } from '@proto'
 import { WA_ADDRESSING_MODES, WA_DEFAULTS, WA_NODE_TAGS } from '@protocol/constants'
@@ -11,8 +12,10 @@ import {
     CANONICAL_USER_JID_OPTIONS,
     isGroupOrBroadcastJid,
     isHostedDeviceJid,
+    isLidJid,
     isOwnAccountJid,
     isStatusBroadcastJid,
+    isUserJid,
     normalizeDeviceJid,
     parseJidFull,
     type parseSignalAddressFromJid,
@@ -53,6 +56,8 @@ export interface WaRetryReplayServiceOptions {
      * recipients.
      */
     readonly resolvePrivacyTokenNode?: (recipientJid: string) => Promise<BinaryNode | null>
+    /** Resolves the `peer_recipient_*` attributes for the LID a resent message was sent to. */
+    readonly resolvePeerRecipient?: (lidUserJid: string) => Promise<WaPeerRecipient>
     /**
      * With both set, a direct resend goes through the requester's post-quantum
      * session when one exists, except for our own account's devices.
@@ -79,11 +84,15 @@ export class WaRetryReplayService {
      * Resends `outbound` to `requesterJid`. Returns `'resent'` on a fresh
      * send or `'ineligible'` when the cached payload cannot satisfy the
      * request (e.g. requester not in the original device list).
+     * `requestRecipientJid` is the chat peer one of our own devices named in its
+     * retry receipt; the resend repeats it so that device files the copy under
+     * the right chat.
      */
     public async resendOutboundMessage(
         outbound: WaRetryOutboundMessageRecord,
         requesterJid: string,
-        retryCount: number
+        retryCount: number,
+        requestRecipientJid?: string
     ): Promise<WaRetryResendResult> {
         const payload =
             outbound.replayPayload instanceof Uint8Array
@@ -100,7 +109,8 @@ export class WaRetryReplayService {
                 requesterJid,
                 requesterAddress,
                 toSignalSessionAddress(requesterJid, credentials?.meJid, credentials?.meLid),
-                retryCount
+                retryCount,
+                requestRecipientJid
             )
         }
         if (payload.mode === 'encrypted') {
@@ -121,7 +131,8 @@ export class WaRetryReplayService {
         requesterJid: string,
         requesterAddress: ReturnType<typeof parseSignalAddressFromJid>,
         sessionAddress: SignalAddress,
-        retryCount: number
+        retryCount: number,
+        requestRecipientJid: string | undefined
     ): Promise<WaRetryResendResult> {
         const isGroupChat = isGroupOrBroadcastJid(payload.to)
         const hostedPrimary = this.options.isHostedPrimary?.() === true
@@ -185,8 +196,12 @@ export class WaRetryReplayService {
         const privacyTokenNode = requesterIsSelf
             ? undefined
             : await this.resolvePrivacyToken(requesterJid)
+        const recipientAttrs = requesterIsSelf
+            ? await this.resolveRecipientAttrs(requestRecipientJid, payloadUserJid)
+            : undefined
         await this.options.messageClient.sendEncrypted({
             to: requesterJid,
+            ...recipientAttrs,
             encType: encrypted.type,
             ciphertext: encrypted.ciphertext,
             encCount: retryCount,
@@ -197,6 +212,31 @@ export class WaRetryReplayService {
             privacyTokenNode
         })
         return 'resent'
+    }
+
+    /**
+     * `recipient` and its cross-references for a resend to one of our own
+     * devices. The LID of a phone-number recipient is the one the message was
+     * sent to, when it was sent to a LID.
+     */
+    private async resolveRecipientAttrs(
+        requestRecipientJid: string | undefined,
+        payloadUserJid: string
+    ): Promise<
+        | Pick<
+              WaEncryptedMessageInput,
+              'recipient' | 'peerRecipientPn' | 'peerRecipientLid' | 'peerRecipientUsername'
+          >
+        | undefined
+    > {
+        const recipient = this.safeUserJid(requestRecipientJid)
+        if (!recipient) return undefined
+        if (isLidJid(recipient)) {
+            return { recipient, ...(await this.options.resolvePeerRecipient?.(recipient)) }
+        }
+        return isUserJid(recipient) && isLidJid(payloadUserJid)
+            ? { recipient, peerRecipientLid: payloadUserJid }
+            : { recipient }
     }
 
     private isLiveLocationPayload(payload: WaRetryPlaintextReplayPayload): boolean {
