@@ -220,3 +220,16 @@ test('routeCallReceipt acks receipt-class call tags and skips others', async () 
     assert.equal(await routeCallReceipt(skipped.deps, receipt('message')), false)
     assert.equal(skipped.sent.length, 0)
 })
+
+test('routeCallReceipt acks a typeless delivery receipt without a type', async () => {
+    const { deps, sent } = mocks()
+    const handled = await routeCallReceipt(deps, {
+        tag: 'receipt',
+        attrs: { from: '5511:0@lid', id: 'R2', t: '1' },
+        content: [{ tag: 'offer', attrs: {}, content: undefined }]
+    })
+
+    assert.equal(handled, true)
+    assert.equal(sent.length, 1)
+    assert.deepEqual({ ...sent[0].attrs }, { class: 'receipt', to: '5511:0@lid', id: 'R2' })
+})

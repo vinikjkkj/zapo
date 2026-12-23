@@ -43,8 +43,8 @@ export interface WaCallAnnouncementsOptions {
     readonly delegate: WaCallAnnouncementsDelegate
     /** Where our in-call stanzas go. */
     readonly target: () => string
-    /** A peer's `<mute_v2>` arrived: the born-video sign that it can take our video. */
-    readonly onPeerMuteAnnounced: () => void
+    /** A peer device's `<mute_v2>` arrived: the born-video sign that it can take our video. */
+    readonly onPeerMuteAnnounced: (peerDeviceJid: string) => void
 }
 
 /** The in-call states each side announces: microphone, raised hand, screen share, mute requests. */
@@ -56,7 +56,7 @@ export class WaCallAnnouncements {
     private readonly plan: WaCallPlanPublisher
     private readonly delegate: WaCallAnnouncementsDelegate
     private readonly target: () => string
-    private readonly onPeerMuteAnnounced: () => void
+    private readonly onPeerMuteAnnounced: (peerDeviceJid: string) => void
     /** Whether the one post-active `<mute_v2>` declaration has gone out. */
     private initialMuteAnnounced = false
     /** `screen_share_id` of the last start or stop sent; each one sent takes the next. */
@@ -190,7 +190,7 @@ export class WaCallAnnouncements {
         }
 
         // Any `<mute_v2>` is the sign, so mark it before the checks that drop unreadable states.
-        this.onPeerMuteAnnounced()
+        this.onPeerMuteAnnounced(key)
 
         if (payload.muted === null) {
             this.logger.debug('mute_v2 carries no readable mute-state', { peerJid })

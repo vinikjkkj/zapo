@@ -1,5 +1,16 @@
 # @zapo-js/voip
 
+## 1.5.1
+
+### Patch Changes
+
+- 15218f9: Receipts for call stanzas that carry no `type` are now acked without one, as WhatsApp Web does. They were acked as `type="retry"`, so the server delivered the same receipts again on every connection, and is reported to close the stream every 50 minutes because of it (#351).
+- 1df4c52: A call that ends while it is still being accepted no longer leaves its relay connections open. Closing the media during the first relay dial made the pending update dial again, and nothing closed those connections until the process exited. The call also no longer sends its `<accept>` after it ended, and a group call torn down while connecting no longer starts its heartbeat.
+- 030330d: On a 1:1 video call we place, the `<mute_v2>` the answering device sends a couple of ms before its `<accept>` now counts as the sign that it can take our video. It was dropped for arriving while the call still rang, so our video waited out the 2 s timeout on every such call.
+- Updated dependencies [1df4c52]
+- Updated dependencies [030330d]
+    - @zapo-js/voip-media@0.4.1
+
 ## 1.5.0
 
 ### Minor Changes

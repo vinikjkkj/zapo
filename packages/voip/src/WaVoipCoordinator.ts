@@ -134,7 +134,8 @@ export class WaVoipCoordinator {
 
     /**
      * Accept a ringing incoming call. Throws if `callId` is unknown or not in
-     * an acceptable state.
+     * an acceptable state. Resolves without accepting if the call ends meanwhile,
+     * which `voip_call_state` reports.
      */
     async acceptCall(callId: string): Promise<void> {
         return this.manager.acceptCall(callId)

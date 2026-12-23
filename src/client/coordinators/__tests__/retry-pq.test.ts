@@ -58,7 +58,7 @@ function bundleRequest(
 interface Calls {
     readonly deleted: string[]
     readonly established: { address: SignalAddress; bundle: SignalPreKeyBundle }[]
-    readonly missingFetchOptions: unknown[]
+    readonly ensured: string[]
 }
 
 function buildCoordinator(
@@ -69,7 +69,7 @@ function buildCoordinator(
         readonly credentials?: { readonly meJid: string; readonly meLid: string }
     } = {}
 ) {
-    const calls: Calls = { deleted: [], established: [], missingFetchOptions: [] }
+    const calls: Calls = { deleted: [], established: [], ensured: [] }
     const key = (address: SignalAddress) => `${address.user}|${address.server}|${address.device}`
     const coordinator = new WaRetryCoordinator({
         logger: createNoopLogger(),
@@ -98,14 +98,12 @@ function buildCoordinator(
                 return {}
             }
         } as never,
-        sessionResolver: {} as never,
-        signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {
-            fetchMissingPreKeys: async (_targets: unknown, _timeout: unknown, opts: unknown) => {
-                calls.missingFetchOptions.push(opts)
-                return []
+        sessionResolver: {
+            ensureSession: async (address: SignalAddress) => {
+                calls.ensured.push(key(address))
             }
         } as never,
+        signalDeviceSync: {} as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () => (options.credentials ?? null) as never,
@@ -115,7 +113,6 @@ function buildCoordinator(
         updateLocalSessionFromRetryRequest: (
             request: WaParsedRetryRequest,
             requesterJid: string,
-            requesterAddress: SignalAddress,
             requesterNormalizedDeviceJid: string
         ) => Promise<boolean>
     }
@@ -124,7 +121,6 @@ function buildCoordinator(
         return internals.updateLocalSessionFromRetryRequest(
             request,
             requesterJid,
-            parsed.address,
             parsed.normalizedJid
         )
     }
@@ -156,12 +152,12 @@ test('a retry bundle without a Kyber key only drops the post-quantum session', a
     assert.equal(calls.established[0].address.server, 'lid')
 })
 
-test('refetching missing keys for a retry does not ask for post-quantum keys', async () => {
+test('a retry without keys only builds a classic session', async () => {
     for (const policy of [ON, OFF]) {
         const { calls, run } = buildCoordinator(policy)
         await run(bundleRequest(LID_REQUESTER, { keyBundle: undefined }), LID_REQUESTER)
-        assert.equal(calls.missingFetchOptions.length, 1)
-        assert.notEqual((calls.missingFetchOptions[0] as { pqSupport?: boolean })?.pqSupport, true)
+        assert.deepEqual(calls.ensured, ['551100000000|lid|3'])
+        assert.deepEqual(calls.established, [])
     }
 })
 
@@ -273,7 +269,6 @@ async function sendRetryKeys(options: KeysHarnessOptions, from: string): Promise
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async (node: BinaryNode) => {
             sent.push(node)

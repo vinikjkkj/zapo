@@ -1420,6 +1420,22 @@ test('profile coordinator stores the searched handle when the reply leaves it ou
     }
 })
 
+test('profile coordinator sends a 6-character username key', async () => {
+    const calls: Array<{ readonly node: BinaryNode; readonly contextData?: unknown }> = []
+    const coordinator = createResolveUsernameCoordinator(createUsyncListResult([]), calls)
+
+    await coordinator.resolveUsername({ username: '@joao:AB12CD' })
+    await coordinator.resolveUsername({ username: 'joao', usernameKey: '123456' })
+
+    const pins = calls.map((call) => {
+        const usync = call.node.content as readonly BinaryNode[]
+        const list = (usync[0].content as readonly BinaryNode[]).find((n) => n.tag === 'list')
+        const user = (list?.content as readonly BinaryNode[])[0]
+        return (user.content as readonly BinaryNode[])[0].attrs.pin
+    })
+    assert.deepEqual(pins, ['AB12CD', '123456'])
+})
+
 test('profile coordinator reports key-required and unreachable username lookups', async () => {
     const stored: unknown[] = []
     const keyRequired = await createResolveUsernameCoordinator(
@@ -1488,6 +1504,7 @@ test('profile coordinator rejects invalid usernames and keys before querying', a
         /invalid username/
     )
     await assert.rejects(() => coordinator.setUsernameKey('12'), /invalid username key/)
+    await assert.rejects(() => coordinator.setUsernameKey('ab12cd'), /invalid username key/)
     assert.equal(queried, false)
 })
 

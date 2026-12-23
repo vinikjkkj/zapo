@@ -14,6 +14,7 @@ import { X25519_PKCS8_PREFIX, X25519_SPKI_PREFIX } from '@crypto/curves/constant
 import { pkcs8FromRawPrivate, type SignalKeyPair } from '@crypto/curves/types'
 import { FE_ONE } from '@crypto/math/constants'
 import { fe, feAdd, feFromBytes, feInv, feMul, fePack, feSub } from '@crypto/math/fe'
+import { isPrimeOrderMontgomeryPoint } from '@crypto/math/montgomery'
 import { resolveNativeCryptoBackend } from '@crypto/nativeBackend'
 import { assertByteLength, concatBytes, decodeBase64Url, toBytesView } from '@util/bytes'
 
@@ -111,6 +112,26 @@ export function montgomeryToEdwardsPublic(curvePublicKey: Uint8Array, signBit: n
     fePack(encoded, _m1)
     encoded[31] = (encoded[31] & 0x7f) | (signBit & 0x80)
     return encoded
+}
+
+/** Whether the little-endian value is below `p = 2^255 - 19`, unused top bit included. */
+function isReducedFieldElement(bytes: Uint8Array): boolean {
+    if (bytes[31] !== 0x7f) return bytes[31] < 0x7f
+    for (let i = 30; i > 0; i--) if (bytes[i] !== 0xff) return true
+    return bytes[0] < 0xed
+}
+
+/**
+ * Whether a raw 32-byte curve25519 public key is canonical: its encoding is
+ * reduced and it is a point of the prime-order subgroup. X25519 itself accepts
+ * any 32 bytes, so a key that must be unique to its owner needs this check.
+ */
+export function isCanonicalCurvePublicKey(curvePublicKey: Uint8Array): boolean {
+    return (
+        curvePublicKey.length === 32 &&
+        isReducedFieldElement(curvePublicKey) &&
+        isPrimeOrderMontgomeryPoint(curvePublicKey)
+    )
 }
 
 const privateKeyObjectCache = new WeakMap<Uint8Array, KeyObject>()
