@@ -1091,7 +1091,6 @@ test('retry from an own device is resent with the recipient its receipt names', 
         } as never,
         sessionResolver: { ensureSession: async () => undefined } as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {
             sendEncrypted: async (input: Record<string, unknown>) => {
                 sent.push(input)
