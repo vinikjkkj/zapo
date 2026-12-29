@@ -32,6 +32,27 @@ export interface WaNewsletterStatusDeps extends WaNewsletterMexDeps {
  */
 const NEWSLETTER_STATUS_ATTRIBUTION_TYPE = 9
 
+/**
+ * Thrown when a newsletter status publish fails after its media was already
+ * uploaded. Carries the upload descriptor so a retry can reuse it instead of
+ * uploading the same media again.
+ */
+export class WaNewsletterSendStatusError extends Error {
+    public readonly upload?: WaNewsletterUploadMediaResult
+    public readonly cause?: unknown
+
+    public constructor(
+        message: string,
+        upload?: WaNewsletterUploadMediaResult,
+        cause?: unknown
+    ) {
+        super(message)
+        this.name = 'WaNewsletterSendStatusError'
+        this.upload = upload
+        this.cause = cause
+    }
+}
+
 function buildStatusContextInfo(): Proto.IContextInfo {
     return {
         forwardingScore: 0,
@@ -172,14 +193,23 @@ export async function sendNewsletterStatus(
         })
     }
 
-    const result = await deps.publishMessageNode(node, {
-        ackTimeoutMs: options.ackTimeoutMs
-    })
+    let result: WaMessagePublishResult
+    try {
+        result = await deps.publishMessageNode(node, {
+            ackTimeoutMs: options.ackTimeoutMs
+        })
+    } catch (error) {
+        if (upload && error instanceof Error) {
+            throw new WaNewsletterSendStatusError(error.message, upload, error)
+        }
+        throw error
+    }
     const serverId = result.ackNode.attrs.server_id
     if (!serverId) {
-        throw new Error(
+        throw new WaNewsletterSendStatusError(
             `newsletter status publish ack missing server_id (ack class=${result.ackNode.attrs.class ?? 'unknown'}); ` +
-                'the channel may not have CHANNEL_STATUS_PRODUCER capability'
+                'the channel may not have CHANNEL_STATUS_PRODUCER capability',
+            upload
         )
     }
     return {

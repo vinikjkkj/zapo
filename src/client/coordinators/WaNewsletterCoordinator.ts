@@ -8,6 +8,7 @@ import {
 import type { WaNewsletterMexDeps } from '@client/newsletter/mex'
 
 export { parseNewsletterMetadata } from '@client/newsletter/parse'
+export { WaNewsletterSendStatusError } from '@client/newsletter/status'
 
 export type {
     WaNewsletterAdminInfo,

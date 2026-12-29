@@ -246,6 +246,7 @@ export type {
     WaNewsletterVotePollInput,
     WaPageInfo
 } from '@client/coordinators/WaNewsletterCoordinator'
+export { WaNewsletterSendStatusError } from '@client/coordinators/WaNewsletterCoordinator'
 export type {
     WaPrivacyAccountSyncResult,
     WaPrivacyCoordinator,

@@ -4,6 +4,8 @@ import test from 'node:test'
 import { createNewsletterCoordinator } from '@client/coordinators/WaNewsletterCoordinator'
 import { parseAdminCapabilities } from '@client/newsletter/parse'
 import { createNoopLogger } from '@infra/log/types'
+import { WaMessageClient } from '@message/WaMessageClient'
+import type { WaMessagePublishOptions, WaMessagePublishResult } from '@message/types'
 import { proto } from '@proto'
 import { buildNewsletterStatusNode } from '@transport/node/builders/newsletter'
 import type { BinaryNode } from '@transport/types'
@@ -45,7 +47,13 @@ test('parseAdminCapabilities passes CHANNEL_STATUS_PRODUCER through', () => {
     assert.ok(caps.has('CHANNEL_STATUS_PRODUCER'))
 })
 
-function createStatusCoordinator(ackAttrs: Record<string, string>): {
+function createStatusCoordinator(
+    ackAttrs: Record<string, string>,
+    publishMessageNode?: (
+        node: BinaryNode,
+        options?: WaMessagePublishOptions
+    ) => Promise<WaMessagePublishResult>
+): {
     coordinator: ReturnType<typeof createNewsletterCoordinator>
     published: BinaryNode[]
 } {
@@ -73,15 +81,17 @@ function createStatusCoordinator(ackAttrs: Record<string, string>): {
             })
         },
         sendNode: async () => {},
-        publishMessageNode: async (node: BinaryNode) => {
-            published.push(node)
-            return {
-                id: node.attrs.id ?? '',
-                attempts: 1,
-                ackNode: { tag: 'ack', attrs: { id: node.attrs.id ?? '', ...ackAttrs } },
-                ack: { refreshLid: false, t: ackAttrs.t }
-            }
-        },
+        publishMessageNode:
+            publishMessageNode ??
+            (async (node: BinaryNode) => {
+                published.push(node)
+                return {
+                    id: node.attrs.id ?? '',
+                    attempts: 1,
+                    ackNode: { tag: 'ack', attrs: { id: node.attrs.id ?? '', ...ackAttrs } },
+                    ack: { refreshLid: false, t: ackAttrs.t }
+                }
+            }),
         generateStanzaId: async () => 'STATUS-STANZA',
         logger: createNoopLogger()
     })
@@ -122,5 +132,72 @@ test('sendStatus throws when the ack has no server_id', async () => {
     await assert.rejects(
         coordinator.sendStatus(NEWSLETTER_JID, { type: 'text', text: 'dropped' }),
         /missing server_id/
+    )
+})
+
+test('sendStatus publishes through the real WaMessageClient publish path', async () => {
+    const sent: BinaryNode[] = []
+    const messageClient = new WaMessageClient({
+        logger: createNoopLogger(),
+        sendNode: async () => {},
+        query: async (node: BinaryNode) => {
+            sent.push(node)
+            return {
+                tag: 'ack',
+                attrs: {
+                    id: node.attrs.id ?? '',
+                    class: 'status',
+                    server_id: '4242',
+                    t: '1700000001'
+                }
+            }
+        }
+    })
+    const { coordinator } = createStatusCoordinator({}, (node, options) =>
+        messageClient.publishNode(node, options)
+    )
+    const result = await coordinator.sendStatus(NEWSLETTER_JID, {
+        type: 'text',
+        text: 'through the real publish path'
+    })
+    assert.equal(result.serverId, '4242')
+    assert.equal(result.attempts, 1)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].tag, 'status')
+    assert.equal(sent[0].attrs.to, NEWSLETTER_JID)
+})
+
+test('WaMessageClient publishNode retries a status stanza and rejects other tags', async () => {
+    let queries = 0
+    const messageClient = new WaMessageClient({
+        logger: createNoopLogger(),
+        sendNode: async () => {},
+        query: async (node: BinaryNode) => {
+            queries += 1
+            if (queries === 1) {
+                throw new Error('socket closed')
+            }
+            return {
+                tag: 'ack',
+                attrs: { id: node.attrs.id ?? '', class: 'status', server_id: '4243' }
+            }
+        }
+    })
+    const statusNode = buildNewsletterStatusNode({
+        kind: 'text',
+        to: NEWSLETTER_JID,
+        id: 'STATUS-RETRY',
+        plaintext: new Uint8Array([1])
+    })
+    const result = await messageClient.publishNode(statusNode, {
+        maxAttempts: 2,
+        retryDelayMs: 0
+    })
+    assert.equal(result.attempts, 2)
+    assert.equal(result.ackNode.attrs.server_id, '4243')
+
+    await assert.rejects(
+        messageClient.publishNode({ tag: 'iq', attrs: { id: 'IQ-1', to: NEWSLETTER_JID } }),
+        /invalid node tag for message publish: iq/
     )
 })
