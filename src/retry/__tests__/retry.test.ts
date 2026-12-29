@@ -87,6 +87,80 @@ test('retry replay payload codec round-trips supported modes', () => {
     )
 })
 
+test('retry replay payload codec keeps the sender intent flag and the layout of an unflagged payload', () => {
+    const unflagged = {
+        mode: 'plaintext' as const,
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    }
+    const flagged = { ...unflagged, senderIntentHosted: true }
+
+    const unflaggedBytes = encodeRetryReplayPayload(unflagged)
+    const flaggedBytes = encodeRetryReplayPayload(flagged)
+
+    assert.deepEqual(decodeRetryReplayPayload(flaggedBytes), flagged)
+    assert.deepEqual(decodeRetryReplayPayload(unflaggedBytes), unflagged)
+    assert.equal('senderIntentHosted' in decodeRetryReplayPayload(unflaggedBytes), false)
+    assert.equal(
+        unflaggedBytes[1],
+        1,
+        'a payload with no flag keeps the version every reader knows'
+    )
+    assert.equal(
+        flaggedBytes[1],
+        2,
+        'a flagged payload is a newer version that older readers reject'
+    )
+    assert.deepEqual(
+        [...flaggedBytes.subarray(2, unflaggedBytes.length)],
+        [...unflaggedBytes.subarray(2)],
+        'the flag only appends a byte to the same layout'
+    )
+    assert.equal(flaggedBytes.length, unflaggedBytes.length + 1)
+})
+
+test('retry replay payload codec rejects a flags byte it does not know and a flagged payload of another mode', () => {
+    const flaggedBytes = encodeRetryReplayPayload({
+        mode: 'plaintext',
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3]),
+        senderIntentHosted: true
+    })
+    const withFlags = (flags: number): Uint8Array => {
+        const copy = flaggedBytes.slice()
+        copy[copy.length - 1] = flags
+        return copy
+    }
+
+    assert.throws(() => decodeRetryReplayPayload(withFlags(0xff)), /field: flags/)
+    assert.throws(() => decodeRetryReplayPayload(withFlags(0x03)), /field: flags/)
+    assert.throws(
+        () => decodeRetryReplayPayload(flaggedBytes.subarray(0, flaggedBytes.length - 1)),
+        /field: flags/
+    )
+    const unflaggedWithTrailingByte = encodeRetryReplayPayload({
+        mode: 'plaintext',
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        plaintext: new Uint8Array([1, 2, 3])
+    })
+    assert.throws(
+        () => decodeRetryReplayPayload(Uint8Array.of(...unflaggedWithTrailingByte, 1)),
+        /trailing data/
+    )
+    const encrypted = encodeRetryReplayPayload({
+        mode: 'encrypted',
+        to: '5511@s.whatsapp.net',
+        type: 'text',
+        encType: 'msg',
+        ciphertext: new Uint8Array([4])
+    })
+    encrypted[1] = 2
+    assert.throws(() => decodeRetryReplayPayload(encrypted), /unsupported codec version/)
+})
+
 test('retry replay payload rejects legacy json format', () => {
     const legacyEncoded = TEXT_ENCODER.encode(
         JSON.stringify({
@@ -608,4 +682,88 @@ test('retry replay service handles opaque replay compatibility checks', async ()
         'ineligible'
     )
     assert.equal(sendNodeCalls.length, 1)
+})
+
+test('retry receipt carries the Kyber key of the requester through build and parse', () => {
+    const kyberKey = {
+        id: 4242,
+        publicKey: new Uint8Array(1568).fill(5),
+        signature: new Uint8Array(64).fill(6)
+    }
+    const node = buildRetryReceiptNode({
+        stanzaId: 'stanza-pq',
+        to: 'me@s.whatsapp.net',
+        originalMsgId: 'm1',
+        retryCount: 2,
+        t: '100',
+        registrationId: 321,
+        keys: {
+            identity: new Uint8Array(32).fill(1),
+            key: { id: 9, publicKey: new Uint8Array(32).fill(2) },
+            skey: {
+                id: 10,
+                publicKey: new Uint8Array(32).fill(3),
+                signature: new Uint8Array(64).fill(4)
+            },
+            kyberKey,
+            deviceIdentity: new Uint8Array([7])
+        }
+    })
+
+    const keysNode = (node.content as BinaryNode[]).find((child) => child.tag === 'keys')!
+    assert.deepEqual(
+        (keysNode.content as BinaryNode[]).map((child) => child.tag),
+        ['type', 'identity', 'skey', 'key', 'pqkey', 'device-identity']
+    )
+
+    const parsed = parseRetryReceiptRequest(
+        { ...node, attrs: { ...node.attrs, from: 'peer@lid' } },
+        { expectedToJids: ['me@s.whatsapp.net'] }
+    )
+    assert.deepEqual(parsed?.keyBundle?.kyberKey, kyberKey)
+})
+
+test('retry receipt parser accepts the legacy pq tag and ignores a malformed Kyber key', () => {
+    const buildWith = (pqNode: BinaryNode): BinaryNode => {
+        const node = buildRetryReceiptNode({
+            stanzaId: 'stanza-pq',
+            to: 'me@s.whatsapp.net',
+            originalMsgId: 'm1',
+            retryCount: 2,
+            t: '100',
+            registrationId: 321,
+            keys: {
+                identity: new Uint8Array(32).fill(1),
+                key: { id: 9, publicKey: new Uint8Array(32).fill(2) },
+                skey: {
+                    id: 10,
+                    publicKey: new Uint8Array(32).fill(3),
+                    signature: new Uint8Array(64).fill(4)
+                }
+            }
+        })
+        const content = (node.content as BinaryNode[]).map((child) =>
+            child.tag === 'keys'
+                ? { ...child, content: [...(child.content as BinaryNode[]), pqNode] }
+                : child
+        )
+        return { ...node, attrs: { ...node.attrs, from: 'peer@lid' }, content }
+    }
+    const pqNode = (tag: string, valueLength: number): BinaryNode => ({
+        tag,
+        attrs: {},
+        content: [
+            { tag: 'id', attrs: {}, content: new Uint8Array([0, 0, 1]) },
+            { tag: 'value', attrs: {}, content: new Uint8Array(valueLength).fill(1) },
+            { tag: 'signature', attrs: {}, content: new Uint8Array(64).fill(2) }
+        ]
+    })
+
+    assert.equal(
+        parseRetryReceiptRequest(buildWith(pqNode('pq', 1568)))?.keyBundle?.kyberKey?.id,
+        1
+    )
+    const malformed = parseRetryReceiptRequest(buildWith(pqNode('pqkey', 10)))
+    assert.ok(malformed?.keyBundle)
+    assert.equal(malformed.keyBundle.kyberKey, undefined)
 })

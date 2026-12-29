@@ -3,9 +3,12 @@ import { after, before, describe, it } from 'node:test'
 
 import type { Pool } from 'pg'
 import { toSerializedPubKey, X25519 } from 'zapo-js/crypto'
+import { proto } from 'zapo-js/proto'
 import { WA_APP_STATE_COLLECTIONS } from 'zapo-js/protocol'
 import type { SignalAddress, SignalSessionRecord } from 'zapo-js/signal'
+import { hasPqPreKeyStore } from 'zapo-js/store'
 
+import { queryRows } from '../helpers'
 import {
     createPgPool,
     createPostgresStore,
@@ -136,6 +139,40 @@ describe('store-postgres integration', { timeout: 60_000 }, () => {
 
         await auth.clear()
         assert.ok((await auth.load()) === null)
+    })
+
+    it('migrations: the adv_account_type migration passes when the column already exists', async (t) => {
+        if (!pool) return t.skip('ZAPO_TEST_PG_* not set')
+
+        const db = pool
+        const prefix = 'idem_'
+        const migrations = `${prefix}_migrations`
+        const migration = '0024_auth_credentials_adv_account_type'
+        const columns = async () =>
+            queryRows(
+                await db.query(
+                    `SELECT column_name AS name FROM information_schema.columns
+                     WHERE table_schema = current_schema() AND table_name = $1`,
+                    [`${prefix}auth_credentials`]
+                )
+            ).map((row) => row.name as string)
+
+        try {
+            await ensurePgMigrations(db, ['auth'], prefix)
+            assert.ok((await columns()).includes('adv_account_type'))
+
+            await db.query(`DELETE FROM "${migrations}" WHERE name = $1`, [migration])
+            await ensurePgMigrations(db, ['auth'], prefix)
+
+            const applied = queryRows(
+                await db.query(`SELECT name FROM "${migrations}" WHERE name = $1`, [migration])
+            )
+            assert.equal(applied.length, 1)
+            assert.equal((await columns()).filter((name) => name === 'adv_account_type').length, 1)
+        } finally {
+            await db.query(`DROP TABLE IF EXISTS "${prefix}auth_credentials"`)
+            await db.query(`DROP TABLE IF EXISTS "${migrations}"`)
+        }
     })
 
     it('messages: upsert, getById, listByThread, deleteById', async (t) => {
@@ -654,13 +691,15 @@ describe('store-postgres integration', { timeout: 60_000 }, () => {
             companionEncStatic: new Uint8Array([10, 11, 12]),
             platform: 'android',
             serverStaticKey: new Uint8Array([13, 14, 15]),
+            serverStaticPqKey: new Uint8Array(800).fill(18),
             serverHasPreKeys: true,
             routingInfo: new Uint8Array([16, 17]),
             lastSuccessTs: 99_001,
             propsVersion: 7,
             abPropsVersion: 8,
             connectionLocation: 'br',
-            accountCreationTs: 88_002
+            accountCreationTs: 88_002,
+            advAccountType: proto.ADVEncryptionType.HOSTED
         }
 
         await auth.save(creds)
@@ -676,6 +715,18 @@ describe('store-postgres integration', { timeout: 60_000 }, () => {
         assert.equal(loaded.abPropsVersion, 8)
         assert.equal(loaded.connectionLocation, 'br')
         assert.equal(loaded.accountCreationTs, 88_002)
+        assert.equal(loaded.advAccountType, proto.ADVEncryptionType.HOSTED)
+        assert.deepEqual(Array.from(loaded.serverStaticKey ?? []), [13, 14, 15])
+        assert.deepEqual(
+            Array.from(loaded.serverStaticPqKey ?? []),
+            Array.from(creds.serverStaticPqKey)
+        )
+
+        await auth.save({ ...creds, serverStaticPqKey: undefined })
+        const replaced = await auth.load()
+        assert.ok(replaced)
+        assert.equal(replaced.serverStaticPqKey, undefined)
+        assert.deepEqual(Array.from(replaced.serverStaticKey ?? []), [13, 14, 15])
 
         await auth.clear()
     })
@@ -1497,5 +1548,67 @@ describe('store-postgres integration', { timeout: 60_000 }, () => {
         assert.equal(await session.getSession(addressMissing), null)
 
         await session.clear()
+    })
+
+    it('signal: kyber prekeys, id reservation and migrated flag', async (t) => {
+        if (!store) return t.skip('ZAPO_TEST_PG_* not set')
+
+        const preKey = store.stores.preKey(`kyber-${Date.now()}`)
+        assert.ok(hasPqPreKeyStore(preKey))
+        const kyberKey = (keyId: number, lastResort: boolean) => ({
+            keyId,
+            keyPair: {
+                pubKey: new Uint8Array(1568).fill(keyId & 0xff),
+                privKey: new Uint8Array(3266).fill(7)
+            },
+            signature: new Uint8Array(64).fill(3),
+            lastResort
+        })
+
+        const sameKey = (
+            actual: Awaited<ReturnType<typeof preKey.getKyberPreKeyById>>,
+            expected: ReturnType<typeof kyberKey>
+        ) => {
+            assert.ok(actual)
+            assert.equal(actual.keyId, expected.keyId)
+            assert.equal(actual.lastResort, expected.lastResort)
+            for (const field of ['pubKey', 'privKey'] as const) {
+                assert.ok(Buffer.from(actual.keyPair[field]).equals(expected.keyPair[field]))
+            }
+            assert.ok(Buffer.from(actual.signature).equals(expected.signature))
+        }
+
+        assert.equal(await preKey.reserveKyberPreKeyIds(201), 1)
+        assert.equal(await preKey.reserveKyberPreKeyIds(10), 202)
+        assert.equal(await preKey.reserveKyberPreKeyIds(16_777_215 - 212), 212)
+        assert.equal(await preKey.reserveKyberPreKeyIds(2), 0)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 2)
+
+        assert.equal(await preKey.getLatestKyberLastResortKey(), null)
+        await preKey.putKyberPreKeys([kyberKey(5, true), kyberKey(9, true), kyberKey(7, false)])
+        sameKey(await preKey.getKyberPreKeyById(7), kyberKey(7, false))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.getKyberPreKeyById(8), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 9)
+
+        sameKey(await preKey.consumeKyberPreKeyById(7), kyberKey(7, false))
+        assert.equal(await preKey.getKyberPreKeyById(7), null)
+        sameKey(await preKey.consumeKyberPreKeyById(9), kyberKey(9, true))
+        sameKey(await preKey.getKyberPreKeyById(9), kyberKey(9, true))
+        assert.equal(await preKey.consumeKyberPreKeyById(404), null)
+
+        await preKey.removeKyberPreKeys([9, 404])
+        await preKey.removeKyberPreKeys([])
+        assert.equal(await preKey.getKyberPreKeyById(9), null)
+        assert.equal((await preKey.getLatestKyberLastResortKey())?.keyId, 5)
+
+        assert.equal(await preKey.getPqMigrated(), false)
+        await preKey.setPqMigrated(true)
+        assert.equal(await preKey.getPqMigrated(), true)
+
+        await preKey.clear()
+        assert.equal(await preKey.getKyberPreKeyById(5), null)
+        assert.equal(await preKey.getPqMigrated(), false)
+        assert.equal(await preKey.reserveKyberPreKeyIds(1), 1)
     })
 })

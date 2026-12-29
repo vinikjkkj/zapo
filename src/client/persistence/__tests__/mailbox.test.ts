@@ -29,13 +29,13 @@ function captureWriteBehind(): {
 }
 
 function captureSecretStore(): {
-    readonly sets: { readonly id: string }[]
+    readonly sets: { readonly id: string; readonly senderJid: string }[]
     readonly store: unknown
 } {
-    const sets: { id: string }[] = []
+    const sets: { id: string; senderJid: string }[] = []
     const store = {
-        set: async (id: string) => {
-            sets.push({ id })
+        set: async (id: string, entry: { senderJid: string }) => {
+            sets.push({ id, senderJid: entry.senderJid })
         }
     }
     return { sets, store }
@@ -249,4 +249,106 @@ test('mailbox persist stores a plain-message secret when persistAllSecrets is se
     })
     assert.equal(sets.length, 1)
     assert.equal(sets[0].id, 'plain-1')
+})
+
+const OWN_SECRET = new Uint8Array(32).fill(3)
+
+function oneToOneEvent(fromMe: boolean): WaIncomingMessageEvent {
+    return baseEvent({
+        keyOverrides: {
+            id: fromMe ? 'own-1to1' : 'peer-1to1',
+            remoteJid: '222222222222222@lid',
+            isGroup: false,
+            fromMe
+        },
+        rawNode: {
+            tag: 'message',
+            attrs: {
+                from: fromMe ? '111111111111111:5@lid' : '222222222222222@lid',
+                ...(fromMe ? { recipient: '222222222222222@lid' } : {})
+            }
+        },
+        message: { conversation: 'hi', messageContextInfo: { messageSecret: OWN_SECRET } }
+    })
+}
+
+test('mailbox persist attributes an own 1:1 message to the own account, not the chat peer', () => {
+    const { captured, writeBehind } = captureWriteBehind()
+    const { sets, store } = captureSecretStore()
+    persistIncomingMailboxEntities({
+        logger: createNoopLogger(),
+        writeBehind: writeBehind as never,
+        messageSecretStore: store as never,
+        persistAllSecrets: true,
+        event: oneToOneEvent(true)
+    })
+
+    assert.equal(captured.messages[0].senderJid, '111111111111111@lid')
+    assert.equal(sets[0].senderJid, '111111111111111@lid')
+})
+
+test('mailbox persist keeps the peer as author of a peer 1:1 message', () => {
+    const { captured, writeBehind } = captureWriteBehind()
+    const { sets, store } = captureSecretStore()
+    persistIncomingMailboxEntities({
+        logger: createNoopLogger(),
+        writeBehind: writeBehind as never,
+        messageSecretStore: store as never,
+        persistAllSecrets: true,
+        event: oneToOneEvent(false)
+    })
+
+    assert.equal(captured.messages[0].senderJid, '222222222222222@lid')
+    assert.equal(sets[0].senderJid, '222222222222222@lid')
+})
+
+test('mailbox persist attributes an own status broadcast to the own account, not the broadcast list', () => {
+    const { captured, writeBehind } = captureWriteBehind()
+    persistIncomingMailboxEntities({
+        logger: createNoopLogger(),
+        writeBehind: writeBehind as never,
+        messageSecretStore: { set: async () => undefined } as never,
+        event: baseEvent({
+            keyOverrides: {
+                id: 'own-status',
+                remoteJid: 'status@broadcast',
+                participant: '111111111111111:5@lid',
+                isGroup: false,
+                isBroadcast: true,
+                fromMe: true
+            },
+            rawNode: {
+                tag: 'message',
+                attrs: { from: 'status@broadcast', participant: '111111111111111:5@lid' }
+            }
+        })
+    })
+
+    assert.equal(captured.messages[0].senderJid, '111111111111111@lid')
+})
+
+test('mailbox persist attributes an own 1:1 message to the own account with PN addressing', () => {
+    const { captured, writeBehind } = captureWriteBehind()
+    persistIncomingMailboxEntities({
+        logger: createNoopLogger(),
+        writeBehind: writeBehind as never,
+        messageSecretStore: { set: async () => undefined } as never,
+        event: baseEvent({
+            keyOverrides: {
+                id: 'own-pn',
+                remoteJid: '5511888888888@s.whatsapp.net',
+                isGroup: false,
+                fromMe: true
+            },
+            rawNode: {
+                tag: 'message',
+                attrs: {
+                    from: '5511999999999@s.whatsapp.net',
+                    recipient: '5511888888888@s.whatsapp.net'
+                }
+            }
+        })
+    })
+
+    assert.equal(captured.messages[0].senderJid, '5511999999999@s.whatsapp.net')
 })

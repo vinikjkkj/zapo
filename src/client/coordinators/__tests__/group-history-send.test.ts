@@ -132,6 +132,7 @@ function createShareHarness(options: {
     const coordinator = new WaMessageCoordinator({
         isGroupHistorySendEnabled: () => options.groupHistorySendEnabled !== false,
         getAbPropNumber: () => 100,
+        getOwnJids: () => [],
         messageDispatch: {
             resolveGroupHistoryAudience: async () => ({
                 requestedSelf: false,

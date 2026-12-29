@@ -26,6 +26,7 @@ interface AuthDoc {
     companion_enc_static: Binary | null
     platform: string | null
     server_static_key: Binary | null
+    server_static_pq_key?: Binary | null
     server_has_prekeys: boolean | null
     routing_info: Binary | null
     last_success_ts: number | null
@@ -37,6 +38,7 @@ interface AuthDoc {
     push_name?: string | null
     year_class?: number | null
     mem_class?: number | null
+    adv_account_type?: number | null
 }
 
 const COLLECTION = 'auth_credentials'
@@ -84,6 +86,7 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
             companionEncStatic: fromBinaryOrNull(doc.companion_enc_static) ?? undefined,
             platform: doc.platform ?? undefined,
             serverStaticKey: fromBinaryOrNull(doc.server_static_key) ?? undefined,
+            serverStaticPqKey: fromBinaryOrNull(doc.server_static_pq_key) ?? undefined,
             serverHasPreKeys:
                 doc.server_has_prekeys === null || doc.server_has_prekeys === undefined
                     ? undefined
@@ -105,7 +108,11 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
             memClass:
                 doc.mem_class === null || doc.mem_class === undefined
                     ? undefined
-                    : Number(doc.mem_class)
+                    : Number(doc.mem_class),
+            advAccountType:
+                doc.adv_account_type === null || doc.adv_account_type === undefined
+                    ? undefined
+                    : Number(doc.adv_account_type)
         }
     }
 
@@ -144,6 +151,9 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
                     server_static_key: credentials.serverStaticKey
                         ? toBinary(credentials.serverStaticKey)
                         : null,
+                    server_static_pq_key: credentials.serverStaticPqKey
+                        ? toBinary(credentials.serverStaticPqKey)
+                        : null,
                     server_has_prekeys: credentials.serverHasPreKeys ?? null,
                     routing_info: credentials.routingInfo
                         ? toBinary(credentials.routingInfo)
@@ -156,7 +166,8 @@ export class WaAuthMongoStore extends BaseMongoStore implements WaAuthStore {
                     device_info: credentials.deviceInfo ?? null,
                     push_name: credentials.pushName ?? null,
                     year_class: credentials.yearClass ?? null,
-                    mem_class: credentials.memClass ?? null
+                    mem_class: credentials.memClass ?? null,
+                    adv_account_type: credentials.advAccountType ?? null
                 }
             },
             { upsert: true }

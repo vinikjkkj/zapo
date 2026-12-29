@@ -86,6 +86,44 @@ jobs:
                   path: dist/
             - run: npm test
 
+    # Node 22 has no ML-KEM, so the post-quantum tests skip in test-core. Run
+    # them on a runtime that has it, and fail if it is missing.
+    test-pq:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        needs: build-core
+
+        steps:
+            - uses: actions/checkout@v4
+            - uses: ./.github/actions/setup-node
+              with:
+                  node-version: 24
+            - uses: actions/download-artifact@v4
+              with:
+                  name: core-build
+                  path: dist/
+            - name: require ML-KEM
+              run: |
+                  node --import tsx -e '
+                    const { isMlKemSupported, isMlKem512Supported } = require("./src/crypto/kem/MlKem.ts")
+                    if (!isMlKemSupported() || !isMlKem512Supported()) {
+                      console.error("ML-KEM-512 and ML-KEM-1024 are required")
+                      process.exit(1)
+                    }
+                  '
+            - run: >-
+                  node --import tsx --test
+                  src/crypto/kem/__tests__/MlKem.test.ts
+                  src/transport/noise/__tests__/pq-noise.test.ts
+                  src/signal/registration/__tests__/kyber-keygen.test.ts
+                  src/signal/session/__tests__/pq-scope.test.ts
+                  src/signal/session/__tests__/pqxdh.test.ts
+                  src/signal/session/__tests__/pqxdh-wire.test.ts
+                  src/signal/session/__tests__/pqxdh-protocol.test.ts
+                  src/signal/session/__tests__/pqxdh-interop.test.ts
+                  src/signal/session/__tests__/resolver-pq.test.ts
+                  src/client/coordinators/__tests__/passive-pq.test.ts
+
     test-fake-server:
         runs-on: ubuntu-latest
         timeout-minutes: 15
@@ -406,6 +444,7 @@ jobs:
             - build-core
             - typecheck-packages
             - test-core
+            - test-pq
             - test-fake-server
             - test-media-utils
             - test-sqlite

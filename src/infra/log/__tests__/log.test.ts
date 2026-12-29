@@ -18,6 +18,26 @@ test('console logger honors level gating and exposes level', () => {
     })
 })
 
+test('console logger omits trailing undefined when no context is passed', () => {
+    const captured: unknown[][] = []
+    const originalInfo = console.info
+    console.info = ((...args: unknown[]) => {
+        captured.push(args)
+    }) as typeof console.info
+    try {
+        const logger = new ConsoleLogger('info')
+        logger.info('hello without context')
+        logger.info('hello with context', { foo: 1 })
+        const bound = logger.child({ session: 'abc' })
+        bound.info('hello with bindings')
+        assert.deepEqual(captured[0], ['hello without context'])
+        assert.deepEqual(captured[1], ['hello with context', { foo: 1 }])
+        assert.deepEqual(captured[2], ['hello with bindings', { session: 'abc' }])
+    } finally {
+        console.info = originalInfo
+    }
+})
+
 test('pino logger factory creates logger instance with configured level', async () => {
     const logger = await createPinoLogger({
         level: 'debug',

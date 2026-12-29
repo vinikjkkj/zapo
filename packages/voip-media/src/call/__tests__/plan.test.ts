@@ -465,6 +465,20 @@ test('a stopped plane plays nothing, reports nothing and returns its stats again
 })
 
 /** Each replay goes out to every open leg, so it must be one per change. */
+test('a plane stopped while an accepting update dials does not dial again', async () => {
+    const { plane, relay } = createPlane()
+    relay.holdDials = true
+
+    const applied = plane.apply({ ssrcs: SSRCS, keys: keys(1), relays: RELAYS, accepted: true })
+    await new Promise((resolve) => setImmediate(resolve))
+    plane.stop()
+    relay.holdDials = false
+    relay.release()
+    await applied
+
+    assert.equal(relay.dials.length, 1)
+})
+
 test('an update that moves the ssrcs and the video paths together replays once', async () => {
     const { plane, relay } = createPlane()
     await plane.apply({ ssrcs: SSRCS })

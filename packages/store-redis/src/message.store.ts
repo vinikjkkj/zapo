@@ -1,7 +1,7 @@
 import type { WaMessageStore, WaStoredMessageRecord } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import { safeLimit, scanKeys, toBytesOrNull, toRedisBuffer, toStringOrNull } from './helpers'
+import { safeLimit, toBytesOrNull, toRedisBuffer, toStringOrNull } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const BINARY_FIELDS = ['message_bytes'] as const
@@ -180,16 +180,11 @@ export class WaMessageRedisStore extends BaseRedisStore implements WaMessageStor
     }
 
     public async clear(): Promise<void> {
-        const msgKeys = await scanKeys(this.redis, this.k('msg', this.sessionId, '*'))
-        const idxKeys = await scanKeys(this.redis, this.k('msg:idx', this.sessionId, '*'))
-        const allKeys = [...msgKeys, ...idxKeys]
-        if (allKeys.length === 0) return
-
-        const pipeline = this.redis.pipeline()
-        for (const key of allKeys) {
-            pipeline.del(key)
-        }
-        await pipeline.exec()
+        // `msg:*<sid>:*` keeps the sibling `msgsecret:` family out of the scan.
+        await this.purge(this.glob('msg', '*'), [
+            this.k('msg', this.sessionId, ''),
+            this.k('msg:idx', this.sessionId, '')
+        ])
     }
 }
 

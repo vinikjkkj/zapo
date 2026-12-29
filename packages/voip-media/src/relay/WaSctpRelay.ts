@@ -617,6 +617,14 @@ export class WaSctpRelay {
         return true
     }
 
+    /**
+     * Bytes the leg media would leave on now took but has not put on the wire yet; 0 with no leg
+     * open, on a raw UDP leg, and on `@roamhq/wrtc`, whose `bufferedAmount` never moves.
+     */
+    sendBacklog(): number {
+        return this.election.elect()?.channel?.bufferedAmount ?? 0
+    }
+
     private stalledWebRtcLegs(newestOnly: boolean): Connection[] {
         const legs: Connection[] = []
         for (const conn of this.connections.values()) {

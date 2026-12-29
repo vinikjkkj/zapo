@@ -134,6 +134,16 @@ test('non-addressed tags never match', () => {
     assert.equal(matchesIgnoreKey(irrelevant, { remoteJid: PN }, null), false)
 })
 
+test('a <status> stanza matches as a message', () => {
+    const node: BinaryNode = {
+        tag: 'status',
+        attrs: { id: 'S1', from: 'status@broadcast', type: 'media', participant: PN }
+    }
+    assert.equal(matchesIgnoreKey(node, { remoteJid: 'status@broadcast' }, null), true)
+    assert.equal(matchesIgnoreKey(node, { participant: PN, only: ['message'] }, null), true)
+    assert.equal(extractIgnoreKeyContext(node, null)?.kind, 'message')
+})
+
 test('call sender_lid serves as an additional from candidate', () => {
     const node = call({ from: LID, sender_lid: LID, id: 'C1' })
     assert.equal(matchesIgnoreKey(node, { remoteJid: LID }, null), true)

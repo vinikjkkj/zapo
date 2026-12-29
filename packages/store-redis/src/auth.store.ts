@@ -3,13 +3,7 @@ import { proto } from 'zapo-js/proto'
 import type { WaAuthStore } from 'zapo-js/store'
 
 import { BaseRedisStore } from './BaseRedisStore'
-import {
-    deleteKeysChunked,
-    scanKeys,
-    toBytesOrNull,
-    toRedisBuffer,
-    toStringOrNull
-} from './helpers'
+import { toBytesOrNull, toRedisBuffer, toStringOrNull, unlinkKeys } from './helpers'
 import type { WaRedisStorageOptions } from './types'
 
 const BINARY_FIELDS = [
@@ -24,6 +18,7 @@ const BINARY_FIELDS = [
     'signed_identity',
     'companion_enc_static',
     'server_static_key',
+    'server_static_pq_key',
     'routing_info'
 ] as const
 
@@ -83,6 +78,7 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
             companionEncStatic: bin.companion_enc_static ?? undefined,
             platform: toStringOrNull(data.platform) ?? undefined,
             serverStaticKey: bin.server_static_key ?? undefined,
+            serverStaticPqKey: bin.server_static_pq_key ?? undefined,
             serverHasPreKeys:
                 toStringOrNull(data.server_has_prekeys) !== null
                     ? data.server_has_prekeys === '1'
@@ -112,7 +108,11 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
             pushName: toStringOrNull(data.push_name) ?? undefined,
             yearClass:
                 toStringOrNull(data.year_class) !== null ? Number(data.year_class) : undefined,
-            memClass: toStringOrNull(data.mem_class) !== null ? Number(data.mem_class) : undefined
+            memClass: toStringOrNull(data.mem_class) !== null ? Number(data.mem_class) : undefined,
+            advAccountType:
+                toStringOrNull(data.adv_account_type) !== null
+                    ? Number(data.adv_account_type)
+                    : undefined
         }
     }
 
@@ -164,6 +164,9 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
         }
         if (credentials.memClass !== undefined) {
             fields.mem_class = String(credentials.memClass)
+        }
+        if (credentials.advAccountType !== undefined) {
+            fields.adv_account_type = String(credentials.advAccountType)
         }
 
         const pipeline = this.redis.pipeline()
@@ -217,6 +220,12 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
         if (credentials.serverStaticKey !== undefined) {
             pipeline.set(`${key}:server_static_key`, toRedisBuffer(credentials.serverStaticKey))
         }
+        if (credentials.serverStaticPqKey !== undefined) {
+            pipeline.set(
+                `${key}:server_static_pq_key`,
+                toRedisBuffer(credentials.serverStaticPqKey)
+            )
+        }
         if (credentials.routingInfo !== undefined) {
             pipeline.set(`${key}:routing_info`, toRedisBuffer(credentials.routingInfo))
         }
@@ -225,11 +234,12 @@ export class WaAuthRedisStore extends BaseRedisStore implements WaAuthStore {
     }
 
     public async clear(): Promise<void> {
-        const baseKey = this.k('auth', this.sessionId)
-        const subKeys = await scanKeys(this.redis, `${baseKey}:*`)
-        if (subKeys.length > 0) {
-            await deleteKeysChunked(this.redis, subKeys)
-        }
-        await this.redis.del(baseKey)
+        // The key set is closed (the hash plus BINARY_FIELDS), so no SCAN is needed.
+        const key = this.k('auth', this.sessionId)
+        await unlinkKeys(
+            this.redis,
+            [key, ...BINARY_FIELDS.map((field) => `${key}:${field}`)],
+            this.logger
+        )
     }
 }

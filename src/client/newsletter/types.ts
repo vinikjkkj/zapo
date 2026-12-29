@@ -1,3 +1,5 @@
+import type { WaUploadMediaSource } from '@client/media'
+import type { NewsletterMediaKind } from '@media/constants'
 import type { WaSendContextInfo } from '@message/context-info'
 import type { WaMessagePublishResult } from '@message/types'
 import type { WaMexOperationResponses } from '@mex'
@@ -227,4 +229,40 @@ export interface WaNewsletterReactionSenders {
 export interface WaNewsletterPollVoter {
     readonly id: string
     readonly time?: number
+}
+
+/** Input for `newsletter.uploadMedia`. */
+export interface WaNewsletterUploadMediaInput {
+    /**
+     * Media kind: selects the plaintext `/newsletter/newsletter-*` upload path.
+     * `gif` is a GIF-playback video, `ptt` a voice note, `ptv` a round video
+     * note, `thumbnail-link` a link-preview thumbnail.
+     */
+    readonly type: NewsletterMediaKind
+    /** Bytes, a file path, or a `Readable` stream. */
+    readonly media: WaUploadMediaSource
+    /** `Content-Type` for the upload and the mimetype for the message proto. */
+    readonly mimetype: string
+}
+
+/**
+ * Reusable descriptor returned by `newsletter.uploadMedia`.
+ * Spread `url`/`directPath`/`fileSha256`/`fileLength` onto the matching proto
+ * message and publish it with `newsletter.send`; pass `handle` as the
+ * `media_id` additional attribute when the stanza must reference the upload
+ * (for example a live-photo motion video).
+ */
+export interface WaNewsletterUploadMediaResult {
+    readonly url: string
+    readonly directPath: string
+    /** Server upload handle, when the upload response carried one. */
+    readonly handle?: string
+    readonly metadataUrl?: string
+    readonly thumbnailDirectPath?: string
+    readonly thumbnailSha256?: Uint8Array
+    /** SHA-256 of the plaintext file, exactly as uploaded. */
+    readonly fileSha256: Uint8Array
+    readonly fileLength: number
+    /** Client-generated upload id sent as the `media_id` query parameter. */
+    readonly mediaId: string
 }

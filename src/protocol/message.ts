@@ -40,6 +40,7 @@ export const WA_MESSAGE_TYPES = Object.freeze({
     ACK_TYPE_ERROR: 'error',
     ACK_CLASS_ERROR: 'error',
     ACK_CLASS_MESSAGE: 'message',
+    ACK_CLASS_STATUS: 'status',
     ACK_CLASS_CALL: 'call',
     RECEIPT_TYPE_DELIVERY: 'delivery',
     RECEIPT_TYPE_SENDER: 'sender',
@@ -105,6 +106,12 @@ export const WA_EDIT_ATTRS = Object.freeze({
     NEWSLETTER_EDIT: '3',
     SENDER_REVOKE: '7',
     ADMIN_REVOKE: '8'
+} as const)
+
+export const WA_SCHEDULED_MESSAGE = Object.freeze({
+    META_TYPE: 'scheduled_message',
+    REVEAL_KEY_BYTES: 32,
+    IV_BYTES: 12
 } as const)
 
 export const WA_POLL_META_TYPES = Object.freeze({

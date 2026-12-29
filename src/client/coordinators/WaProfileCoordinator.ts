@@ -7,8 +7,7 @@ import {
     isUsernameKey,
     normalizeUsername,
     splitUsernameHandle,
-    validateUsernameLocally,
-    WA_USERNAME_LIMITS
+    validateUsernameLocally
 } from '@protocol/username'
 import type { SignalLidSyncResult } from '@signal/api/SignalDeviceSyncApi'
 import {
@@ -213,7 +212,8 @@ export interface WaProfileCoordinator {
     /**
      * Sets the username recovery PIN. Returns `true` on success.
      *
-     * @throws when `pin` is not exactly 4 digits, before any round-trip.
+     * @throws when `pin` is not 4 digits or 6 uppercase letters and digits, before
+     * any round-trip.
      */
     readonly setUsernameKey: (pin: string) => Promise<boolean>
     /**
@@ -437,7 +437,7 @@ function assertValidUsername(username: string): void {
  */
 function assertValidUsernameKey(key: string | undefined): void {
     if (key !== undefined && !isUsernameKey(key)) {
-        throw new Error(`invalid username key: expected ${WA_USERNAME_LIMITS.KEY_LENGTH} digits`)
+        throw new Error('invalid username key: expected 4 digits or 6 uppercase letters and digits')
     }
 }
 

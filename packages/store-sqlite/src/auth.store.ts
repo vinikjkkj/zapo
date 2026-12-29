@@ -39,6 +39,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 companion_enc_static,
                 platform,
                 server_static_key,
+                server_static_pq_key,
                 server_has_prekeys,
                 routing_info,
                 last_success_ts,
@@ -49,7 +50,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 device_info,
                 push_name,
                 year_class,
-                mem_class
+                mem_class,
+                adv_account_type
             FROM auth_credentials
             WHERE session_id = ?`,
             [this.options.sessionId]
@@ -93,6 +95,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
             companionEncStatic: asOptionalBytes(row.companion_enc_static),
             platform: asOptionalString(row.platform),
             serverStaticKey: asOptionalBytes(row.server_static_key),
+            serverStaticPqKey: asOptionalBytes(row.server_static_pq_key),
             serverHasPreKeys: toBoolOrUndef(row.server_has_prekeys),
             routingInfo: asOptionalBytes(row.routing_info),
             lastSuccessTs: asOptionalNumber(row.last_success_ts),
@@ -105,7 +108,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                 : undefined,
             pushName: asOptionalString(row.push_name),
             yearClass: asOptionalNumber(row.year_class),
-            memClass: asOptionalNumber(row.mem_class)
+            memClass: asOptionalNumber(row.mem_class),
+            advAccountType: asOptionalNumber(row.adv_account_type)
         }
     }
 
@@ -131,6 +135,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     companion_enc_static,
                     platform,
                     server_static_key,
+                    server_static_pq_key,
                     server_has_prekeys,
                     routing_info,
                     last_success_ts,
@@ -141,9 +146,10 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     device_info,
                     push_name,
                     year_class,
-                    mem_class
+                    mem_class,
+                    adv_account_type
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     noise_pub_key=excluded.noise_pub_key,
@@ -163,6 +169,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     companion_enc_static=excluded.companion_enc_static,
                     platform=excluded.platform,
                     server_static_key=excluded.server_static_key,
+                    server_static_pq_key=excluded.server_static_pq_key,
                     server_has_prekeys=excluded.server_has_prekeys,
                     routing_info=excluded.routing_info,
                     last_success_ts=excluded.last_success_ts,
@@ -173,7 +180,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     device_info=excluded.device_info,
                     push_name=excluded.push_name,
                     year_class=excluded.year_class,
-                    mem_class=excluded.mem_class`,
+                    mem_class=excluded.mem_class,
+                    adv_account_type=excluded.adv_account_type`,
                 [
                     this.options.sessionId,
                     credentials.noiseKeyPair.pubKey,
@@ -195,6 +203,7 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     credentials.companionEncStatic ?? null,
                     credentials.platform ?? null,
                     credentials.serverStaticKey ?? null,
+                    credentials.serverStaticPqKey ?? null,
                     credentials.serverHasPreKeys === undefined
                         ? null
                         : credentials.serverHasPreKeys
@@ -209,7 +218,8 @@ export class WaAuthSqliteStore extends BaseSqliteStore implements WaAuthStore {
                     credentials.deviceInfo ? JSON.stringify(credentials.deviceInfo) : null,
                     credentials.pushName ?? null,
                     credentials.yearClass ?? null,
-                    credentials.memClass ?? null
+                    credentials.memClass ?? null,
+                    credentials.advAccountType ?? null
                 ]
             )
         })

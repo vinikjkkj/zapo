@@ -134,7 +134,8 @@ export class WaVoipCoordinator {
 
     /**
      * Accept a ringing incoming call. Throws if `callId` is unknown or not in
-     * an acceptable state.
+     * an acceptable state. Resolves without accepting if the call ends meanwhile,
+     * which `voip_call_state` reports.
      */
     async acceptCall(callId: string): Promise<void> {
         return this.manager.acceptCall(callId)
@@ -226,6 +227,17 @@ export class WaVoipCoordinator {
      */
     async setScreenShare(callId: string, sharing: boolean): Promise<void> {
         return this.manager.setScreenShare(callId, sharing)
+    }
+
+    /**
+     * Ask the peer for a video key frame, for a consumer that joins a flowing call or lost
+     * frames. `ssrc` is an `InboundVideoFrame.ssrc`: pass it in a group call, or every sender
+     * is asked for an IDR; without it every inbound stream still tracked is asked. Paced at
+     * 500 ms per stream. `false` means nothing went out: no such stream yet, remote media,
+     * paced, or a failed send. Throws on an unknown `callId`.
+     */
+    requestVideoKeyFrame(callId: string, ssrc?: number): boolean {
+        return this.manager.requestVideoKeyFrame(callId, ssrc)
     }
 
     /**

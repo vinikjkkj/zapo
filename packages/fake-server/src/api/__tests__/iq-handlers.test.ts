@@ -5,14 +5,19 @@ import type { ParsedClientPayload } from '../../protocol/auth/client-payload-val
 import { FAKE_DEFAULT_PRIVACY_SETTINGS } from '../../protocol/iq/privacy'
 import { type WaFakeIqContext, WaFakeIqRouter } from '../../protocol/iq/router'
 import type { BinaryNode } from '../../transport/codec'
+import type { FakePeer } from '../FakePeer'
 import { FakeWaServer } from '../FakeWaServer'
 import { type IqHandlerDeps, registerDefaultIqHandlers } from '../iq-handlers'
+import type { MutableFakeGroup } from '../ServerRegistries'
 
 const MOBILE_PRIMARY_IDENTITY = {
     username: '5511999999999',
     jid: '5511999999999@s.whatsapp.net'
 }
 const COMPANION_JID = '5511999999999:3@s.whatsapp.net'
+const GROUP_JID = '120363000000000001@g.us'
+const HOSTED_JID = '5511999999999:99@hosted'
+const HOSTED_LID_JID = '100000000000001:99@hosted.lid'
 
 const MOBILE_LOGIN: ParsedClientPayload = {
     kind: 'login',
@@ -77,7 +82,7 @@ function createRouterWithDefaults(overrides: Partial<IqHandlerDeps> = {}): WaFak
         notifyDirtyBitsClear: () => undefined,
         notifyPrivacySet: () => undefined,
         notifyBlocklistChange: () => undefined,
-        capturePreKeyBundle: () => undefined,
+        capturePreKeyBundle: () => false,
         countServerPreKeys: () => 0,
         consumeOutboundAppStatePatches: async () => undefined,
         appStateCollectionProviders: new Map(),
@@ -92,6 +97,96 @@ function createRouterWithDefaults(overrides: Partial<IqHandlerDeps> = {}): WaFak
     registerDefaultIqHandlers(router, deps)
     return router
 }
+
+function buildPreKeyUploadIq(): BinaryNode {
+    return {
+        tag: 'iq',
+        attrs: { id: 'upload-1', type: 'set', xmlns: 'encrypt', to: 's.whatsapp.net' },
+        content: [
+            { tag: 'identity', attrs: {}, content: new Uint8Array(32) },
+            { tag: 'registration', attrs: {}, content: Uint8Array.of(0, 0, 0, 1) },
+            {
+                tag: 'list',
+                attrs: {},
+                content: [
+                    {
+                        tag: 'key',
+                        attrs: {},
+                        content: [
+                            { tag: 'id', attrs: {}, content: Uint8Array.of(0, 0, 1) },
+                            { tag: 'value', attrs: {}, content: new Uint8Array(32) }
+                        ]
+                    }
+                ]
+            },
+            {
+                tag: 'skey',
+                attrs: {},
+                content: [
+                    { tag: 'id', attrs: {}, content: Uint8Array.of(0, 0, 1) },
+                    { tag: 'value', attrs: {}, content: new Uint8Array(32) },
+                    { tag: 'signature', attrs: {}, content: new Uint8Array(64) }
+                ]
+            }
+        ]
+    }
+}
+
+test('a prekey upload the rejection hook refuses is answered with its error and never captured', async () => {
+    const captured: unknown[] = []
+    const router = createRouterWithDefaults({
+        capturePreKeyBundle: (bundle) => {
+            captured.push(bundle)
+            return false
+        },
+        preKeyUploadRejection: () => ({ code: 503, text: 'service-unavailable' })
+    })
+
+    const response = await router.route(buildPreKeyUploadIq())
+
+    assert.ok(response)
+    assert.equal(response.attrs.type, 'error')
+    assert.equal(response.attrs.id, 'upload-1')
+    const error = (response.content as BinaryNode[])[0]
+    assert.equal(error.tag, 'error')
+    assert.deepEqual(error.attrs, { code: '503', text: 'service-unavailable' })
+    assert.equal(captured.length, 0)
+})
+
+test('a prekey upload the rejection hook lets through is captured and answered with a result', async () => {
+    const captured: unknown[] = []
+    const router = createRouterWithDefaults({
+        capturePreKeyBundle: (bundle) => {
+            captured.push(bundle)
+            return false
+        },
+        preKeyUploadRejection: () => null
+    })
+
+    const response = await router.route(buildPreKeyUploadIq())
+
+    assert.equal(response?.attrs.type, 'result')
+    assert.equal(captured.length, 1)
+})
+
+test('a prekey upload that replaces the identity marks the connection as rotated', async () => {
+    let rotations = 0
+    const router = createRouterWithDefaults({ capturePreKeyBundle: () => true })
+    const context: WaFakeIqContext = {
+        connection: {
+            sendStanza: () => Promise.resolve(),
+            clientPayload: MOBILE_LOGIN,
+            markIdentityRotated: () => {
+                rotations += 1
+            }
+        }
+    }
+
+    const response = await router.route(buildPreKeyUploadIq(), context)
+
+    assert.equal(response?.attrs.type, 'result')
+    assert.equal(rotations, 1)
+})
 
 test('passive set iq is answered with a plain result from s.whatsapp.net', async () => {
     const router = createRouterWithDefaults()
@@ -279,6 +374,76 @@ test('revoke-all from a primary spares the hosted set when asked to', async () =
         contextFor(MOBILE_LOGIN)
     )
     assert.deepEqual(revoked, [null], 'without the flag every companion goes')
+})
+
+test('the primary gets the removal coex token on one answer only', async () => {
+    let token: string | null = 'removal-token'
+    const router = createRouterWithDefaults({
+        mobilePrimary: MOBILE_PRIMARY_IDENTITY,
+        takeRemovalCoexToken: () => {
+            const taken = token
+            token = null
+            return taken
+        }
+    })
+    const removal = () =>
+        router.route(
+            buildRemoveIq({ all: 'true', reason: 'user_initiated' }),
+            contextFor(MOBILE_LOGIN)
+        )
+
+    const first = await removal()
+    const second = await removal()
+
+    assert.deepEqual(first?.content, [{ tag: 'coex_token', attrs: {}, content: 'removal-token' }])
+    assert.equal(second?.content, undefined)
+})
+
+function buildGroupChangeIq(
+    action: 'add' | 'remove',
+    participantJids: readonly string[]
+): BinaryNode {
+    return {
+        tag: 'iq',
+        attrs: { id: 'group-1', type: 'set', xmlns: 'w:g2', to: GROUP_JID },
+        content: [
+            {
+                tag: action,
+                attrs: {},
+                content: participantJids.map((jid) => ({ tag: 'participant', attrs: { jid } }))
+            }
+        ]
+    }
+}
+
+test('a group member added by an alias of its jid is removed by that alias too', async () => {
+    const peer = { jid: HOSTED_LID_JID, aliases: [HOSTED_JID] } as unknown as FakePeer
+    const groupRegistry = new Map<string, MutableFakeGroup>([
+        [
+            GROUP_JID,
+            {
+                groupJid: GROUP_JID,
+                subject: 'group',
+                description: undefined,
+                creator: HOSTED_LID_JID,
+                creationSeconds: 1,
+                participants: []
+            }
+        ]
+    ])
+    const router = createRouterWithDefaults({
+        peerRegistry: new Map([
+            [HOSTED_LID_JID, peer],
+            [HOSTED_JID, peer]
+        ]),
+        groupRegistry
+    })
+
+    await router.route(buildGroupChangeIq('add', [HOSTED_JID]))
+    assert.deepEqual(groupRegistry.get(GROUP_JID)?.participants, [peer])
+
+    await router.route(buildGroupChangeIq('remove', [HOSTED_JID]))
+    assert.deepEqual(groupRegistry.get(GROUP_JID)?.participants, [])
 })
 
 const FOREIGN_MOBILE_LOGIN: ParsedClientPayload = {

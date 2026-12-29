@@ -1,5 +1,24 @@
 # @zapo-js/store-mysql
 
+## 1.4.0
+
+### Minor Changes
+
+- 3df8835: Persist the ADV account type of a mobile-primary session (`advAccountType` on the credentials).
+
+    The SQL providers add a nullable `adv_account_type` column to `auth_credentials` in a new migration; redis and mongo store it as a new field. Sessions saved before the field existed load it as unset, which reads as `E2EE`.
+
+### Patch Changes
+
+- 3df8835: Serialize the migrations with a server-side lock (`GET_LOCK`), so two processes starting together no longer both run the same `ALTER TABLE` and fail with a duplicate column error.
+
+## 1.3.0
+
+### Minor Changes
+
+- e81eede: Persist post-quantum (ML-KEM-1024) pre-keys: a Kyber pre-key table plus a next-id counter and a migrated flag next to the classic prekey state. The SQL stores add a migration for it. The new pre-key methods are optional in the `zapo-js` contract, so a custom store without them keeps the client on classic Signal. The `zapo-js` peer range moves to `^1.13.0`, the first core release with these store types.
+- 6c90fc8: Persist the server's static ML-KEM-512 key (`serverStaticPqKey`) next to `serverStaticKey` in the auth credentials, so a session using post-quantum Noise can resume its handshake. The SQL stores add a nullable `server_static_pq_key` column through a migration, Redis keeps it in a new binary sub-key and Mongo in a new document field. The field is optional, so credentials saved before this change still load.
+
 ## 1.2.0
 
 ### Minor Changes

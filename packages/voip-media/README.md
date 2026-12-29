@@ -182,13 +182,15 @@ await audio.setOutput(headsetId)
 
 The plane carries H.264 access units; the browser's WebCodecs makes and shows them.
 `WaWebCallVideoSender` encodes a video track and hands each access unit to the plane, and
-`WaWebCallVideoReceiver` decodes the peer's frames as the plane reassembles them.
+`WaWebCallVideoReceiver` decodes the peer's frames as the plane reassembles them, and hands each
+one over with the last rotation its stream carried, or `null` until one arrives
+(`InboundVideoFrame.rotation`).
 
 ```ts
 import { WaWebCallVideoReceiver, WaWebCallVideoSender } from '@zapo-js/voip-media/web'
 
 const video = new WaWebCallVideoReceiver({
-    onFrame: (frame, ssrc) => {
+    onFrame: (frame, ssrc, rotation) => {
         context2d.drawImage(frame, 0, 0)
         frame.close()
     }
@@ -216,6 +218,11 @@ The stream then opens on a key frame - deltas before the first one are refused t
 could decode them - and while the plane refuses, the sender offers a key frame every half second, so
 the stream opens soon after it may.
 
+While the relay link holds more than 15000 bytes unsent the sender skips frames before encoding them,
+so on a congested link the frame rate drops and the audio does not queue behind the video. A host with
+its own encoder does the same with `plane.sendBacklog()`: a frame dropped after encoding breaks the
+stream until the next key frame. `@roamhq/wrtc` does not report the backlog, so it reads 0 there.
+
 It encodes Constrained Baseline at up to 1280x720 and 15 fps, scaling a larger source down, with a
 key frame at least every two seconds - the plane does not act on the peer's key-frame requests, so
 that interval is what bounds how long a lost picture takes to come back. It reads the track through
@@ -224,6 +231,13 @@ timer that a background tab throttles. Tracks stay the caller's to stop.
 
 The receiver keeps one decoder per stream, configured from each key frame's own parameter set, and
 starts a stream, or restarts it after a failure or a backlog, at its next key frame.
+
+A consumer that joins a flowing stream, or lost frames after its first key frame, asks the peer for
+one with `plane.requestVideoKeyFrame(ssrc?)`: a PLI and a FIR on the stream `ssrc`
+(`InboundVideoFrame.ssrc`), or on every stream the plane still tracks, a bounded set that drops
+the oldest. In a group call pass the ssrc, or every
+sender is asked for an IDR. A stream takes one request per 500 ms, shared with the plane's own
+requests for a stream that has no key frame yet, and the call returns whether a request left.
 
 ## What the host provides
 

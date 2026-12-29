@@ -1,5 +1,5 @@
 import { sha256, toRawPubKey } from '@crypto'
-import type { Proto } from '@proto'
+import { proto, type Proto } from '@proto'
 import { parseSignalAddressFromJid } from '@protocol/jid'
 import type { SignalAddress } from '@signal/types'
 import type { WaIdentityStore } from '@store/contracts/identity.store'
@@ -35,14 +35,16 @@ export async function resolveIcdcMeta(
     identityStore: WaIdentityStore,
     updatedAtMs: number | undefined,
     localIdentity?: { readonly address: SignalAddress; readonly pubKey: Uint8Array },
-    hashLength?: number
+    hashLength?: number,
+    /** Maps a device JID to the address its identity is stored under; defaults to its own. */
+    toSessionAddress: (jid: string) => SignalAddress = parseSignalAddressFromJid
 ): Promise<IcdcMeta | null> {
     if (deviceJids.length === 0) {
         return null
     }
     const addresses: SignalAddress[] = new Array(deviceJids.length)
     for (let i = 0; i < deviceJids.length; i += 1) {
-        addresses[i] = parseSignalAddressFromJid(deviceJids[i])
+        addresses[i] = toSessionAddress(deviceJids[i])
     }
     const remoteKeys = await identityStore.getRemoteIdentities(addresses)
     const keys: Uint8Array[] = []
@@ -69,15 +71,24 @@ export async function resolveIcdcMeta(
     return { keyHash, timestamp }
 }
 
+/**
+ * Adds the device-list metadata (key hashes and timestamps) to the message
+ * context. `senderIsHosted` also stamps the sender's account type as `HOSTED`;
+ * an `E2EE` sender leaves the field unset, as it always has.
+ */
 export function injectDeviceListMetadata(
     message: Proto.IMessage,
     senderIcdc: IcdcMeta | null,
-    recipientIcdc: IcdcMeta | null
+    recipientIcdc: IcdcMeta | null,
+    senderIsHosted = false
 ): Proto.IMessage {
     if (!senderIcdc && !recipientIcdc) {
         return message
     }
     const deviceListMetadata: Proto.IDeviceListMetadata = {}
+    if (senderIsHosted) {
+        deviceListMetadata.senderAccountType = proto.ADVEncryptionType.HOSTED
+    }
     if (senderIcdc) {
         deviceListMetadata.senderKeyHash = senderIcdc.keyHash
         if (senderIcdc.timestamp !== undefined) {

@@ -22,6 +22,7 @@ import {
     WA_USE_CASE_SECRET_MODIFICATION_TYPES
 } from '@message/crypto/use-case-secret'
 import {
+    isLiveLocationMessage,
     isSendAddonCryptoMessage,
     isSendEventMessage,
     isSendEventResponseMessage,
@@ -60,7 +61,7 @@ import {
     isNegativeAckNode,
     isRetryableNegativeAck
 } from '@message/primitives/ack'
-import { proto } from '@proto'
+import { proto, type Proto } from '@proto'
 import type { BinaryNode } from '@transport/types'
 
 test('ack helpers classify receipt and retryability correctly', () => {
@@ -818,6 +819,52 @@ test('injectDeviceListMetadata sets sender and recipient fields', () => {
 
     const unchanged = injectDeviceListMetadata(msg, null, null)
     assert.equal(unchanged, msg)
+})
+
+test('injectDeviceListMetadata stamps the HOSTED sender account type only on request', () => {
+    const msg = { conversation: 'hi' }
+    const sender = { keyHash: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), timestamp: 1000 }
+    const recipient = { keyHash: new Uint8Array([9, 10, 11, 12, 13, 14, 15, 16]), timestamp: 2000 }
+
+    const hosted = injectDeviceListMetadata(msg, sender, recipient, true)
+    assert.equal(
+        hosted.messageContextInfo?.deviceListMetadata?.senderAccountType,
+        proto.ADVEncryptionType.HOSTED
+    )
+    assert.equal(hosted.messageContextInfo?.deviceListMetadata?.receiverAccountType, undefined)
+    assert.deepEqual(hosted.messageContextInfo?.deviceListMetadata?.senderKeyHash, sender.keyHash)
+    assert.equal(hosted.messageContextInfo?.deviceListMetadataVersion, 2)
+
+    const decoded = proto.Message.decode(proto.Message.encode(hosted).finish())
+    assert.equal(
+        decoded.messageContextInfo?.deviceListMetadata?.senderAccountType,
+        proto.ADVEncryptionType.HOSTED
+    )
+
+    const e2ee = injectDeviceListMetadata(msg, sender, recipient)
+    assert.equal(e2ee.messageContextInfo?.deviceListMetadata?.senderAccountType, undefined)
+    const explicitE2ee = injectDeviceListMetadata(msg, sender, recipient, false)
+    assert.equal(explicitE2ee.messageContextInfo?.deviceListMetadata?.senderAccountType, undefined)
+
+    assert.equal(
+        injectDeviceListMetadata(msg, null, null, true),
+        msg,
+        'no device-list metadata means nothing to stamp'
+    )
+})
+
+test('isLiveLocationMessage sees a live location share through its wrappers only', () => {
+    const live: Proto.IMessage = {
+        liveLocationMessage: { degreesLatitude: 1, degreesLongitude: 2 }
+    }
+    assert.equal(isLiveLocationMessage(live), true)
+    assert.equal(isLiveLocationMessage({ ephemeralMessage: { message: live } }), true)
+    assert.equal(isLiveLocationMessage({ viewOnceMessage: { message: live } }), true)
+    assert.equal(
+        isLiveLocationMessage({ locationMessage: { degreesLatitude: 1, degreesLongitude: 2 } }),
+        false
+    )
+    assert.equal(isLiveLocationMessage({ conversation: 'hi' }), false)
 })
 
 const NEWSLETTER_LOGGER = createNoopLogger()

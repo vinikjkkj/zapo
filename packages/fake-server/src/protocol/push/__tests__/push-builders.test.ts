@@ -8,6 +8,7 @@ import { buildIncomingErrorStanza } from '../error-stanza'
 import { buildGroupNotification, buildNotification } from '../notification'
 import { buildIncomingPresence } from '../presence'
 import { buildReceipt } from '../receipt'
+import { buildStatus } from '../status'
 
 function firstChild(node: BinaryNode): BinaryNode {
     if (!Array.isArray(node.content) || node.content.length === 0) {
@@ -133,6 +134,28 @@ test('buildReceipt skips type when explicit delivery is passed', () => {
         type: 'delivery'
     })
     assert.equal(node.attrs.type, undefined)
+})
+
+test('buildStatus builds a top-level <status/> with the message attrs and enc children', () => {
+    const node = buildStatus({
+        id: 'status-1',
+        from: 'status@broadcast',
+        type: 'media',
+        t: 1_700_000_000,
+        participant: '5511999999999:7@s.whatsapp.net',
+        enc: [{ type: 'pkmsg', ciphertext: new Uint8Array([1, 2]) }]
+    })
+    assert.deepEqual(node, {
+        tag: 'status',
+        attrs: {
+            id: 'status-1',
+            from: 'status@broadcast',
+            t: '1700000000',
+            type: 'media',
+            participant: '5511999999999:7@s.whatsapp.net'
+        },
+        content: [{ tag: 'enc', attrs: { v: '2', type: 'pkmsg' }, content: new Uint8Array([1, 2]) }]
+    })
 })
 
 test('buildNotification defaults from to s.whatsapp.net', () => {

@@ -10,6 +10,7 @@ import { buildIncomingErrorStanza } from '../protocol/push/error-stanza'
 import { buildGroupNotification, buildNotification } from '../protocol/push/notification'
 import { buildIncomingPresence } from '../protocol/push/presence'
 import { buildReceipt } from '../protocol/push/receipt'
+import { buildStatus } from '../protocol/push/status'
 
 import { createZapoClient } from './helpers/zapo-client'
 
@@ -102,6 +103,45 @@ test('server pushes free-standing <error/> and lib emits stanza_error', async ()
         await client.connect()
         const [event] = await errorPromise
         assert.ok(event)
+    } finally {
+        await client.disconnect().catch(() => undefined)
+        await server.stop()
+    }
+})
+
+test('server pushes a newsletter <status/> and lib acks it without participant', async () => {
+    const server = await FakeWaServer.start()
+    const newsletter = '120363000000000000@newsletter'
+
+    server.scenario((s) => {
+        s.afterAuth(async (pipeline) => {
+            await pipeline.sendStanza(
+                buildStatus({
+                    id: 'status-1',
+                    from: newsletter,
+                    type: 'text',
+                    t: 1_700_000_000,
+                    participant: '5511999999999@s.whatsapp.net',
+                    enc: []
+                })
+            )
+        })
+    })
+
+    const { client } = createZapoClient(server, { sessionId: 'push-status' })
+    const ackPromise = server.expectStanza({ tag: 'ack', to: newsletter }, { timeoutMs: 5_000 })
+    const unhandledPromise = waitForEvent(client, 'debug_unhandled_stanza')
+
+    try {
+        const [ack, [event]] = await Promise.all([ackPromise, unhandledPromise, client.connect()])
+        assert.deepEqual(ack.attrs, {
+            class: 'status',
+            to: newsletter,
+            id: 'status-1',
+            type: 'text'
+        })
+        assert.equal(event.stanzaId, 'status-1')
+        assert.equal(event.reason, 'unhandled.status')
     } finally {
         await client.disconnect().catch(() => undefined)
         await server.stop()
