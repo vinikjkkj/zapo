@@ -21,6 +21,7 @@ function mocks() {
         handleCallOffer: async () => void dispatched.push('offer'),
         handleCallPreaccept: async () => void dispatched.push('preaccept'),
         handleCallAccept: async () => void dispatched.push('accept'),
+        handleCallReject: async () => void dispatched.push('reject'),
         handleCallTransport: async () => void dispatched.push('transport'),
         handleCallTerminate: async () => void dispatched.push('terminate'),
         handleCallRelaylatency: async () => void dispatched.push('relaylatency'),
@@ -62,6 +63,7 @@ test('routeCallStanza routes each call tag to its handler', async () => {
     for (const tag of [
         'preaccept',
         'accept',
+        'reject',
         'transport',
         'terminate',
         'relaylatency',
