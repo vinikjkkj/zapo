@@ -132,6 +132,8 @@ export class WaCoexGraphCoordinator {
         })
         deps.registerIncomingHandler({
             tag: WA_NODE_TAGS.INFO_BULLETIN,
+            // Ahead of the catalog handler, which consumes unsolicited nonces.
+            prepend: true,
             handler: (node) => Promise.resolve(this.handleNonceBulletin(node))
         })
     }

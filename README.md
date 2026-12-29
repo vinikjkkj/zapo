@@ -156,7 +156,7 @@ Read replies with `parseNativeFlowResponse`, `parseNativeFormResponse`, and
 ```ts
 import { parseNativeFormResponse } from 'zapo-js'
 
-const form = parseNativeFormResponse(event.message)
+const form = event.message && parseNativeFormResponse(event.message)
 if (form) console.log(form.flowId, Object.keys(form.answers))
 ```
 

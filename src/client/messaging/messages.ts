@@ -5,6 +5,7 @@ import {
     assertMediaUploadStatus,
     buildMediaUploadUrl,
     cleanupTempFile,
+    closeStream,
     getScopedMediaLogger,
     hasMediaProcessingTasks,
     isReadableStream,
@@ -760,7 +761,7 @@ async function buildMediaMessage(
         }
     } finally {
         if (resolved.ownsUploadStream && isReadableStream(resolved.uploadMedia))
-            resolved.uploadMedia.destroy()
+            await closeStream(resolved.uploadMedia)
         if (resolved.tempFilePath) {
             await cleanupTempFile(resolved.tempFilePath)
         }

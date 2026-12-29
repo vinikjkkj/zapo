@@ -219,3 +219,24 @@ test('catalog proxy picks the first http.Agent and never drops an incompatible p
     assert.equal(resolveCatalogProxy({ mediaDownload: dispatcher }), dispatcher)
     assert.equal(resolveCatalogProxy({ catalog: dispatcher, ws: agent }), dispatcher)
 })
+
+test('catalog HTTP keeps the error status when the body breaks mid-stream', async () => {
+    for (const [status, remoteCode] of [
+        [503, 503],
+        [200, null]
+    ] as const) {
+        const send: WaCatalogHttpRequest = async () =>
+            Object.assign(
+                new Readable({
+                    read() {
+                        this.destroy(new Error('socket closed'))
+                    }
+                }),
+                { statusCode: status }
+            )
+        await assert.rejects(queryCatalogGraphql(send, query), {
+            code: 'CATALOG_QUERY_FAILED',
+            remoteCode
+        })
+    }
+})

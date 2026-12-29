@@ -171,7 +171,11 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
                     return token
                 },
                 (error: unknown) => {
-                    if (error instanceof WaCatalogError && AUTH_COOLDOWN_CODES.has(error.code))
+                    if (
+                        !signal.aborted &&
+                        error instanceof WaCatalogError &&
+                        AUTH_COOLDOWN_CODES.has(error.code)
+                    )
                         cooldown = { until: Date.now() + WA_CATALOG.AUTH_COOLDOWN_MS, error }
                     throw error
                 }

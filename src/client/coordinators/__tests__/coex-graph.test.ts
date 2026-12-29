@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { WaMetaGraphError, type WaMetaGraphRequest } from '@client/coex/graph-client'
+import { createBusinessCatalogCoordinator } from '@client/coordinators/WaBusinessCatalogCoordinator'
 import {
     WaCoexGraphCoordinator,
     type WaCoexGraphCoordinatorDeps,
@@ -897,4 +898,30 @@ test('wired into the incoming coordinator, an unsolicited nonce notification kee
     assert.equal(sent[0].attrs.class, 'notification')
     await incoming.handleIncomingNode(nonceBulletin('NONCE-1'))
     assert.equal(unhandled.length, 2)
+})
+
+test('a waiting handshake gets the recovery_nonce bulletin before the catalog handler', async () => {
+    const { incoming, sent } = createWiredIncoming()
+    const catalog = createBusinessCatalogCoordinator({
+        logger: createNoopLogger(),
+        queryWithContext: async () => RESULT,
+        sendNode: async () => undefined,
+        catalogRequest: () => Promise.reject(new Error('unused')),
+        isOwnJid: () => true,
+        isConnected: () => true
+    })
+    incoming.registerIncomingHandler({
+        tag: 'ib',
+        prepend: true,
+        handler: catalog.handleCatalogNotification
+    })
+    const coordinator = createWiredCoordinator(
+        incoming,
+        async (node) => void sent.push(node),
+        () =>
+            deliverLater(() =>
+                incoming.handleIncomingNode(nonceBulletin('REC-NONCE')).then(() => true)
+            )
+    )
+    assert.equal((await coordinator.getSmbSession()).accessToken, 'token-wired')
 })

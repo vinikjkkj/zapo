@@ -89,6 +89,7 @@ export async function queryCatalogGraphql(
 ): Promise<Record<string, unknown>> {
     const controller = new AbortController()
     let response: WaCatalogHttpResponse | undefined
+    let failedStatus: number | null = null
     const abort = (error: WaCatalogError): void => {
         controller.abort(error)
         response?.destroy()
@@ -119,6 +120,7 @@ export async function queryCatalogGraphql(
         if (controller.signal.aborted) throw controller.signal.reason
         const status = response.statusCode ?? 500
         const ok = status >= 200 && status < 300
+        if (!ok) failedStatus = status
         const bytes = await readAllBytes(response, { maxBytes: WA_CATALOG.MAX_RESPONSE_BYTES })
         if (controller.signal.aborted) throw controller.signal.reason
         let payload: Record<string, unknown>
@@ -147,7 +149,7 @@ export async function queryCatalogGraphql(
     } catch (error) {
         if (controller.signal.aborted) throw controller.signal.reason
         if (error instanceof WaCatalogError) throw error
-        throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog transport failed')
+        throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog transport failed', failedStatus)
     } finally {
         clearTimeout(timer)
         query.signal.removeEventListener('abort', onDisconnect)

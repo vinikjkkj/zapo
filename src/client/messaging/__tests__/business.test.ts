@@ -286,3 +286,24 @@ test('pre-upload validation leaves caller-owned streams usable', async () => {
     for await (const chunk of stream) chunks.push(chunk)
     assert.deepEqual(chunks, [new Uint8Array([1, 2, 3])])
 })
+
+test('a failed MIME detection never leaks an ENOENT from the spooled upload stream', async () => {
+    const options: WaMediaMessageOptions = {
+        ...OPTIONS,
+        media: {
+            processor: {
+                detectMimetype: () => Promise.reject(new Error('detect failed'))
+            }
+        }
+    }
+    for (let index = 0; index < 40; index += 1) {
+        await assert.rejects(
+            buildMediaMessageContent(options, {
+                type: 'image',
+                media: Readable.from([new Uint8Array([1])])
+            }),
+            /detect failed/
+        )
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+})

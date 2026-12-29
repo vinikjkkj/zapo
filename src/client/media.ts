@@ -145,6 +145,16 @@ async function streamToTempFile(source: Readable): Promise<string> {
     return filePath
 }
 
+/** Destroys a stream and waits for its close, so a pending open cannot hit a deleted file. */
+export async function closeStream(stream: Readable): Promise<void> {
+    if (stream.closed) return
+    await new Promise<void>((resolve) => {
+        stream.on('error', () => undefined)
+        stream.once('close', resolve)
+        stream.destroy()
+    })
+}
+
 export async function cleanupTempFile(filePath: string): Promise<void> {
     await unlink(filePath).catch(() => undefined)
 }
