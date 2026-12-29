@@ -371,6 +371,10 @@ export class WaCoexGraphCoordinator {
             resolve: (nonce) => {
                 settled = true
                 clearTimeout(timer)
+                // Later nonces belong to another flow, such as the catalog.
+                if (this.nonceWaiter === waiter) {
+                    this.nonceWaiter = null
+                }
                 resolvePromise(nonce)
             },
             arm: () => {

@@ -925,3 +925,20 @@ test('a waiting handshake gets the recovery_nonce bulletin before the catalog ha
     )
     assert.equal((await coordinator.getSmbSession()).accessToken, 'token-wired')
 })
+
+test('a handshake that already has its nonce lets later nonces through', async () => {
+    const consumed: boolean[] = []
+    const harness = createHarness({
+        script: async ({ context }) => {
+            if (context === 'coex.smb-nonce-request') {
+                consumed.push(await harness.deliverBulletin(nonceBulletin('FIRST')))
+                return RESULT
+            }
+            consumed.push(await harness.deliverBulletin(nonceBulletin('SECOND')))
+            consumed.push(await harness.deliverNotification(nonceNotification('THIRD')))
+            return sessionResult('token-first')
+        }
+    })
+    assert.equal((await harness.coordinator.getSmbSession()).accessToken, 'token-first')
+    assert.deepEqual(consumed, [true, false, false])
+})
