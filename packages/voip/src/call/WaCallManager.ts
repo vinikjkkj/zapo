@@ -179,6 +179,7 @@ export class WaCallManager extends EventEmitter {
             )
             this.throwIfDestroyed()
 
+            session.offerStanzaId = offerStanza.attrs.id
             await this.deps.lowLevelCoordinator.sendNode(offerStanza)
             if (this.destroyed) await this.withdrawOffer(session)
             this.throwIfDestroyed()
@@ -609,7 +610,7 @@ export class WaCallManager extends EventEmitter {
 
     /** An ack refusing our offer ends the call, which frees its slot. */
     async handleCallAck(node: BinaryNode): Promise<void> {
-        const session = this.resolveSessionForOfferAck(node)
+        const session = this.resolveSessionFromAck(node)
         if (!session) return
         await session.handleCallAck(node)
         if (session.info.isEnded) {
@@ -1022,27 +1023,20 @@ export class WaCallManager extends EventEmitter {
         return session
     }
 
-    private resolveSessionForOfferAck(node: BinaryNode): WaCallMediaSession | null {
-        const callId = node.attrs?.['call-id'] || callIdOfCallServerJid(node.attrs?.from)
-        if (callId) {
-            const session = this.calls.get(callId)
-            if (session) return session
-        }
+    /**
+     * The call an `<ack class='call'>` answers: the one at the call address it came from, else the
+     * one whose offer went out under the stanza id it echoes. It carries no `call-id` of its own.
+     */
+    private resolveSessionFromAck(node: BinaryNode): WaCallMediaSession | null {
+        const { id: stanzaId, from, type } = node.attrs
+        const callId = callIdOfCallServerJid(from)
+        if (callId) return this.calls.get(callId) ?? null
 
-        const active: WaCallMediaSession[] = []
         for (const session of this.calls.values()) {
-            if (!session.info.isEnded && session.info.stateData.connectedAt === undefined) {
-                active.push(session)
-            }
+            if (session.offerStanzaId === stanzaId) return session
         }
 
-        // Some offer acks come without a call-id: one call still connecting is the one it names.
-        if (active.length === 1) return active[0]
-
-        this.logger.debug('offer ack could not be routed', {
-            callId: callId ?? null,
-            candidateCount: active.length
-        })
+        this.logger.trace('call ack matches no call, ignored', { stanzaId, type })
         return null
     }
 

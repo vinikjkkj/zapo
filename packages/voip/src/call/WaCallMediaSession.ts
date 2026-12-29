@@ -145,6 +145,8 @@ export interface WaCallMediaSessionOptions {
  */
 export class WaCallMediaSession {
     readonly info: CallInfo
+    /** Stanza id our 1:1 offer went out under, which its ack echoes. */
+    offerStanzaId: string | null = null
 
     private readonly deps: WaVoipDeps
     private readonly logger: Logger
@@ -772,7 +774,7 @@ export class WaCallMediaSession {
             await this.relays.adoptReissued(node, null)
             return
         }
-        if (ackType !== 'offer') return
+        if (ackType !== 'offer' || this.isOver) return
 
         const error = node.attrs?.error
         if (error) {

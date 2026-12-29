@@ -37,7 +37,7 @@ test('the caller keys the peer streams on the device that accepted, not on the f
     const answered = '2222222222:88@lid'
     const companion = '2222222222:87@lid'
     for (const isVideo of [false, true]) {
-        const { deps, stores } = createMockDeps()
+        const { deps, stores, sent } = createMockDeps()
         const manager = new WaCallManager({
             deps,
             stores,
@@ -46,7 +46,12 @@ test('the caller keys the peer streams on the device that accepted, not on the f
         })
         const callId = await manager.startCall({ peerJid: '2222222222@lid', isVideo })
         await manager.handleCallAck(
-            buildOfferAckNode(callId, ['2222222222:0@lid', companion, answered, '1111111111:3@lid'])
+            buildOfferAckNode(sent[0], [
+                '2222222222:0@lid',
+                companion,
+                answered,
+                '1111111111:3@lid'
+            ])
         )
 
         await routeCallStanza(manager, deps, buildAcceptNode(callId, answered, '1111111111@lid'))
@@ -78,11 +83,11 @@ test('the caller keys the peer streams on the device that accepted, not on the f
 
 test('the caller takes the answering device and its pid from the accept participant', async () => {
     const answered = '2222222222:88@lid'
-    const { deps, stores } = createMockDeps()
+    const { deps, stores, sent } = createMockDeps()
     const manager = new WaCallManager({ deps, stores, maxConcurrentCalls: 1, mediaMode: 'remote' })
     const callId = await manager.startCall({ peerJid: '2222222222@lid', isVideo: true })
     await manager.handleCallAck(
-        buildOfferAckNode(callId, ['2222222222:0@lid', '2222222222:87@lid', answered])
+        buildOfferAckNode(sent[0], ['2222222222:0@lid', '2222222222:87@lid', answered])
     )
 
     await routeCallStanza(
@@ -102,7 +107,7 @@ test('the caller takes the answering device and its pid from the accept particip
 test('an accept participant outside the called user is ignored, pid and all, for the sender', async () => {
     const answered = '2222222222:88@lid'
     for (const participant of ['3333333333:5@lid', '5511999990000:88@s.whatsapp.net']) {
-        const { deps, stores } = createMockDeps()
+        const { deps, stores, sent } = createMockDeps()
         const manager = new WaCallManager({
             deps,
             stores,
@@ -111,7 +116,7 @@ test('an accept participant outside the called user is ignored, pid and all, for
         })
         const callId = await manager.startCall({ peerJid: '2222222222@lid', isVideo: true })
         await manager.handleCallAck(
-            buildOfferAckNode(callId, ['2222222222:0@lid', '2222222222:87@lid', answered])
+            buildOfferAckNode(sent[0], ['2222222222:0@lid', '2222222222:87@lid', answered])
         )
 
         await routeCallStanza(
@@ -138,7 +143,7 @@ test('an accept from the primary keys on it and sends accepted_elsewhere only to
     const manager = new WaCallManager({ deps, stores, maxConcurrentCalls: 1, mediaMode: 'remote' })
     const callId = await manager.startCall({ peerJid: '2222222222@lid', isVideo: true })
     await manager.handleCallAck(
-        buildOfferAckNode(callId, [primary, ...companions, '1111111111:3@lid'])
+        buildOfferAckNode(sent[0], [primary, ...companions, '1111111111:3@lid'])
     )
     const before = sent.length
 
@@ -160,7 +165,7 @@ test('an accept from the primary keys on it and sends accepted_elsewhere only to
 test('before any accept the caller subscribes every device of the peer, not one picked from the list', async () => {
     const devices = ['2222222222:0@lid', '2222222222:87@lid', '2222222222:88@lid']
     for (const isVideo of [false, true]) {
-        const { deps, stores } = createMockDeps()
+        const { deps, stores, sent } = createMockDeps()
         const manager = new WaCallManager({
             deps,
             stores,
@@ -169,7 +174,7 @@ test('before any accept the caller subscribes every device of the peer, not one 
         })
         const callId = await manager.startCall({ peerJid: '2222222222@lid', isVideo })
 
-        await manager.handleCallAck(buildOfferAckNode(callId, [...devices, '1111111111:3@lid']))
+        await manager.handleCallAck(buildOfferAckNode(sent[0], [...devices, '1111111111:3@lid']))
 
         const label = isVideo ? 'video' : 'audio'
         const ssrcs = planOf(manager, callId).ssrcs
