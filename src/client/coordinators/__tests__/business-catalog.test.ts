@@ -4,12 +4,13 @@ import test from 'node:test'
 
 import { WaCatalogError } from '@client/catalog'
 import type { WaCatalogHttpRequest } from '@client/catalog-query'
-import { createBusinessCatalogCoordinator } from '@client/coordinators/WaBusinessCatalogCoordinator'
+import { createBusinessCoordinator } from '@client/coordinators/WaBusinessCoordinator'
 import {
     WaSmbSessionCoordinator,
     type WaSmbSessionCoordinatorDeps
 } from '@client/coordinators/WaSmbSessionCoordinator'
 import { createNoopLogger } from '@infra/log/types'
+import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { WA_MEX_PERSIST_IDS } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
 import type { BinaryNode } from '@transport/types'
@@ -117,11 +118,16 @@ function setup(
             ])
         }
     })
-    const coordinator = createBusinessCatalogCoordinator({
+    const coordinator = createBusinessCoordinator({
         smbSession: session,
         catalogRequest,
         isConnected: () => true,
-        isOwnJid: () => options.owner ?? false
+        isOwnJid: () => options.owner ?? false,
+        queryWithContext: () => Promise.reject(new Error('unused')),
+        getMediaConn: () => Promise.reject(new Error('unused')),
+        mediaTransfer: new WaMediaTransferClient(),
+        logger: createNoopLogger(),
+        generateSid: async () => 'test-sid'
     })
     const disconnect = (): void => {
         coordinator.resetCatalog()

@@ -1,10 +1,14 @@
 import https from 'node:https'
 import type { Readable } from 'node:stream'
 
-import { WaCatalogError } from '@client/catalog'
+import { WaCatalogError, type WaCatalogQueryOptions } from '@client/catalog'
+import { WaCoexSmbTokenError } from '@client/coordinators/WaSmbSessionCoordinator'
 import { requireCatalogRecord } from '@client/events/catalog'
 import type { WaClientProxyOptions } from '@client/types'
+import type { WaMexOperationVariables } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
+import { WA_COEX_SMB_IQ } from '@protocol/coex-graph'
+import { isLidJid, isUserJid, normalizeRecipientJid, toUserJid } from '@protocol/jid'
 import { isProxyAgent } from '@transport/proxy'
 import type { WaProxyTransport } from '@transport/types'
 import { readAllBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
@@ -69,6 +73,136 @@ export function createCatalogHttpRequest(
             request.once('error', reject)
             request.end(body)
         })
+}
+
+/** Validates image dimensions before issuing a catalog request. */
+function positiveInteger(value: number, field: string): number {
+    if (!Number.isSafeInteger(value) || value <= 0)
+        throw new Error(`${field} must be a positive integer`)
+    return value
+}
+
+/** Rejects empty or padded product IDs. */
+function requireProductId(value: string): string {
+    if (!value || value.trim() !== value)
+        throw new Error('product ID must be non-empty without surrounding whitespace')
+    return value
+}
+
+/** Maps a token failure to the catalog error, without the server text it may carry. */
+export function toCatalogAuthError(error: unknown): WaCatalogError {
+    if (!(error instanceof WaCoexSmbTokenError))
+        return new WaCatalogError('CATALOG_AUTH_FAILED', 'catalog authentication failed')
+    const remoteCode = error.iqCode ?? null
+    if (remoteCode === WA_COEX_SMB_IQ.INCORRECT_NONCE_CODE)
+        return new WaCatalogError(
+            'CATALOG_INCORRECT_NONCE',
+            'catalog authentication failed',
+            remoteCode
+        )
+    switch (error.code) {
+        case 'rate_limited':
+            return new WaCatalogError(
+                'CATALOG_THROTTLED',
+                'catalog authentication failed',
+                remoteCode
+            )
+        case 'recovery_required':
+            return new WaCatalogError(
+                'CATALOG_RECOVERY_REQUIRED',
+                'catalog account recovery is required',
+                remoteCode
+            )
+        case 'nonce_timeout':
+            return new WaCatalogError('CATALOG_NONCE_TIMEOUT', 'catalog nonce timed out')
+        case 'invalid_response':
+            return new WaCatalogError(
+                'CATALOG_INVALID_RESPONSE',
+                'catalog authentication response is invalid'
+            )
+        default:
+            return new WaCatalogError(
+                'CATALOG_AUTH_FAILED',
+                'catalog authentication failed',
+                remoteCode
+            )
+    }
+}
+
+/** True for GraphQL errors meaning the business has no catalog or the product is missing. */
+export function isCatalogNotFound(error: unknown, codes: readonly number[]): boolean {
+    return (
+        error instanceof WaCatalogError &&
+        error.remoteCode !== null &&
+        codes.includes(error.remoteCode)
+    )
+}
+
+/** Prevents work from a disconnected session from completing on a new connection. */
+export function assertCatalogActive(signal: AbortSignal): void {
+    if (signal.aborted)
+        throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog connection closed')
+}
+
+/** A validated catalog read: the business JID, image size and response locale. */
+export interface WaCatalogTarget {
+    readonly jid: string
+    readonly width: string
+    readonly height: string
+    readonly locale: string
+}
+
+/** Validates the JID and options of a catalog read. */
+export function resolveCatalogTarget(
+    jid: string,
+    options: WaCatalogQueryOptions | undefined
+): WaCatalogTarget {
+    const userJid = toUserJid(normalizeRecipientJid(jid), { canonicalizeSignalServer: true })
+    if (!isUserJid(userJid) && !isLidJid(userJid)) throw new Error('catalog requires a user JID')
+    const width = String(positiveInteger(options?.imageWidth ?? 100, 'imageWidth'))
+    const height = String(positiveInteger(options?.imageHeight ?? 100, 'imageHeight'))
+    const locale = (options?.locale ?? 'en_US').replace(/-/g, '_')
+    if (!locale) throw new Error('catalog locale cannot be empty')
+    return { jid: userJid, width, height, locale }
+}
+
+/** Variables of the catalog page query; the owner view takes a different shape. */
+export function buildCatalogPageVariables(
+    { jid, width, height }: WaCatalogTarget,
+    owner: boolean,
+    after: string | undefined
+): WaMexOperationVariables['QueryCatalog'] | Record<string, unknown> {
+    const catalog = { jid, width, height, limit: '10', after }
+    return owner
+        ? {
+              request: {
+                  product_catalog: { ...catalog, allow_shop_source: false },
+                  platform: 'WEB'
+              }
+          }
+        : {
+              request: {
+                  product_catalog: { ...catalog, allow_shop_source: 'ALLOWSHOPSOURCE_FALSE' }
+              }
+          }
+}
+
+/** Variables of the single product query. */
+export function buildCatalogProductVariables(
+    { jid, width, height }: WaCatalogTarget,
+    productId: string
+): WaMexOperationVariables['QueryCatalogProduct'] {
+    return {
+        request: {
+            product: {
+                jid,
+                product_id: requireProductId(productId),
+                width,
+                height,
+                fetch_compliance_info: 'false'
+            }
+        }
+    }
 }
 
 /** Executes one catalog GraphQL query with bounded response size, deadline and cancellation.
