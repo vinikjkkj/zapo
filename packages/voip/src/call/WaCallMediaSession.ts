@@ -768,13 +768,14 @@ export class WaCallMediaSession {
     }
 
     async handleCallAck(node: BinaryNode): Promise<void> {
+        if (this.isOver) return
         const ackType = node.attrs?.type
         // A re-rung group offer comes with no relay: the ack of our accept may bring it.
         if (ackType === 'accept' && this.isGroupCall) {
             await this.relays.adoptReissued(node, null)
             return
         }
-        if (ackType !== 'offer' || this.isOver) return
+        if (ackType !== 'offer') return
 
         const error = node.attrs?.error
         if (error) {
@@ -817,6 +818,7 @@ export class WaCallMediaSession {
                 })
             }
             await this.publishSsrcsAndKeys(keys)
+            if (this.isOver) return
         }
 
         if (this.info.isInitiator && !this.outgoingPreacceptSent && !this.isGroupCall) {

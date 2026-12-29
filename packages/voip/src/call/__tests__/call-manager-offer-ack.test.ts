@@ -15,6 +15,7 @@ import {
     holdSend,
     tagsSentFor
 } from './_call-manager-fixtures.js'
+import { CALL_KEY, createSession, PEER } from './_group-session.js'
 
 const INCOMING_ID = 'CA11CA110000000000000000000000AA'
 
@@ -122,4 +123,25 @@ test('an offer ack that lands while the terminate of its call leaves sends nothi
     await ending
 
     assert.deepEqual(tagsSentFor(sent, callId), ['offer', 'terminate'])
+})
+
+test('a call that ends while its offer ack is being applied sends no preaccept', async () => {
+    const { session, call, link, sent } = await createSession({
+        group: false,
+        direction: 'outgoing'
+    })
+    call.encryptionKey = CALL_KEY
+    call.applyTransition({ type: 'offer_sent' })
+    const apply = link.apply.bind(link)
+    link.apply = async (plan) => {
+        link.apply = apply
+        await session.endCall()
+        await apply(plan)
+    }
+
+    await session.handleCallAck(
+        buildOfferAckNode({ tag: 'call', attrs: { id: 'OFFERMSGID', to: PEER } }, [PEER])
+    )
+
+    assert.deepEqual(tagsSentFor(sent, call.callId), ['terminate'])
 })
