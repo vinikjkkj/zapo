@@ -34,8 +34,8 @@ const NEWSLETTER_STATUS_ATTRIBUTION_TYPE = 9
 
 /**
  * Thrown when a newsletter status publish fails after its media was already
- * uploaded. Carries the upload descriptor so a retry can reuse it instead of
- * uploading the same media again.
+ * uploaded. Carries the upload descriptor so a retry can pass it back as the
+ * content's `upload` and reuse it instead of uploading the same media again.
  */
 export class WaNewsletterSendStatusError extends Error {
     public readonly upload?: WaNewsletterUploadMediaResult
@@ -106,21 +106,29 @@ async function buildMediaPlaintext(
     deps: WaNewsletterStatusDeps,
     content: Extract<WaNewsletterStatusContent, { type: 'image' | 'video' }>
 ): Promise<{ plaintext: Uint8Array; upload: WaNewsletterUploadMediaResult }> {
-    if (!deps.mediaTransfer || !deps.getMediaConn) {
-        throw new Error(
-            'newsletter sendStatus media requires mediaTransfer and getMediaConn dependencies'
+    let upload = content.upload
+    if (!upload) {
+        if (!content.media) {
+            throw new Error(
+                'newsletter sendStatus media requires media or a pre-uploaded upload descriptor'
+            )
+        }
+        if (!deps.mediaTransfer || !deps.getMediaConn) {
+            throw new Error(
+                'newsletter sendStatus media requires mediaTransfer and getMediaConn dependencies'
+            )
+        }
+        const mediaConn = await deps.getMediaConn()
+        upload = await uploadNewsletterMedia(
+            { mediaTransfer: deps.mediaTransfer, logger: deps.logger },
+            {
+                mediaKind: content.type,
+                media: content.media,
+                mimetype: content.mimetype,
+                mediaConn
+            }
         )
     }
-    const mediaConn = await deps.getMediaConn()
-    const upload = await uploadNewsletterMedia(
-        { mediaTransfer: deps.mediaTransfer, logger: deps.logger },
-        {
-            mediaKind: content.type,
-            media: content.media,
-            mimetype: content.mimetype,
-            mediaConn
-        }
-    )
     const common = {
         url: upload.url,
         directPath: upload.directPath,

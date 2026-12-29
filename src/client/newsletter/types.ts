@@ -158,11 +158,20 @@ export interface WaNewsletterStatusTextContent {
     readonly font?: number
 }
 
-/** Image/video content for `newsletter.sendStatus`; uploaded before publish. */
+/**
+ * Image/video content for `newsletter.sendStatus`. The media is uploaded
+ * before publish, unless a pre-uploaded descriptor is supplied via `upload`.
+ */
 export interface WaNewsletterStatusMediaContent {
     readonly type: 'image' | 'video'
-    /** Bytes, a file path, or a `Readable` stream. */
-    readonly media: WaUploadMediaSource
+    /** Bytes, a file path, or a `Readable` stream. Required unless `upload` is set. */
+    readonly media?: WaUploadMediaSource
+    /**
+     * Pre-uploaded descriptor, for example from `newsletter.uploadMedia` or
+     * from a failed send's `WaNewsletterSendStatusError.upload`. When set,
+     * publish reuses it and skips uploading `media` again.
+     */
+    readonly upload?: WaNewsletterUploadMediaResult
     readonly mimetype: string
     readonly caption?: string
     readonly width?: number

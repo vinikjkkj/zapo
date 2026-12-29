@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createNewsletterCoordinator } from '@client/coordinators/WaNewsletterCoordinator'
+import {
+    createNewsletterCoordinator,
+    WaNewsletterSendStatusError
+} from '@client/coordinators/WaNewsletterCoordinator'
 import { parseAdminCapabilities } from '@client/newsletter/parse'
 import { createNoopLogger } from '@infra/log/types'
 import { WaMessageClient } from '@message/WaMessageClient'
@@ -199,5 +202,81 @@ test('WaMessageClient publishNode retries a status stanza and rejects other tags
     await assert.rejects(
         messageClient.publishNode({ tag: 'iq', attrs: { id: 'IQ-1', to: NEWSLETTER_JID } }),
         /invalid node tag for message publish: iq/
+    )
+})
+
+test('sendStatus retry reuses the upload descriptor from a failed publish', async () => {
+    let attempts = 0
+    const published: BinaryNode[] = []
+    const { coordinator } = createStatusCoordinator({}, async (node: BinaryNode) => {
+        attempts += 1
+        published.push(node)
+        if (attempts === 1) {
+            throw new Error('socket closed')
+        }
+        return {
+            id: node.attrs.id ?? '',
+            attempts: 1,
+            ackNode: {
+                tag: 'ack',
+                attrs: { id: node.attrs.id ?? '', class: 'status', server_id: '13579' }
+            },
+            ack: { refreshLid: false }
+        }
+    })
+    const upload = {
+        url: 'https://example.test/media',
+        directPath: '/v/media',
+        handle: 'handle-retry',
+        fileSha256: new Uint8Array([9, 8, 7]),
+        fileLength: 123,
+        mediaId: 'media-1'
+    }
+
+    // The coordinator has no mediaTransfer/getMediaConn deps, so reaching
+    // publish at all proves the pre-uploaded descriptor bypassed uploading.
+    let caught: unknown
+    try {
+        await coordinator.sendStatus(NEWSLETTER_JID, {
+            type: 'image',
+            upload,
+            mimetype: 'image/jpeg',
+            caption: 'retry me'
+        })
+    } catch (error) {
+        caught = error
+    }
+    if (!(caught instanceof WaNewsletterSendStatusError)) {
+        assert.fail('expected WaNewsletterSendStatusError')
+    }
+    const retryUpload = caught.upload
+    assert.equal(retryUpload, upload)
+
+    const result = await coordinator.sendStatus(NEWSLETTER_JID, {
+        type: 'image',
+        upload: retryUpload,
+        mimetype: 'image/jpeg',
+        caption: 'retry me'
+    })
+    assert.equal(result.serverId, '13579')
+    assert.equal(result.upload, upload)
+    assert.equal(published.length, 2)
+    for (const node of published) {
+        assert.equal(node.tag, 'status')
+        assert.equal(node.attrs.type, 'media')
+        assert.equal(node.attrs.media_id, 'handle-retry')
+    }
+    const plaintext = (published[1].content as readonly BinaryNode[])[0].content as Uint8Array
+    const decoded = proto.Message.decode(plaintext)
+    assert.equal(decoded.imageMessage?.url, upload.url)
+    assert.equal(decoded.imageMessage?.directPath, upload.directPath)
+    assert.equal(decoded.imageMessage?.caption, 'retry me')
+})
+
+test('sendStatus media without media or upload descriptor throws', async () => {
+    const { coordinator } = createStatusCoordinator({ class: 'status' })
+    await assert.rejects(
+        coordinator.sendStatus(NEWSLETTER_JID, { type: 'image', mimetype: 'image/jpeg' }),
+        /requires media or a pre-uploaded upload descriptor/
     )
 })
