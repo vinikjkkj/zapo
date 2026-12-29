@@ -19,6 +19,7 @@ const COMPANION = '2222222222:79@lid'
 const HOSTED = '2222222222:99@hosted.lid'
 const SELF = '1111111111@lid'
 const SELF_COMPANION = '1111111111:9@lid'
+const SELF_HOSTED = '1111111111:99@hosted.lid'
 
 function rejectNode(callId: string, from: string, reason?: string): BinaryNode {
     const attrs = { 'call-id': callId, 'call-creator': SELF, count: '0' }
@@ -153,7 +154,7 @@ test('a decline ends only the call it names, once', async () => {
 })
 
 test('another device of this account declining ends the incoming call', async () => {
-    for (const from of [SELF, SELF_COMPANION]) {
+    for (const from of [SELF, SELF_COMPANION, SELF_HOSTED]) {
         const { manager, ended, reject, dismissed } = await receiveCall()
 
         await reject('IN1', from)

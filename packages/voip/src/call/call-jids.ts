@@ -11,13 +11,15 @@ export function selfJidOf(deps: Pick<WaVoipDeps, 'authClient'>): string {
     return creds?.meLid || creds?.meJid || ''
 }
 
-/** Whether `jid` is an account of ours, by lid or by pn. */
+const CANONICAL = { canonicalizeSignalServer: true } as const
+
+/** Whether `jid` is an account of ours, by lid or by pn, a hosted device of it included. */
 export function isOwnAccountJid(deps: Pick<WaVoipDeps, 'authClient'>, jid: string): boolean {
     const creds = deps.authClient.getCurrentCredentials()
-    const user = toUserJid(jid)
+    const user = toUserJid(jid, CANONICAL)
     return (
-        (!!creds?.meLid && user === toUserJid(creds.meLid)) ||
-        (!!creds?.meJid && user === toUserJid(creds.meJid))
+        (!!creds?.meLid && user === toUserJid(creds.meLid, CANONICAL)) ||
+        (!!creds?.meJid && user === toUserJid(creds.meJid, CANONICAL))
     )
 }
 
