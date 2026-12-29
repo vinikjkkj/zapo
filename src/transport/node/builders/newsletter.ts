@@ -161,6 +161,42 @@ export function buildNewsletterMessageNode(input: BuildNewsletterMessageInput): 
     return content === undefined ? { tag: 'message', attrs } : { tag: 'message', attrs, content }
 }
 
+export type BuildNewsletterStatusInput =
+    | (NewsletterMessageNewInput & { readonly kind: 'text'; readonly plaintext: Uint8Array })
+    | (NewsletterMessageNewInput & {
+          readonly kind: 'media'
+          readonly plaintext: Uint8Array
+          readonly mediaType: string
+          readonly mediaHandle?: string
+      })
+
+/**
+ * Builds a newsletter status (channel status) stanza. Unlike a channel
+ * message this is a top-level `<status>` node, not `<message>`; the server
+ * answers with `<ack class="status">` carrying `server_id` when the channel
+ * holds the `CHANNEL_STATUS_PRODUCER` capability.
+ */
+export function buildNewsletterStatusNode(input: BuildNewsletterStatusInput): BinaryNode {
+    const attrs: Record<string, string> = {
+        to: input.to,
+        id: input.id,
+        type: input.kind
+    }
+    let content: BinaryNode[]
+    if (input.kind === 'media') {
+        if (input.mediaHandle) {
+            attrs.media_id = input.mediaHandle
+        }
+        content = [plaintextChild(input.plaintext, input.mediaType)]
+    } else {
+        content = [plaintextChild(input.plaintext)]
+    }
+    if (input.additionalAttributes) {
+        Object.assign(attrs, input.additionalAttributes)
+    }
+    return { tag: 'status', attrs, content }
+}
+
 export interface BuildNewsletterViewReceiptInput {
     readonly to: string
     readonly id: string

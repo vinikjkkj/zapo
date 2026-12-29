@@ -9,11 +9,19 @@ import type {
     WaNewsletterStateType
 } from '@protocol/newsletter'
 
-export type WaNewsletterCapability = NonNullable<
-    NonNullable<
-        WaMexOperationResponses['FetchNewsletterAdminCapabilities']['xwa2_newsletter_admin']
-    >['capabilities']
->[number]
+export type WaNewsletterCapability =
+    | NonNullable<
+          NonNullable<
+              WaMexOperationResponses['FetchNewsletterAdminCapabilities']['xwa2_newsletter_admin']
+          >['capabilities']
+      >[number]
+    /**
+     * Granted to channels allowed to publish newsletter statuses. The MEX
+     * schema does not enumerate it yet, but the server returns it in the
+     * `capabilities` list and `parseAdminCapabilities` passes it through, so
+     * it is named here for `fetchAdminCapabilities` consumers.
+     */
+    | 'CHANNEL_STATUS_PRODUCER'
 
 export interface WaNewsletterPicture {
     readonly url?: string
@@ -140,6 +148,65 @@ export interface WaNewsletterSendOptions {
 }
 
 export type WaNewsletterSendResult = WaMessagePublishResult
+
+/** Text content for `newsletter.sendStatus`. Colors are ARGB integers. */
+export interface WaNewsletterStatusTextContent {
+    readonly type: 'text'
+    readonly text: string
+    readonly textArgb?: number
+    readonly backgroundArgb?: number
+    readonly font?: number
+}
+
+/** Image/video content for `newsletter.sendStatus`; uploaded before publish. */
+export interface WaNewsletterStatusMediaContent {
+    readonly type: 'image' | 'video'
+    /** Bytes, a file path, or a `Readable` stream. */
+    readonly media: WaUploadMediaSource
+    readonly mimetype: string
+    readonly caption?: string
+    readonly width?: number
+    readonly height?: number
+    readonly jpegThumbnail?: Uint8Array
+    /** Video only: duration in seconds. */
+    readonly seconds?: number
+    /** Video only: play as a GIF. */
+    readonly gifPlayback?: boolean
+}
+
+export type WaNewsletterStatusContent =
+    | WaNewsletterStatusTextContent
+    | WaNewsletterStatusMediaContent
+
+export interface WaNewsletterSendStatusOptions {
+    readonly stanzaId?: string
+    /**
+     * When true, `FetchNewsletterAdminCapabilities` is checked first and the
+     * send throws unless the channel holds `CHANNEL_STATUS_PRODUCER`. Without
+     * the capability the server acks without `server_id` (silent drop), which
+     * `sendStatus` also surfaces as an error.
+     */
+    readonly checkCapability?: boolean
+    readonly ackTimeoutMs?: number
+    /**
+     * Extra attributes merged into the outgoing `<status>` stanza. Keys
+     * provided here override protocol-managed ones (`to`, `id`, `type`,
+     * `media_id`) - use with care.
+     */
+    readonly additionalAttributes?: Readonly<Record<string, string>>
+}
+
+export interface WaNewsletterSendStatusResult {
+    /** Client stanza id sent on the `<status>` node. */
+    readonly id: string
+    /** Server-assigned status id from `<ack class="status" server_id="...">`. */
+    readonly serverId: string
+    /** Server timestamp (`t`) from the ack, when present. */
+    readonly t?: string
+    readonly attempts: number
+    /** Upload descriptor for media statuses. */
+    readonly upload?: WaNewsletterUploadMediaResult
+}
 
 export interface WaNewsletterReactInput {
     readonly newsletterJid: string
