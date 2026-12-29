@@ -88,7 +88,7 @@ function assertActive(signal: AbortSignal): void {
 }
 
 /** Creates catalog operations and private owner-authentication state.
- * The token is dropped on a `connection` close event or a server rejection (190/400);
+ * The token is dropped on a `connection` close event or a GraphQL 190/400 error;
  * transparent socket reconnects keep it.
  */
 export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
@@ -223,19 +223,15 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
                 docId: request.owner ? ownerId : publicId,
                 variables,
                 locale: request.locale,
-                signal: request.signal
+                signal: request.signal,
+                onInvalidToken: () => {
+                    if (request.owner && cachedToken === token) cachedToken = null
+                }
             })
             assertActive(request.signal)
             return data
         } catch (error) {
             assertActive(request.signal)
-            if (
-                request.owner &&
-                cachedToken === token &&
-                error instanceof WaCatalogError &&
-                (error.remoteCode === 190 || error.remoteCode === 400)
-            )
-                cachedToken = null
             throw error
         }
     }
@@ -339,6 +335,7 @@ export function createBusinessCatalogCoordinator(deps: CatalogDependencies) {
             pendingNonce?.reject(error)
             pendingNonce = null
             cachedToken = null
+            cooldown = null
             tokenPromise = null
         }
     }

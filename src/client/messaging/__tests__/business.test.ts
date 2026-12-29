@@ -106,6 +106,7 @@ test('carousel uploads image and video with the existing crypto/media pipeline i
                     media: inputs[0],
                     mimetype: 'image/jpeg',
                     width: 20,
+                    caption: 'Inner photo caption',
                     jpegThumbnail: new Uint8Array([9])
                 },
                 buttons: [BUTTON]
@@ -169,6 +170,10 @@ test('carousel uploads image and video with the existing crypto/media pipeline i
     assert.equal(carousel.cards[1].header?.videoMessage?.seconds, 5)
     assert.equal(
         Object.prototype.hasOwnProperty.call(carousel.cards[1].header.videoMessage, 'caption'),
+        false
+    )
+    assert.equal(
+        Object.prototype.hasOwnProperty.call(carousel.cards[0].header.imageMessage, 'caption'),
         false
     )
     assert.equal(carousel.cards[1].body?.text, 'Second')

@@ -7,10 +7,12 @@ import test from 'node:test'
 import {
     createCatalogHttpRequest,
     queryCatalogGraphql,
+    resolveCatalogProxy,
     type WaCatalogHttpRequest,
     type WaCatalogHttpResponse
 } from '@client/catalog-query'
 import { WA_CATALOG } from '@protocol/catalog'
+import type { WaProxyTransport } from '@transport/types'
 import { TEXT_ENCODER } from '@util/bytes'
 
 function respond(body: string | Uint8Array, statusCode = 200): WaCatalogHttpResponse {
@@ -183,4 +185,37 @@ test('catalog HTTP refuses a proxy it cannot honour without sending a request', 
     })
     assert.equal(direct.mock.callCount(), 0)
     assert.equal(dispatched, 0)
+})
+
+test('catalog HTTP reports an invalid token only from GraphQL error codes', async () => {
+    for (const [body, status, expected] of [
+        ['{"errors":[{"code":1},{"code":190}]}', 200, 1],
+        ['{"error":{"code":400}}', 400, 1],
+        ['{"errors":[{"code":2498052}]}', 400, 0],
+        ['not json', 400, 0],
+        ['{}', 400, 0]
+    ] as const) {
+        let invalidated = 0
+        await assert.rejects(
+            queryCatalogGraphql(transfer(body, status), {
+                ...query,
+                onInvalidToken: () => {
+                    invalidated += 1
+                }
+            })
+        )
+        assert.equal(invalidated, expected, body)
+    }
+})
+
+test('catalog proxy picks the first http.Agent and never drops an incompatible proxy', () => {
+    const agent = new https.Agent()
+    const other = new https.Agent()
+    const dispatcher = { dispatch: () => true } as unknown as WaProxyTransport
+    assert.equal(resolveCatalogProxy(undefined), undefined)
+    assert.equal(resolveCatalogProxy({}), undefined)
+    assert.equal(resolveCatalogProxy({ ws: agent, mediaUpload: other }), agent)
+    assert.equal(resolveCatalogProxy({ ws: dispatcher, mediaUpload: agent }), agent)
+    assert.equal(resolveCatalogProxy({ mediaDownload: dispatcher }), dispatcher)
+    assert.equal(resolveCatalogProxy({ catalog: dispatcher, ws: agent }), dispatcher)
 })

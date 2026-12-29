@@ -3,7 +3,7 @@ import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/type
 import { isHostedAdvAccount } from '@auth/account-type'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
-import { createCatalogHttpRequest } from '@client/catalog-query'
+import { createCatalogHttpRequest, resolveCatalogProxy } from '@client/catalog-query'
 import { WaMetaGraphClient } from '@client/coex/graph-client'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
@@ -719,12 +719,7 @@ export function buildWaClientDependencies(input: {
             abPropsCoordinator.getConfigValue<number>(
                 'ctwa_ad_account_nonce_push_wait_timeout_web'
             ) * 1_000,
-        catalogRequest: createCatalogHttpRequest(
-            options.proxy?.catalog ??
-                options.proxy?.ws ??
-                options.proxy?.mediaUpload ??
-                options.proxy?.mediaDownload
-        ),
+        catalogRequest: createCatalogHttpRequest(resolveCatalogProxy(options.proxy)),
         queryWithContext: runtime.queryWithContext,
         mediaTransfer,
         getMediaConn: () => getClientMediaConn(mediaMessageBuildOptions),

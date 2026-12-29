@@ -443,7 +443,7 @@ async function buildTypedMessageContent(
                 const uploaded = await buildMediaMessage(options, content.cards[index].media)
                 const header = cards[index].header!
                 if (uploaded.message.imageMessage)
-                    header.imageMessage = uploaded.message.imageMessage
+                    header.imageMessage = { ...uploaded.message.imageMessage, caption: undefined }
                 else if (uploaded.message.videoMessage)
                     header.videoMessage = { ...uploaded.message.videoMessage, caption: undefined }
             }

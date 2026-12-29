@@ -479,3 +479,17 @@ test('catalog auth cooldown fails fast after throttle, recovery and nonce timeou
     })
     assert.equal(iq.length, 1)
 })
+
+test('catalog reset clears the auth cooldown of the previous session', async () => {
+    const { coordinator, iq } = setup({
+        owner: true,
+        query: async () => result([{ tag: 'result', attrs: { status: 'RecoveryRequired' } }])
+    })
+    const code = 'CATALOG_RECOVERY_REQUIRED'
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
+    assert.equal(iq.length, 1)
+    coordinator.resetCatalog()
+    await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
+    assert.equal(iq.length, 2)
+})

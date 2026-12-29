@@ -3,11 +3,15 @@ import type { Readable } from 'node:stream'
 
 import { WaCatalogError } from '@client/catalog'
 import { requireCatalogRecord } from '@client/events/catalog'
+import type { WaClientProxyOptions } from '@client/types'
 import { WA_CATALOG } from '@protocol/catalog'
 import { isProxyAgent } from '@transport/proxy'
 import type { WaProxyTransport } from '@transport/types'
 import { readAllBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 import { tryAsRecord } from '@util/coercion'
+
+/** GraphQL error codes on which WA Web drops the account token. */
+const INVALID_TOKEN_CODES: ReadonlySet<unknown> = new Set([190, 400])
 
 /** Catalog HTTP response body with its status (an IncomingMessage in production). */
 export type WaCatalogHttpResponse = Readable & { readonly statusCode?: number }
@@ -18,6 +22,18 @@ export type WaCatalogHttpRequest = (
     body: Uint8Array,
     signal: AbortSignal
 ) => Promise<WaCatalogHttpResponse>
+
+/** Picks `proxy.catalog`, else the first http.Agent among the other proxies. With only
+ * incompatible proxies it returns one of them, so requests fail instead of going direct.
+ */
+export function resolveCatalogProxy(
+    proxy: WaClientProxyOptions | undefined
+): WaProxyTransport | undefined {
+    if (!proxy) return undefined
+    if (proxy.catalog) return proxy.catalog
+    const fallbacks = [proxy.ws, proxy.mediaUpload, proxy.mediaDownload]
+    return fallbacks.find(isProxyAgent) ?? fallbacks.find((entry) => entry !== undefined)
+}
 
 /** Builds the catalog HTTP sender. A configured proxy that is not an http.Agent fails every
  * request with CATALOG_PROXY_UNSUPPORTED instead of falling back to a direct connection.
@@ -67,6 +83,8 @@ export async function queryCatalogGraphql(
         readonly variables: Readonly<Record<string, unknown>>
         readonly locale: string
         readonly signal: AbortSignal
+        /** Called when a GraphQL error code (never the HTTP status) rejects the token. */
+        readonly onInvalidToken?: () => void
     }
 ): Promise<Record<string, unknown>> {
     const controller = new AbortController()
@@ -114,7 +132,13 @@ export async function queryCatalogGraphql(
                 'catalog response is not a JSON object'
             )
         }
-        const error = tryAsRecord(Array.isArray(payload.errors) ? payload.errors[0] : payload.error)
+        const errors: readonly unknown[] = Array.isArray(payload.errors)
+            ? payload.errors
+            : [payload.error]
+        if (errors.some((entry) => INVALID_TOKEN_CODES.has(tryAsRecord(entry)?.code))) {
+            query.onInvalidToken?.()
+        }
+        const error = tryAsRecord(errors[0])
         if (error || (Array.isArray(payload.errors) && payload.errors.length > 0) || !ok) {
             const remoteCode = typeof error?.code === 'number' ? error.code : ok ? null : status
             throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog query failed', remoteCode)

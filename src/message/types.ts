@@ -425,8 +425,8 @@ export interface WaListSection {
     readonly rows: readonly WaListRow[]
 }
 
-/** Native-flow single_select list. Read replies with parseNativeFlowResponse; the selected
- * title is in interactiveResponseMessage.body.text.
+/** Native-flow single_select list, shown on phones but not on WhatsApp Web. Read replies with
+ * parseNativeFlowResponse; the selected title is in interactiveResponseMessage.body.text.
  */
 export interface WaSendListMessage extends WaBusinessMessageBase {
     readonly type: 'list'
@@ -435,7 +435,7 @@ export interface WaSendListMessage extends WaBusinessMessageBase {
 }
 
 /** Carousel card whose image/video is uploaded using the normal media pipeline.
- * Video media.caption is omitted from the header; use text for the card body.
+ * The media caption is omitted from the header; use text for the card body.
  */
 export interface WaCarouselCard {
     readonly title: string
