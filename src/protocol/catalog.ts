@@ -7,13 +7,7 @@ export const WA_CATALOG = Object.freeze({
     PUBLIC_APPLICATION_TOKEN: 'WA|787118555984857|7bb1544a3599aa180ac9a3f7688ba243',
     PUBLIC_ENDPOINT: 'https://graph.whatsapp.com/graphql/catalog',
     OWNER_ENDPOINT: 'https://graph.facebook.com/graphql',
-    AUTH_XMLNS: 'fb:thrift_iq',
-    NONCE_SMAX_ID: '118',
-    TOKEN_SMAX_ID: '104',
-    RECOVERY_USE_CASE: '547',
-    NONCE_WAIT_MS: 20_000,
     QUERY_TIMEOUT_MS: 32_000,
-    AUTH_COOLDOWN_MS: 60_000,
     MAX_RESPONSE_BYTES: 4 * 1_024 * 1_024,
     /** GraphQL error for a business without a catalog. */
     NO_CATALOG_ERROR: 2498052,

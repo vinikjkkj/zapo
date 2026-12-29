@@ -1,12 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { WaCatalogError } from '@client/catalog'
-import {
-    parseCatalogNonceNotification,
-    parseCatalogProduct,
-    parseCatalogTokenResult
-} from '@client/events/catalog'
+import { parseCatalogProduct } from '@client/events/catalog'
 
 test('catalog parser preserves absent prices, booleans and media without conflating owner/public fields', () => {
     const item = parseCatalogProduct({
@@ -49,34 +44,4 @@ test('catalog parser rejects unsafe or malformed prices and malformed media', ()
     assert.throws(() => parseCatalogProduct({ id: '1', name: 'Item', media: { images: [{}] } }), {
         code: 'CATALOG_INVALID_RESPONSE'
     })
-})
-
-test('catalog token parser validates sender and required fields without disclosing values', () => {
-    assert.throws(
-        () => parseCatalogTokenResult({ tag: 'iq', attrs: { type: 'result', from: 'other' } }),
-        { code: 'CATALOG_INVALID_RESPONSE' }
-    )
-    assert.throws(
-        () =>
-            parseCatalogTokenResult({
-                tag: 'iq',
-                attrs: { type: 'result', from: 's.whatsapp.net' },
-                content: [{ tag: 'access_token', attrs: {}, content: 'secret' }]
-            }),
-        (error) => {
-            assert.ok(error instanceof WaCatalogError)
-            assert.equal(error.code, 'CATALOG_INVALID_RESPONSE')
-            assert.doesNotMatch(String(error), /secret/)
-            return true
-        }
-    )
-    assert.throws(
-        () =>
-            parseCatalogNonceNotification({
-                tag: 'notification',
-                attrs: { from: 's.whatsapp.net', type: 'business' },
-                content: [{ tag: 'wa_ad_account_nonce', attrs: {}, content: 'secret' }]
-            }),
-        { code: 'CATALOG_INVALID_RESPONSE' }
-    )
 })

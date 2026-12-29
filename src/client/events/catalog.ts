@@ -6,10 +6,6 @@ import {
     type WaCatalogVideo
 } from '@client/catalog'
 import type { WaMexOperationResponses } from '@mex'
-import { WA_CATALOG } from '@protocol/catalog'
-import { WA_DEFAULTS } from '@protocol/defaults'
-import { findNodeChild, getNodeTextContent } from '@transport/node/helpers'
-import type { BinaryNode } from '@transport/types'
 import { tryAsRecord } from '@util/coercion'
 
 /** Requires a catalog object without retaining untyped response payloads. */
@@ -160,90 +156,4 @@ export function parseCatalogProductResponse(
         data[owner ? PRODUCT_FIELDS.owner : PRODUCT_FIELDS.public]
     )
     return parseCatalogProduct(requireCatalogRecord(container.product_catalog).product)
-}
-
-/** Checks a private account IQ result without including secret fields in errors.
- */
-export function assertCatalogAuthResult(node: BinaryNode): void {
-    if (node.tag !== 'iq' || node.attrs.from !== WA_DEFAULTS.HOST_DOMAIN) {
-        throw new WaCatalogError(
-            'CATALOG_INVALID_RESPONSE',
-            'invalid catalog authentication sender'
-        )
-    }
-    if (node.attrs.type === 'result') return
-    const raw = findNodeChild(node, 'error')?.attrs.code
-    const numericCode = raw ? Number(raw) : NaN
-    const code = Number.isSafeInteger(numericCode) ? numericCode : null
-    throw new WaCatalogError(
-        code === 431
-            ? 'CATALOG_THROTTLED'
-            : code === 432
-              ? 'CATALOG_INCORRECT_NONCE'
-              : 'CATALOG_AUTH_FAILED',
-        'catalog authentication failed',
-        code
-    )
-}
-
-/** Parses nonce-request status; recovery is reported without the account email.
- */
-export function parseCatalogNonceResult(node: BinaryNode): void {
-    assertCatalogAuthResult(node)
-    const status = findNodeChild(node, 'result')?.attrs.status
-    if (status === 'Success') return
-    if (status === 'RecoveryRequired') {
-        throw new WaCatalogError(
-            'CATALOG_RECOVERY_REQUIRED',
-            'catalog account recovery is required'
-        )
-    }
-    throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog nonce result is invalid')
-}
-
-/** Reads a private token from the successful exchange. Never log the return value.
- */
-export function parseCatalogTokenResult(node: BinaryNode): string {
-    assertCatalogAuthResult(node)
-    const accessToken = getNodeTextContent(findNodeChild(node, 'access_token'))
-    const cookies = getNodeTextContent(findNodeChild(node, 'session_cookies'))
-    const businessPerson = findNodeChild(node, 'business_person')?.attrs.id
-    if (!accessToken || cookies === undefined || !businessPerson) {
-        throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog token result is incomplete')
-    }
-    return accessToken
-}
-
-/** Reads the account nonce from its server notification or recovery bulletin.
- * Returns null for unrelated nodes. Never log the returned nonce.
- */
-export function parseCatalogNonceNotification(node: BinaryNode): string | null {
-    if (node.tag === 'notification' && node.attrs.type === 'business') {
-        const nonce = findNodeChild(node, 'wa_ad_account_nonce')
-        if (!nonce || node.attrs.from !== WA_DEFAULTS.HOST_DOMAIN) return null
-        const text = getNodeTextContent(nonce)
-        if (!text || !node.attrs.id || !/^\d+$/.test(node.attrs.t ?? '')) {
-            throw new WaCatalogError(
-                'CATALOG_INVALID_RESPONSE',
-                'catalog nonce notification is invalid'
-            )
-        }
-        return text
-    }
-    if (
-        node.tag === 'ib' &&
-        (node.attrs.from === undefined || node.attrs.from === WA_DEFAULTS.HOST_DOMAIN)
-    ) {
-        const nonce = findNodeChild(node, 'recovery_nonce')
-        if (nonce?.attrs.use_case === WA_CATALOG.RECOVERY_USE_CASE) {
-            if (!nonce.attrs.code) {
-                throw new WaCatalogError(
-                    'CATALOG_INVALID_RESPONSE',
-                    'catalog recovery nonce is invalid'
-                )
-            }
-            return nonce.attrs.code
-        }
-    }
-    return null
 }

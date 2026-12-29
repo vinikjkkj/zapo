@@ -171,8 +171,8 @@ export type {
     WaCoexPlatformOptions,
     WaCoexPrekeyUploadRetry
 } from '@client/coordinators/WaCoexEnrollment'
-export { WaCoexSmbTokenError } from '@client/coordinators/WaCoexGraphCoordinator'
-export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaCoexGraphCoordinator'
+export { WaCoexSmbTokenError } from '@client/coordinators/WaSmbSessionCoordinator'
+export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaSmbSessionCoordinator'
 export type {
     LinkCompanionResult,
     WaMobileCoordinator

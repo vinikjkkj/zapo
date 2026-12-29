@@ -55,6 +55,7 @@ import {
     type WaProfileCoordinator
 } from '@client/coordinators/WaProfileCoordinator'
 import { WaRetryCoordinator } from '@client/coordinators/WaRetryCoordinator'
+import { WaSmbSessionCoordinator } from '@client/coordinators/WaSmbSessionCoordinator'
 import {
     createStatusCoordinator,
     type WaStatusCoordinator
@@ -242,8 +243,10 @@ export interface WaClientDependencies {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly peerDataOperation: PeerDataOperationRequester
     readonly mobileCoordinator: WaMobileCoordinator
-    /** Internal: SMB token and Meta Graph operations of the coexistence onboarding. */
+    /** Internal: Meta Graph operations of the coexistence onboarding. */
     readonly coexGraphCoordinator: WaCoexGraphCoordinator
+    /** Internal: Meta access token shared by the coexistence and catalog calls. */
+    readonly smbSessionCoordinator: WaSmbSessionCoordinator
     readonly isMobilePrimary: () => boolean
     /** `true` for a mobile-primary session whose account is flagged hosted (coex). */
     readonly isHostedPrimary: () => boolean
@@ -708,17 +711,21 @@ export function buildWaClientDependencies(input: {
         emitPrivacy: (event) => runtime.emitEvent('privacy', event)
     })
 
-    const businessCoordinator = createBusinessCoordinator({
+    const smbSessionCoordinator = new WaSmbSessionCoordinator({
+        logger,
+        authClient,
+        queryWithContext: runtime.queryWithContext,
         sendNode: runtime.sendNode,
+        isMobilePrimary
+    })
+
+    const businessCoordinator = createBusinessCoordinator({
+        smbSession: smbSessionCoordinator,
         isOwnJid: (jid) => {
             const credentials = getCurrentCredentials()
             return isOwnAccountJid(jid, credentials?.meJid, credentials?.meLid)
         },
         isConnected: () => connectionManager?.isConnected() ?? false,
-        getNonceWaitMs: () =>
-            abPropsCoordinator.getConfigValue<number>(
-                'ctwa_ad_account_nonce_push_wait_timeout_web'
-            ) * 1_000,
         catalogRequest: createCatalogHttpRequest(resolveCatalogProxy(options.proxy)),
         queryWithContext: runtime.queryWithContext,
         mediaTransfer,
@@ -1205,12 +1212,12 @@ export function buildWaClientDependencies(input: {
         tag: WA_NODE_TAGS.NOTIFICATION,
         subtype: WA_NOTIFICATION_TYPES.BUSINESS,
         prepend: true,
-        handler: businessCoordinator.handleCatalogNotification
+        handler: (node) => smbSessionCoordinator.handleNonceNode(node)
     })
     incomingNode.registerIncomingHandler({
-        tag: 'ib',
+        tag: WA_NODE_TAGS.INFO_BULLETIN,
         prepend: true,
-        handler: businessCoordinator.handleCatalogNotification
+        handler: (node) => smbSessionCoordinator.handleNonceNode(node)
     })
 
     incomingNode.registerIncomingHandler({
@@ -1596,10 +1603,7 @@ export function buildWaClientDependencies(input: {
     const coexGraphCoordinator = new WaCoexGraphCoordinator({
         logger,
         authClient,
-        queryWithContext: runtime.queryWithContext,
-        sendNode: runtime.sendNode,
-        registerIncomingHandler: (registration) =>
-            incomingNode.registerIncomingHandler(registration),
+        smbSession: smbSessionCoordinator,
         graphClient: new WaMetaGraphClient({ logger, proxy: options.proxy?.ws })
     })
 
@@ -1699,6 +1703,7 @@ export function buildWaClientDependencies(input: {
         peerDataOperation,
         mobileCoordinator,
         coexGraphCoordinator,
+        smbSessionCoordinator,
         isMobilePrimary,
         isHostedPrimary
     }

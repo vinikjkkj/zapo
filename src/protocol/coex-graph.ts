@@ -1,9 +1,11 @@
-/** `fb:thrift_iq` stanzas that hand a session-authenticated Meta access token to the SMB primary. */
+/** `fb:thrift_iq` stanzas that hand a session-authenticated Meta access token to the account. */
 export const WA_COEX_SMB_IQ = Object.freeze({
     XMLNS: 'fb:thrift_iq',
     SMAX_ID_NONCE_REQUEST: '118',
     SMAX_ID_ACCESS_TOKEN: '104',
     NONCE_REQUEST_ACCEPTED_STATUS: 'Success',
+    NONCE_REQUEST_RECOVERY_STATUS: 'RecoveryRequired',
+    INCORRECT_NONCE_CODE: 432,
     NONCE_MIN_LENGTH: 4,
     NONCE_MAX_LENGTH: 64
 } as const)

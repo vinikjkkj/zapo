@@ -8,12 +8,12 @@ import type { BinaryNode } from '@transport/types'
  * Builds the `fb:thrift_iq` request that asks the server to issue a one-time
  * nonce for the account's Meta business identity. The nonce is not in the
  * result: it arrives later as a `business` notification or an `ib` bulletin.
- * `selfJid` is the account's own user jid.
+ * `selfJid` is the account's own user jid; only a primary sends it.
  */
-export function buildSmbNonceRequestIq(input: { readonly selfJid: string }): BinaryNode {
+export function buildSmbNonceRequestIq(input: { readonly selfJid?: string }): BinaryNode {
     return buildIqNode(WA_IQ_TYPES.GET, WA_DEFAULTS.HOST_DOMAIN, WA_COEX_SMB_IQ.XMLNS, undefined, {
         smax_id: WA_COEX_SMB_IQ.SMAX_ID_NONCE_REQUEST,
-        from: input.selfJid
+        ...(input.selfJid ? { from: input.selfJid } : {})
     })
 }
 
@@ -24,7 +24,7 @@ export function buildSmbNonceRequestIq(input: { readonly selfJid: string }): Bin
  * @throws when the nonce length is outside the range the server accepts.
  */
 export function buildSmbAccessTokenIq(input: {
-    readonly selfJid: string
+    readonly selfJid?: string
     readonly nonce: string
 }): BinaryNode {
     const { length } = input.nonce
@@ -44,6 +44,9 @@ export function buildSmbAccessTokenIq(input: {
                 content: [{ tag: WA_COEX_SMB_NODE_TAGS.CODE, attrs: {}, content: input.nonce }]
             }
         ],
-        { smax_id: WA_COEX_SMB_IQ.SMAX_ID_ACCESS_TOKEN, from: input.selfJid }
+        {
+            smax_id: WA_COEX_SMB_IQ.SMAX_ID_ACCESS_TOKEN,
+            ...(input.selfJid ? { from: input.selfJid } : {})
+        }
     )
 }

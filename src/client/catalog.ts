@@ -73,7 +73,7 @@ export const WA_CATALOG_ERROR_CODES = Object.freeze({
     NONCE_TIMEOUT: 'CATALOG_NONCE_TIMEOUT',
     /** The server rejected the nonce twice (IQ error 432). */
     INCORRECT_NONCE: 'CATALOG_INCORRECT_NONCE',
-    /** Too many authentication attempts (IQ error 431); retry after a cooldown. */
+    /** Too many authentication attempts (IQ error 429 or 431); retry after a cooldown. */
     THROTTLED: 'CATALOG_THROTTLED',
     /** The account must complete recovery before owner catalog reads. */
     RECOVERY_REQUIRED: 'CATALOG_RECOVERY_REQUIRED'

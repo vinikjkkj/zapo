@@ -3,6 +3,7 @@ import {
     createBusinessCatalogCoordinator,
     type WaBusinessCatalogOperations
 } from '@client/coordinators/WaBusinessCatalogCoordinator'
+import type { WaSmbSessionCoordinator } from '@client/coordinators/WaSmbSessionCoordinator'
 import { parseBusinessProfileNode, parseVerifiedNameNode } from '@client/events/business'
 import {
     assertMediaUploadStatus,
@@ -85,15 +86,13 @@ export interface WaBusinessCoordinator extends WaBusinessCatalogOperations {
 
 /** Internal lifecycle hooks for the business coordinator. */
 export interface WaBusinessCoordinatorRuntime extends WaBusinessCoordinator {
-    readonly handleCatalogNotification: (node: BinaryNode) => Promise<boolean>
     readonly resetCatalog: () => void
 }
 
 interface WaBusinessCoordinatorOptions {
-    readonly sendNode: (node: BinaryNode) => Promise<void>
+    readonly smbSession: Pick<WaSmbSessionCoordinator, 'getSession' | 'discard'>
     readonly isOwnJid: (jid: string) => boolean
     readonly isConnected: () => boolean
-    readonly getNonceWaitMs?: () => number
     readonly catalogRequest: WaCatalogHttpRequest
     readonly queryWithContext: (
         context: string,

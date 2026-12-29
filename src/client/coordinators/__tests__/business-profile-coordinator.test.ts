@@ -25,7 +25,12 @@ type CoordinatorDeps = Parameters<typeof createBusinessCoordinator>[0]
 
 function makeBusinessCoordinator(overrides: Partial<CoordinatorDeps> = {}) {
     return createBusinessCoordinator({
-        sendNode: async () => undefined,
+        smbSession: {
+            getSession: async () => {
+                throw new Error('smbSession not stubbed in this test')
+            },
+            discard: () => undefined
+        },
         isOwnJid: () => false,
         isConnected: () => true,
         catalogRequest: async () => {

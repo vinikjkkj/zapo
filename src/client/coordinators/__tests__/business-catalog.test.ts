@@ -5,6 +5,10 @@ import test from 'node:test'
 import { WaCatalogError } from '@client/catalog'
 import type { WaCatalogHttpRequest } from '@client/catalog-query'
 import { createBusinessCatalogCoordinator } from '@client/coordinators/WaBusinessCatalogCoordinator'
+import {
+    WaSmbSessionCoordinator,
+    type WaSmbSessionCoordinatorDeps
+} from '@client/coordinators/WaSmbSessionCoordinator'
 import { createNoopLogger } from '@infra/log/types'
 import { WA_MEX_PERSIST_IDS } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
@@ -45,12 +49,11 @@ type Request = {
     locale?: string
     lang?: string
 }
-type Coordinator = ReturnType<typeof createBusinessCatalogCoordinator>
 
 function setup(
     options: {
         owner?: boolean
-        query?: (node: BinaryNode, coordinator: Coordinator) => Promise<BinaryNode>
+        query?: (node: BinaryNode, session: WaSmbSessionCoordinator) => Promise<BinaryNode>
         response?: (request: Request) => unknown
         waitMs?: number
     } = {}
@@ -59,7 +62,6 @@ function setup(
     const acks: BinaryNode[] = []
     const requests: Request[] = []
     const urls: string[] = []
-    let coordinator: Coordinator
     const catalogRequest: WaCatalogHttpRequest = async (url, body) => {
         const request = JSON.parse(TEXT_DECODER.decode(body)) as Request
         requests.push(request)
@@ -90,20 +92,22 @@ function setup(
             { statusCode: 200 }
         )
     }
-    coordinator = createBusinessCatalogCoordinator({
+    const session: WaSmbSessionCoordinator = new WaSmbSessionCoordinator({
         logger: createNoopLogger(),
-        catalogRequest,
-        isConnected: () => true,
-        isOwnJid: () => options.owner ?? false,
-        getNonceWaitMs: () => options.waitMs ?? 100,
+        authClient: {
+            getCurrentCredentials: () => ({ meJid: '5511@s.whatsapp.net' })
+        } as unknown as WaSmbSessionCoordinatorDeps['authClient'],
+        isMobilePrimary: () => false,
+        nonceTimeoutMs: options.waitMs ?? 100,
+        retryDelaysMs: [1],
         sendNode: async (node) => {
             acks.push(node)
         },
         queryWithContext: async (_context, node) => {
             iq.push(node)
-            if (options.query) return options.query(node, coordinator)
+            if (options.query) return options.query(node, session)
             if (node.attrs.smax_id === '118') {
-                await coordinator.handleCatalogNotification(nonceNode)
+                await session.handleNonceNode(nonceNode)
                 return result([{ tag: 'result', attrs: { status: 'Success' } }])
             }
             return result([
@@ -113,7 +117,17 @@ function setup(
             ])
         }
     })
-    return { coordinator, iq, acks, requests, urls }
+    const coordinator = createBusinessCatalogCoordinator({
+        smbSession: session,
+        catalogRequest,
+        isConnected: () => true,
+        isOwnJid: () => options.owner ?? false
+    })
+    const disconnect = (): void => {
+        coordinator.resetCatalog()
+        session.reset()
+    }
+    return { coordinator, disconnect, iq, acks, requests, urls }
 }
 
 test('catalog public page preserves cursor and encodes decimal-string dimensions', async () => {
@@ -152,7 +166,7 @@ test('catalog public page preserves cursor and encodes decimal-string dimensions
 })
 
 test('catalog owner auth coalesces callers, accepts early push, caches token and resets on disconnect', async () => {
-    const { coordinator, requests, iq, acks } = setup({ owner: true })
+    const { coordinator, disconnect, requests, iq, acks } = setup({ owner: true })
     const [page, item] = await Promise.all([
         coordinator.getCatalog('5511@s.whatsapp.net'),
         coordinator.getProduct('5511@lid', '123')
@@ -177,7 +191,7 @@ test('catalog owner auth coalesces callers, accepts early push, caches token and
     assert.equal(requests[0].variables.request.product_catalog.allow_shop_source, false)
     await coordinator.getCatalog('5511@s.whatsapp.net')
     assert.equal(iq.length, 2)
-    coordinator.resetCatalog()
+    disconnect()
     await coordinator.getCatalog('5511@s.whatsapp.net')
     assert.equal(iq.length, 4)
 })
@@ -267,9 +281,9 @@ test('catalog auth recovery and throttle surface explicitly without public fallb
 test('catalog incorrect nonce retries once and stops after the second exchange failure', async () => {
     const { coordinator, iq } = setup({
         owner: true,
-        query: async (node, coordinator) => {
+        query: async (node, session) => {
             if (node.attrs.smax_id === '118') {
-                await coordinator.handleCatalogNotification(nonceNode)
+                await session.handleNonceNode(nonceNode)
                 return result([{ tag: 'result', attrs: { status: 'Success' } }])
             }
             return {
@@ -299,39 +313,9 @@ test('catalog missing nonce times out; disconnect cancels waiters', async () => 
         query: async () => result([{ tag: 'result', attrs: { status: 'Success' } }])
     })
     const pending = connected.coordinator.getCatalog('5511@s.whatsapp.net')
-    connected.coordinator.resetCatalog()
+    connected.disconnect()
     await assert.rejects(pending, { code: 'CATALOG_DISCONNECTED' })
     assert.equal(requests.length + connected.requests.length, 0)
-})
-
-test('catalog consumes unsolicited private nonce pushes and ignores unrelated notifications', async () => {
-    const { coordinator, acks } = setup()
-    assert.equal(await coordinator.handleCatalogNotification(nonceNode), true)
-    assert.equal(acks.length, 1)
-    assert.equal(
-        await coordinator.handleCatalogNotification({
-            ...nonceNode,
-            attrs: { ...nonceNode.attrs, from: 'attacker@s.whatsapp.net' }
-        }),
-        false
-    )
-    assert.equal(
-        await coordinator.handleCatalogNotification({
-            tag: 'notification',
-            attrs: { type: 'business' },
-            content: []
-        }),
-        false
-    )
-    assert.equal(
-        await coordinator.handleCatalogNotification({
-            tag: 'ib',
-            attrs: {},
-            content: [{ tag: 'recovery_nonce', attrs: { code: 'nonce', use_case: '547' } }]
-        }),
-        true
-    )
-    assert.equal(acks.length, 1)
 })
 
 test('catalog malformed response does not masquerade as an empty catalog', async () => {
@@ -345,9 +329,9 @@ test('catalog normalizes nonce and token IQ transport failures', async () => {
     for (const failedId of ['118', '104']) {
         const { coordinator, requests } = setup({
             owner: true,
-            query: async (node, coordinator) => {
+            query: async (node, session) => {
                 if (node.attrs.smax_id === failedId) throw new Error('private IQ details')
-                await coordinator.handleCatalogNotification(nonceNode)
+                await session.handleNonceNode(nonceNode)
                 return result([{ tag: 'result', attrs: { status: 'Success' } }])
             }
         })
@@ -365,9 +349,9 @@ test('catalog consumes malformed server nonce, rejects authentication and acknow
     const { coordinator, acks, requests } = setup({
         owner: true,
         query: async (_node, instance) => {
-            consumed = await instance.handleCatalogNotification({
+            consumed = await instance.handleNonceNode({
                 ...nonceNode,
-                attrs: { ...nonceNode.attrs, t: 'invalid' }
+                content: [{ tag: 'wa_ad_account_nonce', attrs: {}, content: ' ' }]
             })
             return result([{ tag: 'result', attrs: { status: 'Success' } }])
         }
@@ -379,26 +363,6 @@ test('catalog consumes malformed server nonce, rejects authentication and acknow
     assert.equal(acks.length, 1)
     assert.equal(requests.length, 0)
     assert.doesNotMatch(JSON.stringify(acks), /private-nonce/)
-})
-
-test('catalog consumes malformed unsolicited server nonce without exposing it', async () => {
-    const { coordinator, acks } = setup()
-    assert.equal(
-        await coordinator.handleCatalogNotification({
-            ...nonceNode,
-            attrs: { ...nonceNode.attrs, t: 'invalid' }
-        }),
-        true
-    )
-    assert.equal(acks.length, 1)
-    assert.equal(
-        await coordinator.handleCatalogNotification({
-            tag: 'ib',
-            attrs: {},
-            content: [{ tag: 'recovery_nonce', attrs: { use_case: '547' } }]
-        }),
-        true
-    )
 })
 
 test('catalog for a business without a catalog is an empty page on both routes', async () => {
@@ -447,7 +411,7 @@ test('catalog auth cooldown fails fast after throttle, recovery and nonce timeou
             query: async (request, instance) => {
                 if (fail) return node
                 if (request.attrs.smax_id === '118') {
-                    await instance.handleCatalogNotification(nonceNode)
+                    await instance.handleNonceNode(nonceNode)
                     return result([{ tag: 'result', attrs: { status: 'Success' } }])
                 }
                 return result([
@@ -462,7 +426,7 @@ test('catalog auth cooldown fails fast after throttle, recovery and nonce timeou
         fail = false
         await assert.rejects(coordinator.getProduct('5511@s.whatsapp.net', '1'), { code })
         assert.equal(iq.length, 1)
-        t.mock.timers.tick(WA_CATALOG.AUTH_COOLDOWN_MS)
+        t.mock.timers.tick(60_000)
         await coordinator.getCatalog('5511@s.whatsapp.net')
         assert.equal(iq.length, 3)
     }
@@ -481,7 +445,7 @@ test('catalog auth cooldown fails fast after throttle, recovery and nonce timeou
 })
 
 test('catalog reset clears the auth cooldown of the previous session', async () => {
-    const { coordinator, iq } = setup({
+    const { coordinator, disconnect, iq } = setup({
         owner: true,
         query: async () => result([{ tag: 'result', attrs: { status: 'RecoveryRequired' } }])
     })
@@ -489,7 +453,7 @@ test('catalog reset clears the auth cooldown of the previous session', async () 
     await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
     await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
     assert.equal(iq.length, 1)
-    coordinator.resetCatalog()
+    disconnect()
     await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
     assert.equal(iq.length, 2)
 })
