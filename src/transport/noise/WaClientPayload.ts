@@ -93,7 +93,12 @@ export function resolveDevicePropsPlatformType(
     }
 }
 
+function isAndroidCompanion(config: WaPayloadCommonConfig): boolean {
+    return config.deviceBrowser === 'Chrome' && config.deviceOsDisplayName === 'Android'
+}
+
 function defaultUserAgent(
+    android: boolean,
     versionBase: string,
     version?: ParsedVersion
 ): typeof proto.ClientPayload.prototype.userAgent {
@@ -101,7 +106,9 @@ function defaultUserAgent(
         version ?? parseVersion(versionBase)
     const locale = resolveLocale()
     return {
-        platform: proto.ClientPayload.UserAgent.Platform.WEB,
+        platform: android
+            ? proto.ClientPayload.UserAgent.Platform.ANDROID
+            : proto.ClientPayload.UserAgent.Platform.WEB,
         releaseChannel: proto.ClientPayload.UserAgent.ReleaseChannel.RELEASE,
         appVersion: {
             primary,
@@ -156,11 +163,16 @@ function defaultDeviceProps(
         'deviceBrowser' | 'deviceOsDisplayName' | 'deviceOsVersion' | 'requireFullSync'
     >
 ): Uint8Array {
+    const android = isAndroidCompanion(config)
     return proto.DeviceProps.encode({
-        os: config.deviceOsDisplayName ?? process.platform,
-        version: parseOsVersion(config.deviceOsVersion ?? getRuntimeOsVersion()),
-        platformType: resolveDevicePropsPlatformType(config.deviceBrowser),
-        requireFullSync: config.requireFullSync === true,
+        os: android ? config.deviceBrowser : (config.deviceOsDisplayName ?? process.platform),
+        version: parseOsVersion(
+            android ? '10.15.7' : (config.deviceOsVersion ?? getRuntimeOsVersion())
+        ),
+        platformType: android
+            ? proto.DeviceProps.PlatformType.ANDROID_PHONE
+            : resolveDevicePropsPlatformType(config.deviceBrowser),
+        requireFullSync: config.requireFullSync ?? android,
         historySyncConfig: {
             storageQuotaMb: 114_149,
             inlineInitialPayloadInE2EeMsg: true,
@@ -194,15 +206,18 @@ function buildCommonPayload(
     readonly webInfo: typeof proto.ClientPayload.prototype.webInfo
 } {
     const versionBase = config.versionBase ?? WA_VERSION
+    const android = isAndroidCompanion(config)
     return {
         passive: config.passive === true,
         pull: config.pull ?? defaultPull,
         connectType: proto.ClientPayload.ConnectType.WIFI_UNKNOWN,
         connectReason: proto.ClientPayload.ConnectReason.USER_ACTIVATED,
-        userAgent: config.userAgent ?? defaultUserAgent(versionBase, version),
-        webInfo: config.webInfo ?? {
-            webSubPlatform: defaultWebSubPlatform()
-        }
+        userAgent: config.userAgent ?? defaultUserAgent(android, versionBase, version),
+        webInfo: android
+            ? undefined
+            : (config.webInfo ?? {
+                  webSubPlatform: defaultWebSubPlatform()
+              })
     }
 }
 

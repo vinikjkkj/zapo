@@ -106,6 +106,40 @@ const REGISTRATION_FIXTURE = {
     deviceOsDisplayName: 'Windows'
 } as const
 
+test('Chrome on Android uses the phone companion profile for registration and login', () => {
+    const profile = { deviceBrowser: 'Chrome', deviceOsDisplayName: 'Android' }
+    const registration = proto.ClientPayload.decode(
+        buildRegistrationPayload({ ...REGISTRATION_FIXTURE, ...profile, deviceOsVersion: '' })
+    )
+    const login = proto.ClientPayload.decode(buildLoginPayload({ username: 123, ...profile }))
+    for (const payload of [registration, login]) {
+        assert.equal(payload.userAgent?.platform, proto.ClientPayload.UserAgent.Platform.ANDROID)
+        assert.equal(payload.userAgent?.device, 'Desktop')
+        assert.equal(payload.userAgent?.osVersion, '0.1')
+        assert.ok(!Object.prototype.hasOwnProperty.call(payload, 'webInfo'))
+    }
+    const props = proto.DeviceProps.decode(registration.devicePairingData!.deviceProps!)
+    assert.equal(props.os, 'Chrome')
+    assert.equal(props.platformType, proto.DeviceProps.PlatformType.ANDROID_PHONE)
+    assert.equal(props.version?.primary, 10)
+    assert.equal(props.version?.secondary, 15)
+    assert.equal(props.version?.tertiary, 7)
+    assert.equal(props.requireFullSync, true)
+})
+
+test('Chrome on other platforms and other browsers on Android remain web companions', () => {
+    for (const [deviceBrowser, deviceOsDisplayName] of [
+        ['Chrome', 'Linux'],
+        ['Firefox', 'Android']
+    ]) {
+        const login = proto.ClientPayload.decode(
+            buildLoginPayload({ username: 123, deviceBrowser, deviceOsDisplayName })
+        )
+        assert.equal(login.userAgent?.platform, proto.ClientPayload.UserAgent.Platform.WEB)
+        assert.ok(login.webInfo)
+    }
+})
+
 test('user agent matches the web client: placeholder os version and no phone id', () => {
     const userAgent = proto.ClientPayload.decode(
         buildLoginPayload({ username: 123, device: 1, ...REGISTRATION_FIXTURE })
