@@ -8,13 +8,13 @@ import {
 } from '@auth/pairing/coex-qr'
 import { decideHostedPairing, WaCoexError } from '@auth/pairing/hosted-pairing'
 import type { WaAuthClient } from '@auth/WaAuthClient'
+import type { LinkCompanionResult } from '@client/coordinators/WaMobileCoordinator'
 import type {
     WaCoexGraphData,
     WaCoexPairingStatusCallbackInput,
     WaCoexProcessAuthChallengeInput,
     WaCoexProcessAuthChallengeResult
-} from '@client/coex/graph-operations'
-import type { LinkCompanionResult } from '@client/coordinators/WaMobileCoordinator'
+} from '@client/graph/coex-operations'
 import type { CoexPendingTransition } from '@client/persistence/companion-host'
 import type { WaClientPluginContext } from '@client/plugins/types'
 import type { Logger } from '@infra/log/types'

@@ -145,6 +145,16 @@ async function streamToTempFile(source: Readable): Promise<string> {
     return filePath
 }
 
+/** Destroys a stream and waits for its close, so a pending open cannot hit a deleted file. */
+export async function closeStream(stream: Readable): Promise<void> {
+    if (stream.closed) return
+    await new Promise<void>((resolve) => {
+        stream.on('error', () => undefined)
+        stream.once('close', resolve)
+        stream.destroy()
+    })
+}
+
 export async function cleanupTempFile(filePath: string): Promise<void> {
     await unlink(filePath).catch(() => undefined)
 }
@@ -331,6 +341,8 @@ export interface ResolvedMediaInputs {
     readonly processorInput?: Uint8Array | string
     readonly uploadMedia: Uint8Array | Readable
     readonly tempFilePath?: string
+    /** True only for upload streams opened by resolveMediaInputs. */
+    readonly ownsUploadStream?: boolean
 }
 
 export async function assertReadableFile(filePath: string): Promise<void> {
@@ -348,6 +360,10 @@ export async function assertReadableFile(filePath: string): Promise<void> {
     }
 }
 
+/** Resolves processor input and an upload source, spooling streams only when processing needs it.
+ * Caller-provided streams remain caller-owned; streams opened here are marked for cleanup.
+ * @example `const resolved = await resolveMediaInputs(false, imageBytes)`
+ */
 export async function resolveMediaInputs(
     shouldProcess: boolean,
     raw: Uint8Array | ArrayBuffer | Readable | string
@@ -356,7 +372,8 @@ export async function resolveMediaInputs(
         await assertReadableFile(raw)
         return {
             processorInput: raw,
-            uploadMedia: createReadStream(raw)
+            uploadMedia: createReadStream(raw),
+            ownsUploadStream: true
         }
     }
     if (isReadableStream(raw)) {
@@ -365,6 +382,7 @@ export async function resolveMediaInputs(
             return {
                 processorInput: tempFilePath,
                 uploadMedia: createReadStream(tempFilePath),
+                ownsUploadStream: true,
                 tempFilePath
             }
         }

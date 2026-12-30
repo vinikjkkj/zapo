@@ -171,14 +171,14 @@ export type {
     WaCoexPlatformOptions,
     WaCoexPrekeyUploadRetry
 } from '@client/coordinators/WaCoexEnrollment'
-export { WaCoexSmbTokenError } from '@client/coordinators/WaCoexGraphCoordinator'
-export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaCoexGraphCoordinator'
+export { WaCoexSmbTokenError } from '@client/coordinators/WaSmbSessionCoordinator'
+export type { WaCoexSmbTokenErrorCode } from '@client/coordinators/WaSmbSessionCoordinator'
 export type {
     LinkCompanionResult,
     WaMobileCoordinator
 } from '@client/coordinators/WaMobileCoordinator'
-export { WaMetaGraphError } from '@client/coex/graph-client'
-export type { WaMetaGraphErrorCode } from '@client/coex/graph-client'
+export { WaMetaGraphError } from '@client/graph/graph-client'
+export type { WaMetaGraphErrorCode } from '@client/graph/graph-client'
 export type {
     WaCoexGraphData,
     WaCoexLoggingContext,
@@ -186,7 +186,7 @@ export type {
     WaCoexPairingStatusCallbackInput,
     WaCoexProcessAuthChallengeInput,
     WaCoexProcessAuthChallengeResult
-} from '@client/coex/graph-operations'
+} from '@client/graph/coex-operations'
 export {
     isCoexProviderQr,
     parseCoexPairingString,
@@ -277,27 +277,44 @@ export type {
     WaStatusCoordinator
 } from '@client/coordinators/WaStatusCoordinator'
 export type {
+    WaCarouselCard,
+    WaChargeItem,
     WaEncryptedMessageInput,
+    WaListRow,
+    WaListSection,
     WaMessageAckMetadata,
     WaMessageKey,
     WaMessagePublishOptions,
     WaMessagePublishResult,
     WaMessageRef,
     WaMessageTargetInput,
+    WaNativeFlowButton,
+    WaPixSettings,
+    WaReplyButton,
+    WaSendBusinessMessage,
+    WaSendButtonsMessage,
+    WaSendCarouselMessage,
+    WaSendCatalogMessage,
+    WaSendChargeMessage,
     WaSendEditKey,
     WaSendEventLocation,
     WaSendEventMessage,
     WaSendEventParent,
     WaSendEventResponseMessage,
     WaSendEventResponseType,
+    WaSendInteractiveMessage,
     WaSendKeepMessage,
+    WaSendListMessage,
     WaSendMediaMessage,
     WaSendMessageContent,
+    WaSendNativeFormMessage,
+    WaSendPaymentMessage,
     WaSendPinMessage,
     WaSendPollMessage,
     WaSendPollOptionInput,
     WaSendPollParent,
     WaSendPollVoteMessage,
+    WaSendProductMessage,
     WaSendReactionMessage,
     WaSendReceiptEventOptions,
     WaSendReceiptInput,
@@ -316,6 +333,17 @@ export {
     unwrapMessage
 } from '@message/encode/content'
 export { getContextInfo } from '@message/context-info'
+export {
+    parseNativeFlowResponse,
+    parseNativeFormResponse,
+    parseSelectedMessageResponse
+} from '@message/kinds/interactive-response'
+export type {
+    WaNativeFlowResponse,
+    WaNativeFormField,
+    WaNativeFormResponse,
+    WaSelectedMessageResponse
+} from '@message/kinds/interactive-response'
 export { decodeGroupHistoryBundle, encodeGroupHistoryBundle } from '@message/kinds/group-history'
 export { resolveMediaPayload, resolvePlaintextMediaPayload } from '@message/encode/media-payload'
 export { unpadPkcs7, writeRandomPadMax16 } from '@message/encode/padding'
@@ -501,3 +529,14 @@ export type {
 } from '@protocol'
 export { proto } from '@proto'
 export type { Proto } from '@proto'
+
+export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client'
+export type {
+    WaCatalogErrorCode,
+    WaCatalogImage,
+    WaCatalogVideo,
+    WaCatalogProduct,
+    WaCatalogQueryOptions,
+    WaCatalogPageOptions,
+    WaCatalogPage
+} from '@client'

@@ -2376,6 +2376,28 @@ test('disallowed-list entries prefer the username identifier under lid addressin
     })
 })
 
+for (const kind of ['catalog_message', 'cta_catalog'] as const) {
+    test(`catalog native flow uses ${kind} without the mixed version`, () => {
+        assert.deepEqual(buildButtonAddonNode(kind), {
+            tag: 'biz',
+            attrs: {},
+            content: [
+                {
+                    tag: 'interactive',
+                    attrs: { type: 'native_flow', v: '1' },
+                    content: [
+                        {
+                            tag: 'native_flow',
+                            attrs: { name: kind },
+                            content: undefined
+                        }
+                    ]
+                }
+            ]
+        })
+    })
+}
+
 test('mergeMetaNodeAttrs adds attributes to the existing meta node instead of a second one', () => {
     const biz = buildButtonAddonNode('list')
     const merged = mergeMetaNodeAttrs([buildMetaNode({ polltype: 'creation' }), biz], {

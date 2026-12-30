@@ -8,7 +8,7 @@ import {
     parsePreOnboardingSetupData,
     parseProcessAuthChallengeData,
     type WaCoexProcessAuthChallengeInput
-} from '@client/coex/graph-operations'
+} from '@client/graph/coex-operations'
 import { WA_COEX_GRAPH_DOC_IDS } from '@protocol/coex-graph'
 
 const AUTH_INPUT: WaCoexProcessAuthChallengeInput = {

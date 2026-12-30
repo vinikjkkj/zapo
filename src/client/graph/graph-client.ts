@@ -2,7 +2,7 @@ import http from 'node:http'
 import https from 'node:https'
 
 import type { Logger } from '@infra/log/types'
-import { WA_COEX_GRAPH } from '@protocol/coex-graph'
+import { WA_META_GRAPH } from '@protocol/meta-graph'
 import { toProxyAgent, toProxyDispatcher } from '@transport/proxy'
 import type { WaProxyAgent, WaProxyTransport } from '@transport/types'
 import { concatBytes, readAllBytes, TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
@@ -10,7 +10,7 @@ import { tryAsNumber, tryAsRecord, tryAsString } from '@util/coercion'
 import { toError } from '@util/primitives'
 
 const DEFAULT_TIMEOUT_MS = 30_000
-const MAX_RESPONSE_BYTES = 1_048_576
+const DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
 const DOC_ID_PATTERN = /^[1-9]\d{0,19}$/
 
 export type WaMetaGraphErrorCode =
@@ -23,6 +23,8 @@ export type WaMetaGraphErrorCode =
 export interface WaMetaGraphErrorEntry {
     readonly message: string
     readonly errorCode: number
+    /** Top-level numeric `code`, the one the catalog queries report. */
+    readonly code?: number
 }
 
 /**
@@ -35,6 +37,7 @@ export class WaMetaGraphError extends Error {
     public readonly httpStatus: number | undefined
     public readonly errorCode: number | undefined
     public readonly errors: readonly WaMetaGraphErrorEntry[]
+    public readonly timedOut: boolean
 
     public constructor(
         code: WaMetaGraphErrorCode,
@@ -42,6 +45,7 @@ export class WaMetaGraphError extends Error {
         details: {
             readonly httpStatus?: number
             readonly errors?: readonly WaMetaGraphErrorEntry[]
+            readonly timedOut?: boolean
         } = {}
     ) {
         super(message)
@@ -50,6 +54,7 @@ export class WaMetaGraphError extends Error {
         this.httpStatus = details.httpStatus
         this.errors = details.errors ?? []
         this.errorCode = this.errors[0]?.errorCode
+        this.timedOut = details.timedOut ?? false
     }
 
     public get isOAuthError(): boolean {
@@ -71,6 +76,8 @@ export interface WaMetaGraphClientOptions {
     /** Extra request headers, merged over `content-type: application/json`. */
     readonly headers?: Readonly<Record<string, string>>
     readonly timeoutMs?: number
+    /** Answers past this size fail. Defaults to 1 MiB. */
+    readonly maxResponseBytes?: number
     /** Replaces the global `fetch` used on the dispatcher path. */
     readonly fetch?: typeof fetch
 }
@@ -81,7 +88,24 @@ export interface WaMetaGraphRequest {
     readonly variables: Readonly<Record<string, unknown>>
     /** @sensitive Meta access token; sent in the body, never logged. */
     readonly accessToken: string
+    /** Overrides the client endpoint. */
+    readonly endpoint?: string
+    /** Overrides the client `lang`. */
+    readonly lang?: string
+    /** Sent as `locale` in place of `lang`. */
+    readonly locale?: string
+    /** Writes the doc id as a JSON string, as WhatsApp Web does. */
+    readonly docIdAsString?: boolean
     readonly signal?: AbortSignal
+}
+
+interface GraphHttpCall {
+    readonly endpoint: string
+    readonly headers: Readonly<Record<string, string>>
+    readonly body: Uint8Array
+    readonly signal: AbortSignal
+    /** Reports the status as soon as the headers arrive, before the body is read. */
+    readonly onStatus: (status: number) => void
 }
 
 interface RawGraphResponse {
@@ -90,9 +114,9 @@ interface RawGraphResponse {
 }
 
 /**
- * Minimal client for the authenticated GraphQL endpoint the Business app uses
- * during coexistence onboarding. The `doc_id` is written into the JSON body as
- * a bare integer literal, because its digits do not survive a `Number`.
+ * Minimal client for Meta's persisted GraphQL queries, shared by the coexistence
+ * onboarding and the catalog. The `doc_id` is written into the JSON body as a bare
+ * integer literal by default, because its digits do not survive a `Number`.
  */
 export class WaMetaGraphClient {
     private readonly logger: Logger | undefined
@@ -101,15 +125,17 @@ export class WaMetaGraphClient {
     private readonly lang: string
     private readonly headers: Readonly<Record<string, string>>
     private readonly timeoutMs: number
+    private readonly maxResponseBytes: number
     private readonly fetchImpl: typeof fetch | undefined
 
     public constructor(options: WaMetaGraphClientOptions = {}) {
         this.logger = options.logger
         this.proxy = options.proxy
-        this.endpoint = options.endpoint ?? WA_COEX_GRAPH.ENDPOINT
-        this.lang = options.lang ?? WA_COEX_GRAPH.DEFAULT_LANG
+        this.endpoint = options.endpoint ?? WA_META_GRAPH.ENDPOINT
+        this.lang = options.lang ?? WA_META_GRAPH.DEFAULT_LANG
         this.headers = lowercaseHeaders(options.headers)
         this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+        this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
         this.fetchImpl = options.fetch
     }
 
@@ -127,13 +153,25 @@ export class WaMetaGraphClient {
 
         this.logger?.debug('meta graph request', { docId: request.docId })
         let raw: RawGraphResponse
+        let httpStatus: number | undefined
         try {
-            raw = await this.post(headers, body, signal)
+            raw = await this.post({
+                endpoint: request.endpoint ?? this.endpoint,
+                headers,
+                body,
+                signal,
+                onStatus: (status) => {
+                    httpStatus = status
+                }
+            })
         } catch (error) {
             const message = timeout.aborted
                 ? `meta graph request timed out after ${this.timeoutMs}ms`
                 : `meta graph request failed: ${toError(error).message}`
-            throw new WaMetaGraphError('request_failed', message)
+            throw new WaMetaGraphError('request_failed', message, {
+                httpStatus,
+                timedOut: timeout.aborted
+            })
         }
         this.logger?.debug('meta graph response', { docId: request.docId, status: raw.status })
         return parseGraphResponse(raw)
@@ -143,36 +181,34 @@ export class WaMetaGraphClient {
         if (!DOC_ID_PATTERN.test(request.docId)) {
             throw new Error('graph doc id must be a positive integer written as digits')
         }
+        const docId = request.docIdAsString ? JSON.stringify(request.docId) : request.docId
+        const language =
+            request.locale === undefined
+                ? `"lang":${JSON.stringify(request.lang ?? this.lang)}`
+                : `"locale":${JSON.stringify(request.locale)}`
         return (
             `{"variables":${JSON.stringify(request.variables)}` +
             `,"access_token":${JSON.stringify(request.accessToken)}` +
-            `,"doc_id":${request.docId}` +
-            `,"lang":${JSON.stringify(this.lang)}}`
+            `,"doc_id":${docId},${language}}`
         )
     }
 
-    private async post(
-        headers: Readonly<Record<string, string>>,
-        body: Uint8Array,
-        signal: AbortSignal
-    ): Promise<RawGraphResponse> {
+    private async post(call: GraphHttpCall): Promise<RawGraphResponse> {
         const dispatcher = toProxyDispatcher(this.proxy)
         if (dispatcher) {
-            return this.postWithFetch(headers, body, signal, dispatcher)
+            return this.postWithFetch(call, dispatcher)
         }
-        return this.postWithNode(headers, body, signal, toProxyAgent(this.proxy))
+        return this.postWithNode(call, toProxyAgent(this.proxy))
     }
 
     private postWithNode(
-        headers: Readonly<Record<string, string>>,
-        body: Uint8Array,
-        signal: AbortSignal,
+        { endpoint, headers, body, signal, onStatus }: GraphHttpCall,
         agent: WaProxyAgent | undefined
     ): Promise<RawGraphResponse> {
-        const transport = this.endpoint.startsWith('http://') ? http : https
+        const transport = endpoint.startsWith('http://') ? http : https
         return new Promise<RawGraphResponse>((resolve, reject) => {
             const req = transport.request(
-                this.endpoint,
+                endpoint,
                 {
                     method: 'POST',
                     headers: { ...headers, 'content-length': String(body.byteLength) },
@@ -180,12 +216,10 @@ export class WaMetaGraphClient {
                     signal
                 },
                 (res) => {
-                    readAllBytes(res, { maxBytes: MAX_RESPONSE_BYTES }).then(
-                        (bytes) =>
-                            resolve({
-                                status: res.statusCode ?? 0,
-                                text: TEXT_DECODER.decode(bytes)
-                            }),
+                    const status = res.statusCode ?? 0
+                    onStatus(status)
+                    readAllBytes(res, { maxBytes: this.maxResponseBytes }).then(
+                        (bytes) => resolve({ status, text: TEXT_DECODER.decode(bytes) }),
                         (error) => reject(toError(error))
                     )
                 }
@@ -196,9 +230,7 @@ export class WaMetaGraphClient {
     }
 
     private async postWithFetch(
-        headers: Readonly<Record<string, string>>,
-        body: Uint8Array,
-        signal: AbortSignal,
+        { endpoint, headers, body, signal, onStatus }: GraphHttpCall,
         dispatcher: unknown
     ): Promise<RawGraphResponse> {
         const init = {
@@ -209,13 +241,20 @@ export class WaMetaGraphClient {
             dispatcher,
             redirect: 'manual'
         } as RequestInit
-        const response = await (this.fetchImpl ?? fetch)(this.endpoint, init)
-        return { status: response.status, text: await readBoundedText(response.body) }
+        const response = await (this.fetchImpl ?? fetch)(endpoint, init)
+        onStatus(response.status)
+        return {
+            status: response.status,
+            text: await readBoundedText(response.body, this.maxResponseBytes)
+        }
     }
 }
 
 /** Reads a web stream to text, aborting once it passes the response size cap. */
-async function readBoundedText(body: ReadableStream<Uint8Array> | null): Promise<string> {
+async function readBoundedText(
+    body: ReadableStream<Uint8Array> | null,
+    maxBytes: number
+): Promise<string> {
     if (!body) {
         return ''
     }
@@ -228,9 +267,9 @@ async function readBoundedText(body: ReadableStream<Uint8Array> | null): Promise
             return TEXT_DECODER.decode(concatBytes(chunks))
         }
         total += value.byteLength
-        if (total > MAX_RESPONSE_BYTES) {
+        if (total > maxBytes) {
             await reader.cancel()
-            throw new Error(`stream exceeded max bytes limit (${MAX_RESPONSE_BYTES})`)
+            throw new Error(`stream exceeded max bytes limit (${maxBytes})`)
         }
         chunks.push(value)
     }
@@ -266,7 +305,7 @@ function parseGraphResponse(raw: RawGraphResponse): Readonly<Record<string, unkn
     }
     const errors = readGraphErrors(root)
     if (errors.length > 0) {
-        const oauth = errors.some((entry) => entry.errorCode === WA_COEX_GRAPH.OAUTH_ERROR_CODE)
+        const oauth = errors.some((entry) => entry.errorCode === WA_META_GRAPH.OAUTH_ERROR_CODE)
         throw new WaMetaGraphError(
             oauth ? 'oauth_error' : 'graphql_error',
             `meta graph error ${errors[0].errorCode}: ${errors[0].message}`,
@@ -298,7 +337,8 @@ function readGraphErrors(root: Readonly<Record<string, unknown>>): WaMetaGraphEr
             const extensions = tryAsRecord(record?.extensions)
             entries.push({
                 message: tryAsString(record?.message) ?? 'unknown graphql error',
-                errorCode: tryAsNumber(extensions?.error_code) ?? WA_COEX_GRAPH.DEFAULT_ERROR_CODE
+                errorCode: tryAsNumber(extensions?.error_code) ?? WA_META_GRAPH.DEFAULT_ERROR_CODE,
+                ...topLevelCode(record)
             })
         }
     }
@@ -307,8 +347,16 @@ function readGraphErrors(root: Readonly<Record<string, unknown>>): WaMetaGraphEr
         const record = tryAsRecord(simple)
         entries.push({
             message: tryAsString(record?.message) ?? tryAsString(simple) ?? 'unknown graph error',
-            errorCode: tryAsNumber(record?.code) ?? WA_COEX_GRAPH.DEFAULT_ERROR_CODE
+            errorCode: tryAsNumber(record?.code) ?? WA_META_GRAPH.DEFAULT_ERROR_CODE,
+            ...topLevelCode(record)
         })
     }
     return entries
+}
+
+function topLevelCode(record: Readonly<Record<string, unknown>> | null | undefined): {
+    readonly code?: number
+} {
+    const code = tryAsNumber(record?.code)
+    return code === undefined || code === null ? {} : { code }
 }

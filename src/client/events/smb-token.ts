@@ -1,8 +1,5 @@
-import {
-    WA_COEX_SMB_IQ,
-    WA_COEX_SMB_NODE_TAGS,
-    WA_COEX_SMB_RECOVERY_NONCE_USE_CASE
-} from '@protocol/coex-graph'
+import { WA_COEX_SMB_NODE_TAGS, WA_COEX_SMB_RECOVERY_NONCE_USE_CASE } from '@protocol/coex-graph'
+import { WA_DEFAULTS } from '@protocol/defaults'
 import { WA_NODE_TAGS } from '@protocol/nodes'
 import { WA_NOTIFICATION_TYPES } from '@protocol/notification'
 import { findNodeChild, getFirstNodeChild, getNodeTextContent } from '@transport/node/helpers'
@@ -19,50 +16,44 @@ export interface WaSmbSession {
     readonly accessToken: string
 }
 
-/** True when the nonce request answer is `<result status="Success"/>`. */
-export function isSmbNonceRequestAccepted(node: BinaryNode): boolean {
-    const result = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.RESULT)
-    return result?.attrs.status === WA_COEX_SMB_IQ.NONCE_REQUEST_ACCEPTED_STATUS
+/** Reads the `status` of the nonce request answer. */
+export function parseSmbNonceRequestStatus(node: BinaryNode): string | undefined {
+    return findNodeChild(node, WA_COEX_SMB_NODE_TAGS.RESULT)?.attrs.status
 }
 
 /**
- * Reads the nonce out of a `business` notification that carries
- * `<wa_ad_account_nonce>`, or `null` when `node` is anything else.
+ * Reads the account nonce from its server `business` notification
+ * (`<wa_ad_account_nonce>`) or `ib` bulletin (`<recovery_nonce use_case="547">`).
+ * Returns `null` for any other node and an empty string when the nonce is missing.
  */
-export function parseSmbNonceNotification(node: BinaryNode): string | null {
+export function parseSmbNonce(node: BinaryNode): string | null {
     if (
-        node.tag !== WA_NODE_TAGS.NOTIFICATION ||
-        node.attrs.type !== WA_NOTIFICATION_TYPES.BUSINESS
+        node.tag === WA_NODE_TAGS.NOTIFICATION &&
+        node.attrs.type === WA_NOTIFICATION_TYPES.BUSINESS &&
+        node.attrs.from === WA_DEFAULTS.HOST_DOMAIN
     ) {
-        return null
+        const nonceNode = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.AD_ACCOUNT_NONCE)
+        return nonceNode ? (getNodeTextContent(nonceNode)?.trim() ?? '') : null
     }
-    const nonceNode = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.AD_ACCOUNT_NONCE)
-    return getNodeTextContent(nonceNode)?.trim() || null
-}
-
-/**
- * Reads the nonce out of an `ib` bulletin carrying
- * `<recovery_nonce code use_case="547"/>`, or `null` when `node` is anything
- * else (other use cases belong to other flows).
- */
-export function parseSmbRecoveryNonceBulletin(node: BinaryNode): string | null {
-    if (node.tag !== WA_NODE_TAGS.INFO_BULLETIN) {
-        return null
+    if (
+        node.tag === WA_NODE_TAGS.INFO_BULLETIN &&
+        (node.attrs.from === undefined || node.attrs.from === WA_DEFAULTS.HOST_DOMAIN)
+    ) {
+        const recovery = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.RECOVERY_NONCE)
+        return recovery?.attrs.use_case === WA_COEX_SMB_RECOVERY_NONCE_USE_CASE
+            ? (recovery.attrs.code?.trim() ?? '')
+            : null
     }
-    const recovery = findNodeChild(node, WA_COEX_SMB_NODE_TAGS.RECOVERY_NONCE)
-    if (recovery?.attrs.use_case !== WA_COEX_SMB_RECOVERY_NONCE_USE_CASE) {
-        return null
-    }
-    return recovery.attrs.code?.trim() || null
+    return null
 }
 
 /**
  * Parses the successful token response into a {@link WaSmbSession}. The three
  * pieces may sit directly under the `iq` or under one wrapper child. The cookies
- * must be present, as the app requires them, but their value is not kept.
+ * must be present, but their value is neither checked nor kept.
  *
  * @throws when any of `business_person`, `access_token` or `session_cookies`
- * is missing or empty.
+ * is missing, or when the id or the token is empty.
  */
 export function parseSmbSessionResult(node: BinaryNode): WaSmbSession {
     const wrapper = getFirstNodeChild(node)
@@ -77,7 +68,7 @@ export function parseSmbSessionResult(node: BinaryNode): WaSmbSession {
     if (!accessToken) {
         throw new Error('smb token response is missing access_token')
     }
-    if (!getNodeTextContent(locate(WA_COEX_SMB_NODE_TAGS.SESSION_COOKIES))?.trim()) {
+    if (!locate(WA_COEX_SMB_NODE_TAGS.SESSION_COOKIES)) {
         throw new Error('smb token response is missing session_cookies')
     }
     return { businessPersonId, accessToken }

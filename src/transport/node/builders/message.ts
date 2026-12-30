@@ -1,4 +1,4 @@
-import type { WaButtonAddonKind } from '@message/encode/content'
+import type { WaButtonAddonKind, WaNativeFlowExtensionsMetadata } from '@message/encode/content'
 import {
     WA_MESSAGE_TAGS,
     WA_MESSAGE_TYPES,
@@ -200,7 +200,10 @@ function pushOptionalNodes(
     }
 }
 
-export function buildButtonAddonNode(kind: WaButtonAddonKind): BinaryNode {
+export function buildButtonAddonNode(
+    kind: WaButtonAddonKind,
+    extensionsMetadata?: WaNativeFlowExtensionsMetadata | null
+): BinaryNode {
     if (kind === 'list') {
         return {
             tag: WA_NODE_TAGS.BIZ,
@@ -230,7 +233,19 @@ export function buildButtonAddonNode(kind: WaButtonAddonKind): BinaryNode {
                     {
                         tag: WA_NODE_TAGS.NATIVE_FLOW,
                         attrs: nativeFlowAttrs,
-                        content: undefined
+                        content: extensionsMetadata
+                            ? [
+                                  {
+                                      tag: WA_NODE_TAGS.EXTENSIONS_METADATA,
+                                      attrs: {
+                                          well_version: extensionsMetadata.well_version,
+                                          flow_message_version:
+                                              extensionsMetadata.flow_message_version
+                                      },
+                                      content: undefined
+                                  }
+                              ]
+                            : undefined
                     }
                 ]
             }

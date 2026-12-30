@@ -3,6 +3,7 @@ import type {
     WaSetStatusPrivacyInput
 } from '@client/coordinators/WaAppStateMutationCoordinator'
 import type { WaSendMessageOptions } from '@client/types'
+import { isSendBusinessMessage } from '@message/encode/content'
 import type {
     WaMessageBuildResult,
     WaMessagePublishResult,
@@ -39,7 +40,7 @@ export interface WaStatusCoordinator {
     readonly setPrivacy: (input: WaSetStatusPrivacyInput) => Promise<void>
     /** Mutes or unmutes a specific contact's status broadcasts. */
     readonly setUserMuted: (jid: string, muted: boolean) => Promise<void>
-    /** Publishes a status broadcast to the given recipients. */
+    /** Publishes a status broadcast to the given recipients. Typed business content is rejected. */
     readonly send: (input: WaSendStatusInput) => Promise<WaMessagePublishResult>
     /** Revokes a previously-published status broadcast. */
     readonly revokeStatus: (input: {
@@ -56,6 +57,11 @@ export function createStatusCoordinator(options: WaStatusCoordinatorOptions): Wa
         setPrivacy: (input) => options.appStateMutations.setStatusPrivacy(input),
         setUserMuted: (jid, muted) => options.appStateMutations.setUserStatusMute(jid, muted),
         send: async (input) => {
+            if (isSendBusinessMessage(input.content)) {
+                throw new Error(
+                    `status sends do not accept typed business content: ${input.content.type}`
+                )
+            }
             const built = await options.buildMessageContent(input.content)
             const message =
                 built.message.conversation && !built.message.extendedTextMessage

@@ -137,3 +137,26 @@ test('status coordinator revokeStatus emits a REVOKE protocolMessage for status@
     assert.equal(captured.protocolMessage?.key?.fromMe, true)
     assert.equal(captured.protocolMessage?.key?.remoteJid, 'status@broadcast')
 })
+
+test('status send rejects typed business content before building it', async () => {
+    let calls = 0
+    const coordinator = createStatusCoordinator({
+        appStateMutations: createFakeAppStateMutations(),
+        buildMessageContent: async () => {
+            calls += 1
+            return { message: {} }
+        },
+        publishStatusMessage: async () => {
+            calls += 1
+            return fakePublishResult('unused')
+        }
+    })
+    await assert.rejects(
+        coordinator.send({
+            recipients: ['1@lid'],
+            content: { type: 'catalog', text: 'Browse' }
+        }),
+        /status sends do not accept typed business content: catalog/
+    )
+    assert.equal(calls, 0)
+})

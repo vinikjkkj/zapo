@@ -3,7 +3,6 @@ import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/type
 import { isHostedAdvAccount } from '@auth/account-type'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
-import { WaMetaGraphClient } from '@client/coex/graph-client'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { WaAbPropsCoordinator } from '@client/coordinators/WaAbPropsCoordinator'
@@ -15,7 +14,7 @@ import {
 } from '@client/coordinators/WaBroadcastListCoordinator'
 import {
     createBusinessCoordinator,
-    type WaBusinessCoordinator
+    type WaBusinessCoordinatorRuntime
 } from '@client/coordinators/WaBusinessCoordinator'
 import { WaCoexGraphCoordinator } from '@client/coordinators/WaCoexGraphCoordinator'
 import {
@@ -54,6 +53,7 @@ import {
     type WaProfileCoordinator
 } from '@client/coordinators/WaProfileCoordinator'
 import { WaRetryCoordinator } from '@client/coordinators/WaRetryCoordinator'
+import { WaSmbSessionCoordinator } from '@client/coordinators/WaSmbSessionCoordinator'
 import {
     createStatusCoordinator,
     type WaStatusCoordinator
@@ -68,6 +68,7 @@ import { handleDirtyBits, parseDirtyBits } from '@client/events/dirty'
 import { parseIdentityChangeNotification } from '@client/events/identity'
 import { parsePrivacyTokenNotification } from '@client/events/privacy-token'
 import { parseOwnUsernameNotification } from '@client/events/username'
+import { WaMetaGraphClient } from '@client/graph/graph-client'
 import { createStoreCoexHistorySource } from '@client/messaging/coex-history'
 import { createDeviceFanoutResolver } from '@client/messaging/fanout'
 import { createGroupMetadataCache } from '@client/messaging/group-metadata'
@@ -105,6 +106,7 @@ import {
 } from '@message/primitives/peer-data-operation'
 import type { WaSendTextMessage } from '@message/types'
 import { WaMessageClient } from '@message/WaMessageClient'
+import { WA_CATALOG } from '@protocol/catalog'
 import {
     resolveWaDeviceIdentity,
     WA_DEFAULTS,
@@ -232,7 +234,7 @@ export interface WaClientDependencies {
     readonly newsletterCoordinator: WaNewsletterCoordinator
     readonly privacyCoordinator: WaPrivacyCoordinatorRuntime
     readonly profileCoordinator: WaProfileCoordinator
-    readonly businessCoordinator: WaBusinessCoordinator
+    readonly businessCoordinator: WaBusinessCoordinatorRuntime
     readonly botCoordinator: WaBotCoordinator
     readonly emailCoordinator: WaEmailCoordinator
     readonly receiptQueue: WaReceiptQueue
@@ -241,8 +243,10 @@ export interface WaClientDependencies {
     readonly abPropsCoordinator: WaAbPropsCoordinator
     readonly peerDataOperation: PeerDataOperationRequester
     readonly mobileCoordinator: WaMobileCoordinator
-    /** Internal: SMB token and Meta Graph operations of the coexistence onboarding. */
+    /** Internal: Meta Graph operations of the coexistence onboarding. */
     readonly coexGraphCoordinator: WaCoexGraphCoordinator
+    /** Internal: Meta access token shared by the coexistence and catalog calls. */
+    readonly smbSessionCoordinator: WaSmbSessionCoordinator
     readonly isMobilePrimary: () => boolean
     /** `true` for a mobile-primary session whose account is flagged hosted (coex). */
     readonly isHostedPrimary: () => boolean
@@ -271,10 +275,12 @@ function validateProxyOptions(options: WaClientOptions): void {
         readonly ws?: unknown
         readonly mediaUpload?: unknown
         readonly mediaDownload?: unknown
+        readonly graph?: unknown
     }
     assertProxyTransport(proxy?.ws, 'proxy.ws')
     assertProxyTransport(proxy?.mediaUpload, 'proxy.mediaUpload')
     assertProxyTransport(proxy?.mediaDownload, 'proxy.mediaDownload')
+    assertProxyTransport(proxy?.graph, 'proxy.graph')
 }
 
 export function resolveWaClientBase(options: WaClientOptions, logger: Logger): WaClientBase {
@@ -705,7 +711,34 @@ export function buildWaClientDependencies(input: {
         emitPrivacy: (event) => runtime.emitEvent('privacy', event)
     })
 
+    const smbSessionCoordinator = new WaSmbSessionCoordinator({
+        logger,
+        authClient,
+        queryWithContext: runtime.queryWithContext,
+        sendNode: runtime.sendNode,
+        isMobilePrimary
+    })
+
+    const graphProxy =
+        options.proxy?.graph ??
+        options.proxy?.ws ??
+        options.proxy?.mediaUpload ??
+        options.proxy?.mediaDownload
+
     const businessCoordinator = createBusinessCoordinator({
+        smbSession: smbSessionCoordinator,
+        isOwnJid: (jid) => {
+            const credentials = getCurrentCredentials()
+            return isOwnAccountJid(jid, credentials?.meJid, credentials?.meLid)
+        },
+        isConnected: () => connectionManager?.isConnected() ?? false,
+        catalogGraph: new WaMetaGraphClient({
+            logger,
+            proxy: graphProxy,
+            headers: { accept: 'application/json' },
+            timeoutMs: WA_CATALOG.QUERY_TIMEOUT_MS,
+            maxResponseBytes: WA_CATALOG.MAX_RESPONSE_BYTES
+        }),
         queryWithContext: runtime.queryWithContext,
         mediaTransfer,
         getMediaConn: () => getClientMediaConn(mediaMessageBuildOptions),
@@ -1189,6 +1222,18 @@ export function buildWaClientDependencies(input: {
 
     incomingNode.registerIncomingHandler({
         tag: WA_NODE_TAGS.NOTIFICATION,
+        subtype: WA_NOTIFICATION_TYPES.BUSINESS,
+        prepend: true,
+        handler: (node) => smbSessionCoordinator.handleNonceNode(node)
+    })
+    incomingNode.registerIncomingHandler({
+        tag: WA_NODE_TAGS.INFO_BULLETIN,
+        prepend: true,
+        handler: (node) => smbSessionCoordinator.handleNonceNode(node)
+    })
+
+    incomingNode.registerIncomingHandler({
+        tag: WA_NODE_TAGS.NOTIFICATION,
         subtype: WA_NOTIFICATION_TYPES.NEWSLETTER,
         prepend: true,
         // eslint-disable-next-line @typescript-eslint/require-await
@@ -1570,11 +1615,8 @@ export function buildWaClientDependencies(input: {
     const coexGraphCoordinator = new WaCoexGraphCoordinator({
         logger,
         authClient,
-        queryWithContext: runtime.queryWithContext,
-        sendNode: runtime.sendNode,
-        registerIncomingHandler: (registration) =>
-            incomingNode.registerIncomingHandler(registration),
-        graphClient: new WaMetaGraphClient({ logger, proxy: options.proxy?.ws })
+        smbSession: smbSessionCoordinator,
+        graphClient: new WaMetaGraphClient({ logger, proxy: graphProxy })
     })
 
     const mobileCoordinator = new WaMobileCoordinator({
@@ -1673,6 +1715,7 @@ export function buildWaClientDependencies(input: {
         peerDataOperation,
         mobileCoordinator,
         coexGraphCoordinator,
+        smbSessionCoordinator,
         isMobilePrimary,
         isHostedPrimary
     }

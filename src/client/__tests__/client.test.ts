@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Agent as HttpsAgent } from 'node:https'
 import test, { type TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
@@ -738,6 +739,82 @@ test('buildWaClientDependencies wires privacy coordinator', () => {
 
     const dependencies = buildWaClientDependencies({ base, runtime })
     assert.equal(typeof dependencies.privacyCoordinator.getPrivacySettings, 'function')
+})
+
+test('proxy.graph carries the catalog and the coexistence requests, with the other proxies as fallback', async () => {
+    const recorder = (name: string, seen: string[]) =>
+        Object.assign(new HttpsAgent(), {
+            addRequest: (
+                request: { emit: (event: 'error', error: Error) => boolean },
+                { host }: { readonly host?: string }
+            ) => {
+                seen.push(`${name} ${host}`)
+                process.nextTick(() => request.emit('error', new Error('proxy reached')))
+            }
+        })
+    for (const [names, expected] of [
+        [['ws', 'graph'], 'graph'],
+        [['mediaUpload', 'ws'], 'ws'],
+        [['mediaDownload'], 'mediaDownload']
+    ] as const) {
+        const seen: string[] = []
+        const proxy = Object.fromEntries(names.map((name) => [name, recorder(name, seen)]))
+
+        const sessionStore = {
+            auth: {} as never,
+            signal: {} as never,
+            senderKey: {} as never,
+            appState: {} as never,
+            messages: {} as never,
+            threads: {} as never,
+            contacts: {} as never,
+            retry: {} as never,
+            groupMetadata: {} as never,
+            deviceList: {} as never,
+            privacyToken: {} as never
+        }
+        const options = {
+            store: {
+                session: () => sessionStore
+            },
+            sessionId: 'session',
+            proxy
+        } as unknown as WaClientOptions
+
+        const base = resolveWaClientBase(options, createNoopLogger())
+        const runtime = {
+            sendNode: async (_node: BinaryNode) => undefined,
+            query: async (_node: BinaryNode) =>
+                ({ tag: 'iq', attrs: { type: 'result' } }) as BinaryNode,
+            queryWithContext: async (_context: string, _node: BinaryNode) =>
+                ({ tag: 'iq', attrs: { type: 'result' } }) as BinaryNode,
+            syncAppState: async () => undefined,
+            syncAppStateWithOptions: async () => ({ collections: [] }) as never,
+            emitEvent: (() => undefined) as never,
+            handleIncomingMessageEvent: async () => undefined,
+            handleError: (_error: Error) => undefined,
+            handleIncomingFrame: async (_frame: Uint8Array) => undefined,
+            clearStoredState: async () => undefined,
+            resumeIncomingEvents: () => undefined,
+            subscribeProtocolMessage: () => () => undefined,
+            hasEventListener: () => false,
+            persistContact: () => undefined
+        }
+
+        const dependencies = buildWaClientDependencies({ base, runtime })
+        dependencies.connectionManager.isConnected = () => true
+        dependencies.smbSessionCoordinator.getSession = async () => ({
+            businessPersonId: '1',
+            accessToken: 'test-token'
+        })
+        dependencies.authClient.getCurrentCredentials = () =>
+            ({ meJid: '5511999999999@s.whatsapp.net' }) as WaAuthCredentials
+        await assert.rejects(
+            dependencies.businessCoordinator.getCatalog('5511888888888@s.whatsapp.net')
+        )
+        await assert.rejects(dependencies.coexGraphCoordinator.callGraph('1', {}))
+        assert.deepEqual(seen, [`${expected} graph.whatsapp.com`, `${expected} graph.facebook.com`])
+    }
 })
 
 test('buildWaClientDependencies wires trusted contact token AB prop overrides', () => {

@@ -31,11 +31,13 @@ import {
 import {
     isLiveLocationMessage,
     isSendAddonCryptoMessage,
+    isSendBusinessMessage,
     isSendMediaMessage,
     isSendTextMessage,
     isSendUnscheduleMessage,
     needsSecretPersistence,
     resolveMessageTarget,
+    resolveNativeFlowExtensionsMetadata,
     resolveOutboundMessageAttrs,
     unwrapMessage,
     type WaOutboundMessageAttrs,
@@ -563,7 +565,10 @@ export class WaMessageDispatchCoordinator {
             })
         } else {
             ;[built, sendOptions] = await Promise.all([
-                this.deps.buildMessageContent(contentToBuild, { to: recipientJid }),
+                this.deps.buildMessageContent(contentToBuild, {
+                    to: recipientJid,
+                    meJid: this.deps.getCurrentCredentials()?.meJid
+                }),
                 this.withResolvedMessageId(options)
             ])
         }
@@ -590,14 +595,19 @@ export class WaMessageDispatchCoordinator {
         const autoInjectDisabled = isGroupRecipient
             ? options.disableGroupEphemeralAutoInject
             : options.disableDirectEphemeralAutoInject
-        if (optionsCtx?.expirationSeconds === undefined && !autoInjectDisabled) {
+        const contentCtx = pickContentContextInfo(content)
+        if (
+            optionsCtx?.expirationSeconds === undefined &&
+            contentCtx?.expirationSeconds === undefined &&
+            !autoInjectDisabled
+        ) {
             optionsCtx = {
                 ...(await this.resolveChatEphemeral(directRecipientJid)),
                 ...optionsCtx
             }
         }
         const ctx = resolveSendContextInfo({
-            contentLevel: pickContentContextInfo(content),
+            contentLevel: contentCtx,
             optionsLevel: optionsCtx,
             quote: options.quote,
             forward: options.forward,
@@ -725,7 +735,14 @@ export class WaMessageDispatchCoordinator {
             ? resolveOutboundMessageAttrs(messageWithSecret)
             : outboundAttrs
         const buttonAddonKind = contentAttrs.buttonAddonKind
-        const buttonAddonNode = buttonAddonKind ? buildButtonAddonNode(buttonAddonKind) : undefined
+        const buttonAddonNode = buttonAddonKind
+            ? buildButtonAddonNode(
+                  buttonAddonKind,
+                  buttonAddonKind === 'interactive'
+                      ? resolveNativeFlowExtensionsMetadata(messageWithSecret)
+                      : null
+              )
+            : undefined
         const { type, mediatype } = resolveOutboundStanzaShape(contentAttrs, isGroup)
         const edit = contentAttrs.edit ?? undefined
         const metaAttrs = contentAttrs.metaAttrs
@@ -766,8 +783,12 @@ export class WaMessageDispatchCoordinator {
                   envelope,
                   peerRecipientPn
               )
-        const withUpload = upload ? { ...publishResult, upload } : publishResult
-        return schedule ? { ...withUpload, schedule } : withUpload
+        return {
+            ...publishResult,
+            ...(upload ? { upload } : {}),
+            ...(schedule ? { schedule } : {}),
+            ...(built.flowToken !== undefined ? { flowToken: built.flowToken } : {})
+        }
     }
 
     /**
@@ -2241,7 +2262,11 @@ export class WaMessageDispatchCoordinator {
 
 function pickContentContextInfo(content: WaSendMessageContent): WaSendContextInfo | undefined {
     if (typeof content !== 'object' || content === null) return undefined
-    if (isSendTextMessage(content) || isSendMediaMessage(content)) {
+    if (
+        isSendTextMessage(content) ||
+        isSendMediaMessage(content) ||
+        isSendBusinessMessage(content)
+    ) {
         return content.contextInfo
     }
     return undefined

@@ -3,7 +3,7 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { WaMetaGraphClient, WaMetaGraphError } from '@client/coex/graph-client'
+import { WaMetaGraphClient, WaMetaGraphError } from '@client/graph/graph-client'
 import type { WaProxyTransport } from '@transport/types'
 
 interface CapturedRequest {
@@ -368,3 +368,64 @@ test('execute rejects an oversized answer on the dispatcher path too', async () 
         }
     )
 })
+
+test('execute takes the endpoint, language field and doc id format per request', async () => {
+    await withServer(
+        () => ({ status: 200, body: '{"data":{}}' }),
+        async (endpoint, requests) => {
+            const client = new WaMetaGraphClient({ endpoint: 'http://127.0.0.1:1/graphql' })
+            const base = { docId: DOC_ID, variables: {}, accessToken: 't', endpoint }
+            await client.execute({ ...base, docIdAsString: true, lang: 'pt_BR' })
+            await client.execute({ ...base, docIdAsString: true, locale: 'pt_BR' })
+            assert.deepEqual(
+                requests.map((request) => request.body),
+                [
+                    `{"variables":{},"access_token":"t","doc_id":"${DOC_ID}","lang":"pt_BR"}`,
+                    `{"variables":{},"access_token":"t","doc_id":"${DOC_ID}","locale":"pt_BR"}`
+                ]
+            )
+        }
+    )
+})
+
+for (const mode of ['timeout', 'abort', 'reset'] as const) {
+    test(`execute ends an unfinished body on ${mode} and keeps the status`, async () => {
+        let onClosed!: () => void
+        let onReading!: (breakBody: () => void) => void
+        const closed = new Promise<void>((resolve) => (onClosed = resolve))
+        const reading = new Promise<() => void>((resolve) => (onReading = resolve))
+        const server = http.createServer((_req, res) => {
+            res.on('close', onClosed)
+            res.writeHead(503)
+            res.write('{"data":')
+            onReading(() => res.destroy())
+        })
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+        const { port } = server.address() as AddressInfo
+        try {
+            const controller = new AbortController()
+            const client = new WaMetaGraphClient({
+                endpoint: `http://127.0.0.1:${port}/graphql`,
+                timeoutMs: mode === 'timeout' ? 200 : 5_000
+            })
+            const pending = assert.rejects(
+                client.execute({
+                    docId: DOC_ID,
+                    variables: {},
+                    accessToken: 't',
+                    signal: controller.signal
+                }),
+                { code: 'request_failed', httpStatus: 503, timedOut: mode === 'timeout' }
+            )
+            const breakBody = await reading
+            await new Promise((resolve) => setTimeout(resolve, 50))
+            if (mode === 'abort') controller.abort()
+            if (mode === 'reset') breakBody()
+            await pending
+            await closed
+        } finally {
+            server.closeAllConnections()
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+    })
+}

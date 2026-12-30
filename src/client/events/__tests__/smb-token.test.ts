@@ -2,28 +2,23 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-    isSmbNonceRequestAccepted,
-    parseSmbNonceNotification,
-    parseSmbRecoveryNonceBulletin,
+    parseSmbNonce,
+    parseSmbNonceRequestStatus,
     parseSmbSessionResult
 } from '@client/events/smb-token'
 import type { BinaryNode } from '@transport/types'
 
-test('isSmbNonceRequestAccepted requires <result status="Success"/>', () => {
+test('parseSmbNonceRequestStatus reads the status of <result/>', () => {
     const answer = (content?: BinaryNode[]): BinaryNode => ({
         tag: 'iq',
         attrs: { type: 'result' },
         ...(content ? { content } : {})
     })
     assert.equal(
-        isSmbNonceRequestAccepted(answer([{ tag: 'result', attrs: { status: 'Success' } }])),
-        true
+        parseSmbNonceRequestStatus(answer([{ tag: 'result', attrs: { status: 'Success' } }])),
+        'Success'
     )
-    assert.equal(
-        isSmbNonceRequestAccepted(answer([{ tag: 'result', attrs: { status: 'Failure' } }])),
-        false
-    )
-    assert.equal(isSmbNonceRequestAccepted(answer()), false)
+    assert.equal(parseSmbNonceRequestStatus(answer()), undefined)
 })
 
 function businessNotification(children: readonly BinaryNode[], type = 'business'): BinaryNode {
@@ -34,23 +29,23 @@ function businessNotification(children: readonly BinaryNode[], type = 'business'
     }
 }
 
-test('parseSmbNonceNotification reads wa_ad_account_nonce from a business notification', () => {
+test('parseSmbNonce reads wa_ad_account_nonce from a business notification', () => {
     const node = businessNotification([
         { tag: 'wa_ad_account_nonce', attrs: {}, content: ' NONCE-1234 ' }
     ])
-    assert.equal(parseSmbNonceNotification(node), 'NONCE-1234')
+    assert.equal(parseSmbNonce(node), 'NONCE-1234')
 })
 
-test('parseSmbNonceNotification accepts byte content', () => {
+test('parseSmbNonce accepts byte content', () => {
     const node = businessNotification([
         { tag: 'wa_ad_account_nonce', attrs: {}, content: new TextEncoder().encode('NONCE-1234') }
     ])
-    assert.equal(parseSmbNonceNotification(node), 'NONCE-1234')
+    assert.equal(parseSmbNonce(node), 'NONCE-1234')
 })
 
-test('parseSmbNonceNotification ignores other notifications and empty nonces', () => {
+test('parseSmbNonce ignores other notifications and flags empty nonces', () => {
     assert.equal(
-        parseSmbNonceNotification(
+        parseSmbNonce(
             businessNotification(
                 [{ tag: 'wa_ad_account_nonce', attrs: {}, content: 'ABCD' }],
                 'devices'
@@ -59,48 +54,48 @@ test('parseSmbNonceNotification ignores other notifications and empty nonces', (
         null
     )
     assert.equal(
-        parseSmbNonceNotification(businessNotification([{ tag: 'profile', attrs: { hash: 'h' } }])),
+        parseSmbNonce(businessNotification([{ tag: 'profile', attrs: { hash: 'h' } }])),
         null
     )
     assert.equal(
-        parseSmbNonceNotification(
+        parseSmbNonce(
             businessNotification([{ tag: 'wa_ad_account_nonce', attrs: {}, content: '  ' }])
         ),
-        null
+        ''
     )
-    assert.equal(parseSmbNonceNotification({ tag: 'iq', attrs: { type: 'business' } }), null)
+    assert.equal(parseSmbNonce({ tag: 'iq', attrs: { type: 'business' } }), null)
 })
 
-test('parseSmbRecoveryNonceBulletin reads the code of use case 547', () => {
+test('parseSmbNonce reads the code of use case 547', () => {
     const node: BinaryNode = {
         tag: 'ib',
         attrs: {},
         content: [{ tag: 'recovery_nonce', attrs: { code: 'REC-NONCE', use_case: '547' } }]
     }
-    assert.equal(parseSmbRecoveryNonceBulletin(node), 'REC-NONCE')
+    assert.equal(parseSmbNonce(node), 'REC-NONCE')
 })
 
-test('parseSmbRecoveryNonceBulletin leaves other use cases and bulletins alone', () => {
+test('parseSmbNonce leaves other use cases and bulletins alone', () => {
     const otherUseCase: BinaryNode = {
         tag: 'ib',
         attrs: {},
         content: [{ tag: 'recovery_nonce', attrs: { code: 'REC-NONCE', use_case: '12' } }]
     }
-    assert.equal(parseSmbRecoveryNonceBulletin(otherUseCase), null)
+    assert.equal(parseSmbNonce(otherUseCase), null)
     const noCode: BinaryNode = {
         tag: 'ib',
         attrs: {},
         content: [{ tag: 'recovery_nonce', attrs: { use_case: '547' } }]
     }
-    assert.equal(parseSmbRecoveryNonceBulletin(noCode), null)
+    assert.equal(parseSmbNonce(noCode), '')
     const dirty: BinaryNode = {
         tag: 'ib',
         attrs: {},
         content: [{ tag: 'dirty', attrs: { type: 'groups' } }]
     }
-    assert.equal(parseSmbRecoveryNonceBulletin(dirty), null)
+    assert.equal(parseSmbNonce(dirty), null)
     assert.equal(
-        parseSmbRecoveryNonceBulletin({
+        parseSmbNonce({
             tag: 'notification',
             attrs: {},
             content: [{ tag: 'recovery_nonce', attrs: { code: 'X', use_case: '547' } }]
