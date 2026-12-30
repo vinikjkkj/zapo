@@ -104,6 +104,7 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
             item.is_hidden === 'ISHIDDEN_TRUE',
         isSanctioned: item.is_sanctioned === true,
         availability: nullableString(item.product_availability ?? item.availability),
+        reviewStatus: nullableString(tryAsRecord(item.status_info)?.status),
         images,
         videos
     }

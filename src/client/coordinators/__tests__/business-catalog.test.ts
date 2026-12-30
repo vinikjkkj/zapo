@@ -537,6 +537,24 @@ test('catalog uploads a stream that carries a url, such as an HTTP response', as
     assert.equal(uploads.length, 1)
 })
 
+test('catalog product exposes its review status, or null without one', async () => {
+    const reviewed = setup({
+        response: () => ({
+            data: {
+                xwa_product_catalog_get_product: {
+                    product_catalog: {
+                        product: { ...product, status_info: { status: 'NO_REVIEW' } }
+                    }
+                }
+            }
+        })
+    })
+    const item = await reviewed.coordinator.getProduct('5511@s.whatsapp.net', '123')
+    assert.equal(item?.reviewStatus, 'NO_REVIEW')
+    const plain = await setup().coordinator.getProduct('5511@s.whatsapp.net', '123')
+    assert.equal(plain?.reviewStatus, null)
+})
+
 test('catalog product edit sends the id, visibility and existing videos', async () => {
     const { coordinator, requests, uploads } = setup({
         response: () => ({ data: { xfb_whatsapp_catalog_edit_product: { product } } })

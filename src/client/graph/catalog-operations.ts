@@ -36,6 +36,8 @@ export interface WaCatalogProduct {
     readonly isHidden: boolean
     readonly isSanctioned: boolean
     readonly availability: string | null
+    /** Meta review state, such as `NO_REVIEW` or `APPROVED`; null when the server omits it. */
+    readonly reviewStatus: string | null
     readonly images: readonly WaCatalogImage[]
     readonly videos: readonly WaCatalogVideo[]
 }
