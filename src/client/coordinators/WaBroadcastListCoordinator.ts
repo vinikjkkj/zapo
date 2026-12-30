@@ -3,6 +3,7 @@ import type {
     WaSetBroadcastListInput
 } from '@client/coordinators/WaAppStateMutationCoordinator'
 import type { WaSendMessageOptions } from '@client/types'
+import { isSendBusinessMessage } from '@message/encode/content'
 import type {
     WaMessageBuildResult,
     WaMessagePublishResult,
@@ -42,7 +43,7 @@ export interface WaBroadcastListCoordinator {
     readonly setList: (input: WaSetBroadcastListInput) => Promise<void>
     /** Deletes a broadcast list by id. */
     readonly removeList: (id: string) => Promise<void>
-    /** Sends a message to every member of a broadcast list. */
+    /** Sends a message to every member of a broadcast list. Typed business content is rejected. */
     readonly send: (input: WaSendBroadcastListMessageInput) => Promise<WaMessagePublishResult>
 }
 
@@ -54,6 +55,11 @@ export function createBroadcastListCoordinator(
         setList: (input) => options.appStateMutations.setBroadcastList(input),
         removeList: (id) => options.appStateMutations.removeBroadcastList(id),
         send: async (input) => {
+            if (isSendBusinessMessage(input.content)) {
+                throw new Error(
+                    `broadcast list sends do not accept typed business content: ${input.content.type}`
+                )
+            }
             const built = await options.buildMessageContent(input.content)
             const published = await options.publishBroadcastListMessage({
                 listJid: input.listJid,

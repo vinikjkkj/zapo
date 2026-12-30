@@ -1,5 +1,24 @@
 # zapo-js
 
+## 1.14.0
+
+### Minor Changes
+
+- Connect a WhatsApp Business mobile-primary session to the Cloud API through coexistence. `client.mobile.connectBusinessPlatform(qr, { shareHistory })` takes the `HOSTED_` QR of Meta's Embedded Signup, moves the account from E2EE to hosted and pairs the Cloud API as the device `<user>:99@hosted`; `disconnectBusinessPlatform()` undoes it. The transition logs out the linked companions, rotates the Signal identity and logs in again; with `companionHost.persistence` an interrupted one resumes on the next connect. `hosted_notification` and `coex_history_requested` report what the provider and the hosted device do, and `companionHost.coexHistorySource` supplies the history it may ask for. Credentials gain `advAccountType`, which the store packages persist from this release on.
+- `signKeyIndexList` and `verifyKeyIndexListSignature` (`zapo-js/signal`) no longer take `isHosted`: a key index list is always signed with the account prefix, hosted or not. Code that passed the parameter has to drop it.
+- Send and cancel scheduled messages. `send` takes `scheduleAt` (Unix seconds) and an optional `revealKeyId`: the message leaves right away, sealed, and the server releases it at that time even if the client is offline. Text, image and video, in 1:1 and group chats. The result carries `schedule.revealKeyId`, and `{ type: 'unschedule', target, revealKeyId }` cancels the message.
+- Upload and download channel media, which is stored unencrypted. `newsletter.uploadMedia` uploads without publishing and returns the reusable descriptor, and `newsletter.downloadMedia` streams a post's media checked against its `fileSha256`. `message.download`, `downloadBytes` and `downloadToFile` now work on channel posts too, where they threw `message has no downloadable media`. `resolvePlaintextMediaPayload` is the counterpart of `resolveMediaPayload` for media without a key.
+
+### Patch Changes
+
+- Resend to a contact whose session was lost. When a retry request left no session with the contact, the new one was asked for with a `key_fetch`, which the server answers only for devices whose registration id changed. The others got no bundle, so the retry was rejected with `missing user in key_fetch response` and the contact stayed without a session. The bundle now comes from the same query normal sends use.
+- Answer a message sent by another device of the same account with a `type="sender"` receipt, as the official clients do. It got the plain delivery receipt meant for messages of other people.
+- Keep the announced availability when the own pushName changes. The name update went out as a presence with no type, which the server reads as available, so an account with `markOnlineOnConnect: false` showed as online after linking or after a rename.
+- Read the context of group messages that carry a sender key. `getContextInfo` stopped at the `senderKeyDistributionMessage` that comes first in the proto and returned `null`, losing the quote, the mentions and the forward flag.
+- Harden the post-quantum pre-keys. A 32-byte server digest is validated with SHA-256 over the classic and Kyber keys instead of always causing a new upload, an upload that fails with a 5xx or a timeout is retried with the same keys and WA Web's backoff, and a pre-key message whose base key is not canonical is rejected before it uses any pre-key.
+- Accept 6-character username keys (uppercase letters and digits), as WA Web does. Only 4 digits passed the check.
+- `ConsoleLogger` no longer prints a trailing `undefined` when a line has no context.
+
 ## 1.13.0
 
 ### Minor Changes

@@ -1,9 +1,13 @@
-/** `fb:thrift_iq` stanzas that hand a session-authenticated Meta access token to the SMB primary. */
+import { WA_META_GRAPH } from '@protocol/meta-graph'
+
+/** `fb:thrift_iq` stanzas that hand a session-authenticated Meta access token to the account. */
 export const WA_COEX_SMB_IQ = Object.freeze({
     XMLNS: 'fb:thrift_iq',
     SMAX_ID_NONCE_REQUEST: '118',
     SMAX_ID_ACCESS_TOKEN: '104',
     NONCE_REQUEST_ACCEPTED_STATUS: 'Success',
+    NONCE_REQUEST_RECOVERY_STATUS: 'RecoveryRequired',
+    INCORRECT_NONCE_CODE: 432,
     NONCE_MIN_LENGTH: 4,
     NONCE_MAX_LENGTH: 64
 } as const)
@@ -22,12 +26,8 @@ export const WA_COEX_SMB_NODE_TAGS = Object.freeze({
 /** `use_case` of the `<recovery_nonce>` bulletin that carries the SMB token nonce. */
 export const WA_COEX_SMB_RECOVERY_NONCE_USE_CASE = '547'
 
-export const WA_COEX_GRAPH = Object.freeze({
-    ENDPOINT: 'https://graph.facebook.com/graphql',
-    DEFAULT_LANG: 'en_US',
-    OAUTH_ERROR_CODE: 190,
-    DEFAULT_ERROR_CODE: 417
-} as const)
+/** @deprecated Use {@link WA_META_GRAPH}. */
+export const WA_COEX_GRAPH = WA_META_GRAPH
 
 /**
  * GraphQL persisted-query ids of the coexistence onboarding. They are 16-17

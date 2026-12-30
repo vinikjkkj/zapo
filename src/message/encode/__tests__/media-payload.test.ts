@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { resolveMediaPayload } from '@message/encode/media-payload'
+import { resolveMediaPayload, resolvePlaintextMediaPayload } from '@message/encode/media-payload'
 
 const key = new Uint8Array([1, 2, 3])
 const sha = new Uint8Array([4, 5, 6])
@@ -148,4 +148,134 @@ test('resolveMediaPayload converts protobuf Long fileLength via toNumber', () =>
         }
     })
     assert.equal(payload?.fileLength, 9876)
+})
+
+test('resolvePlaintextMediaPayload maps channel media without a mediaKey', () => {
+    const payload = resolvePlaintextMediaPayload({
+        videoMessage: {
+            url: 'https://mmg.whatsapp.net/v/t62.7161-24/abc',
+            directPath: '/v/t62.7161-24/abc',
+            fileSha256: sha,
+            mimetype: 'video/mp4',
+            fileLength: 4321
+        }
+    })
+    assert.deepEqual(payload, {
+        mediaType: 'video',
+        directPath: '/v/t62.7161-24/abc',
+        url: 'https://mmg.whatsapp.net/v/t62.7161-24/abc',
+        fileSha256: sha,
+        mimetype: 'video/mp4',
+        fileLength: 4321
+    })
+})
+
+test('resolvePlaintextMediaPayload rejects encrypted media and media without a path', () => {
+    assert.equal(resolvePlaintextMediaPayload(null), null)
+    assert.equal(resolvePlaintextMediaPayload({ conversation: 'hi' }), null)
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { directPath: '/i', mediaKey: key } }),
+        null
+    )
+    assert.equal(resolvePlaintextMediaPayload({ imageMessage: { mimetype: 'image/jpeg' } }), null)
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            messageHistoryBundle: { directPath: '/gh', fileSha256: sha }
+        }),
+        null
+    )
+})
+
+test('resolvePlaintextMediaPayload distinguishes kinds and unwraps envelopes', () => {
+    assert.equal(
+        resolvePlaintextMediaPayload({ audioMessage: { directPath: '/a', ptt: true } })?.mediaType,
+        'ptt'
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            videoMessage: { directPath: '/v', gifPlayback: true }
+        })?.mediaType,
+        'gif'
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            ephemeralMessage: { message: { stickerMessage: { directPath: '/s' } } }
+        })?.mediaType,
+        'sticker'
+    )
+    const ptv = resolvePlaintextMediaPayload({
+        ptvMessage: { url: 'https://mmg.whatsapp.net/ptv' }
+    })
+    assert.equal(ptv?.mediaType, 'ptv')
+    assert.equal(ptv?.url, 'https://mmg.whatsapp.net/ptv')
+    assert.equal(ptv?.directPath, undefined)
+})
+
+test('resolvePlaintextMediaPayload rejects non-WhatsApp media urls', () => {
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { url: 'https://169.254.169.254/latest' } }),
+        null
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { url: 'http://mmg.whatsapp.net/x' } }),
+        null
+    )
+    const surviving = resolvePlaintextMediaPayload({
+        imageMessage: { url: 'https://evil.example/x', directPath: '/ok' }
+    })
+    assert.notEqual(surviving, null)
+    assert.equal(surviving?.directPath, '/ok')
+    assert.equal(surviving?.url, undefined)
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { directPath: 'https://evil.example/x' }
+        }),
+        null
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { directPath: 'HTTPS://MMG.WHATSAPP.NET/x' }
+        })?.directPath,
+        'https://mmg.whatsapp.net/x'
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { url: 'HTTPS://MMG.WHATSAPP.NET/y' }
+        })?.url,
+        'https://mmg.whatsapp.net/y'
+    )
+    assert.equal(
+        resolvePlaintextMediaPayload({ imageMessage: { directPath: '/x', fileLength: 0 } })
+            ?.fileLength,
+        0
+    )
+    for (const directPath of [
+        'ftp://mmg.whatsapp.net/x',
+        '//mmg.whatsapp.net/x',
+        ' https://evil.example/x',
+        'ht\ttps://evil.example/x',
+        'data:text/plain,x',
+        'javascript:alert(1)'
+    ]) {
+        assert.equal(
+            resolvePlaintextMediaPayload({ imageMessage: { directPath } }),
+            null,
+            directPath
+        )
+    }
+    assert.equal(
+        resolvePlaintextMediaPayload({
+            imageMessage: { directPath: ' https://MMG.WHATSAPP.NET/x' }
+        })?.directPath,
+        'https://mmg.whatsapp.net/x'
+    )
+    const urlSurviving = resolvePlaintextMediaPayload({
+        imageMessage: {
+            directPath: 'ftp://mmg.whatsapp.net/x',
+            url: 'https://mmg.whatsapp.net/ok'
+        }
+    })
+    assert.notEqual(urlSurviving, null)
+    assert.equal(urlSurviving?.directPath, undefined)
+    assert.equal(urlSurviving?.url, 'https://mmg.whatsapp.net/ok')
 })

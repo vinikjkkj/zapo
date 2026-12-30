@@ -47,8 +47,10 @@ function isMissingPreKeysUserResultPreferred(result: SignalMissingPreKeysUserRes
 }
 
 /**
- * Fetches missing prekey bundles for specific (user, device, registration id)
- * triples – used during message encryption when a Signal session is missing.
+ * Asks which devices of a user changed, given the registration ids already known. The
+ * server answers with the bundles of the devices that differ or were not listed, and leaves
+ * out the ones that are current. To fetch the bundle of a known device, use
+ * `SignalSessionSyncApi`.
  */
 export class SignalMissingPreKeysSyncApi {
     private readonly logger: SignalMissingPreKeysSyncApiOptions['logger']

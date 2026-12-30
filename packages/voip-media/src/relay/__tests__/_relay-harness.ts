@@ -246,9 +246,12 @@ export class FakePeerConnection {
     onicegatheringstatechange: (() => void) | null = null
     onsignalingstatechange: (() => void) | null = null
     ondatachannel: ((event: unknown) => void) | null = null
+    /** What the relay leg asked of its data channel. */
+    channelInit: RTCDataChannelInit | undefined
     private readonly channel = {
         binaryType: 'blob',
         readyState: 'connecting',
+        bufferedAmount: 0,
         onopen: null as (() => void) | null,
         onclose: null as (() => void) | null,
         onmessage: null as ((event: MessageEvent) => void) | null,
@@ -261,8 +264,14 @@ export class FakePeerConnection {
         }
     }
 
-    createDataChannel() {
+    createDataChannel(_label: string, init?: RTCDataChannelInit) {
+        this.channelInit = init
         return this.channel
+    }
+
+    /** Bytes the data channel holds unsent, as `bufferedAmount` reports them. */
+    setBufferedAmount(bytes: number): void {
+        this.channel.bufferedAmount = bytes
     }
 
     createOffer() {

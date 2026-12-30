@@ -100,3 +100,27 @@ test('broadcast list coordinator send forwards built message + recipients', asyn
     assert.equal(sends[0].message.conversation, 'hello list')
     assert.deepEqual(sends[0].recipients, ['a@lid', 'b@lid'])
 })
+
+test('broadcast list send rejects typed business content before building it', async () => {
+    let calls = 0
+    const coordinator = createBroadcastListCoordinator({
+        appStateMutations: createFakeAppStateMutations(),
+        buildMessageContent: async () => {
+            calls += 1
+            return { message: {} }
+        },
+        publishBroadcastListMessage: async () => {
+            calls += 1
+            return fakePublishResult('unused')
+        }
+    })
+    await assert.rejects(
+        coordinator.send({
+            listJid: '1@broadcast',
+            recipients: ['1@lid'],
+            content: { type: 'catalog', text: 'Browse' }
+        }),
+        /broadcast list sends do not accept typed business content: catalog/
+    )
+    assert.equal(calls, 0)
+})

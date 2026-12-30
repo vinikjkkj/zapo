@@ -208,7 +208,6 @@ function createPlaceholderHarness(
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () =>
@@ -553,7 +552,6 @@ test('mobile primary does not delegate to placeholder resend and keeps sending r
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async (node: BinaryNode) => {
             sentNodes.push(node)
@@ -645,7 +643,6 @@ test('decrypt-failure retry still sends count 3 with keys before delegating', as
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async (node: BinaryNode) => {
             sentNodes.push(node)
@@ -701,7 +698,6 @@ test('decrypt-failure retry gives up past the retry ceiling (acks stanza, no rec
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async (node: BinaryNode) => {
             sentNodes.push(node)
@@ -768,7 +764,6 @@ async function collectOverLimitDecryptFailureAcks(
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async (node: BinaryNode) => {
             sentNodes.push(node)
@@ -909,7 +904,6 @@ test('retry coordinator serializes outbound receipt tracking per message id', as
         signalProtocol: {} as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () => null
@@ -949,7 +943,6 @@ type RetrySessionInternals = {
     updateLocalSessionFromRetryRequest: (
         request: WaParsedRetryRequest,
         requesterJid: string,
-        requesterAddress: ReturnType<typeof parseJidFull>['address'],
         requesterNormalizedDeviceJid: string
     ) => Promise<boolean>
 }
@@ -983,7 +976,6 @@ test('retry session update reuses an existing compatible session instead of re-k
         } as never,
         sessionResolver: {} as never,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {} as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () => null
@@ -995,7 +987,6 @@ test('retry session update reuses an existing compatible session instead of re-k
     const ready = await internals.updateLocalSessionFromRetryRequest(
         buildKeyBundleRequest(2, requesterJid),
         requesterJid,
-        parsed.address,
         parsed.normalizedJid
     )
 
@@ -1028,14 +1019,12 @@ test('retry session update resets the session once the base key repeats at retry
         signalProtocol: {
             establishOutgoingSession: async () => existingSession
         } as never,
-        sessionResolver: {} as never,
-        signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {
-            fetchMissingPreKeys: async () => {
+        sessionResolver: {
+            ensureSession: async () => {
                 fetchCount += 1
-                return [{ devices: [{ deviceJid: '551100000000:3@s.whatsapp.net', bundle: {} }] }]
             }
         } as never,
+        signalDeviceSync: {} as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: () => null
@@ -1048,7 +1037,6 @@ test('retry session update resets the session once the base key repeats at retry
         internals.updateLocalSessionFromRetryRequest(
             buildKeyBundleRequest(retryCount, requesterJid),
             requesterJid,
-            parsed.address,
             parsed.normalizedJid
         )
 

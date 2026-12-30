@@ -38,6 +38,8 @@ export type {
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterUploadMediaInput,
+    WaNewsletterUploadMediaResult,
     WaNewsletterSimilarOptions,
     WaNewsletterUpdateInput,
     WaNewsletterViewReceiptInput,

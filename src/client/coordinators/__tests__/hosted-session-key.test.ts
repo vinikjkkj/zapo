@@ -445,7 +445,6 @@ type RetrySessionInternals = {
     updateLocalSessionFromRetryRequest: (
         request: WaParsedRetryRequest,
         requesterJid: string,
-        requesterAddress: ReturnType<typeof parseJidFull>['address'],
         requesterNormalizedDeviceJid: string
     ) => Promise<boolean>
 }
@@ -461,11 +460,6 @@ function createRetryCoordinator(world: World) {
         signalProtocol: world.us.protocol,
         sessionResolver: world.sessionResolver,
         signalDeviceSync: {} as never,
-        signalMissingPreKeysSync: {
-            fetchMissingPreKeys: async () => {
-                throw new Error('the session was expected to exist')
-            }
-        } as never,
         messageClient: {} as never,
         sendNode: async () => undefined,
         getCurrentCredentials: world.getCurrentCredentials
@@ -508,7 +502,6 @@ for (const requester of [OWN_HOSTED_PN, OWN_HOSTED_LID]) {
         const ready = await coordinator.updateLocalSessionFromRetryRequest(
             retryRequest(world, requester, true),
             requester,
-            parsed.address,
             parsed.normalizedJid
         )
 
@@ -523,14 +516,15 @@ test('a retry receipt without keys finds the session a PN fanout keyed', async (
     await dispatch.sendMessage(PEER_JID, { text: 'oi' } as never, {})
     const coordinator = createRetryCoordinator(world) as unknown as RetrySessionInternals
     const parsed = parseJidFull(OWN_HOSTED_LID)
+    const fetchedBefore = world.fetched.length
 
     const ready = await coordinator.updateLocalSessionFromRetryRequest(
         retryRequest(world, OWN_HOSTED_LID, false),
         OWN_HOSTED_LID,
-        parsed.address,
         parsed.normalizedJid
     )
 
     assert.equal(ready, true)
+    assert.equal(world.fetched.length, fetchedBefore, 'the session was expected to exist')
     assert.deepEqual(await world.sessionKeys(), { lid: true, pn: false })
 })

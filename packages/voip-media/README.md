@@ -218,6 +218,11 @@ The stream then opens on a key frame - deltas before the first one are refused t
 could decode them - and while the plane refuses, the sender offers a key frame every half second, so
 the stream opens soon after it may.
 
+While the relay link holds more than 15000 bytes unsent the sender skips frames before encoding them,
+so on a congested link the frame rate drops and the audio does not queue behind the video. A host with
+its own encoder does the same with `plane.sendBacklog()`: a frame dropped after encoding breaks the
+stream until the next key frame. `@roamhq/wrtc` does not report the backlog, so it reads 0 there.
+
 It encodes Constrained Baseline at up to 1280x720 and 15 fps, scaling a larger source down, with a
 key frame at least every two seconds - the plane does not act on the peer's key-frame requests, so
 that interval is what bounds how long a lost picture takes to come back. It reads the track through

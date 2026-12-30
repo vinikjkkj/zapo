@@ -17,6 +17,8 @@ import {
     innerOf,
     offerRelayData,
     PEER_DEVICE,
+    PLACED,
+    placedGroupCall,
     sentWithTag,
     THIRD,
     THIRD_KEY,
@@ -161,6 +163,30 @@ test('the heartbeat follows the server interval, and stops when the call is ende
     harness.session.cleanup()
     t.mock.timers.tick(60_000)
     assert.equal(sentWithTag(harness, 'heartbeat').length, 2)
+})
+
+test('a group call torn down while it connects starts no heartbeat', async (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] })
+    const joined = PLACED.map((entry) => ({ ...entry, state: CONNECTED }))
+    const connecting = {
+        accepting: async () => {
+            const harness = await createSession({ relayData: offerRelayData() })
+            return { harness, done: harness.session.acceptCall() }
+        },
+        'joined by the roster': async () => {
+            const harness = await placedGroupCall()
+            const update = groupUpdate({ transactionId: 8, roster: toRoster(joined) })
+            return { harness, done: harness.session.handleCallGroupUpdate(update) }
+        }
+    }
+    for (const [label, connect] of Object.entries(connecting)) {
+        const { harness, done } = await connect()
+        harness.session.cleanup()
+        await done
+        t.mock.timers.tick(30_000)
+
+        assert.deepEqual(sentWithTag(harness, 'heartbeat'), [], label)
+    }
 })
 
 test('a 1:1 call sends no heartbeat', async (t) => {

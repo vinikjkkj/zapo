@@ -9,6 +9,8 @@ export interface WaCallVideoSink {
      * `data` is only valid during the call: the sender reuses its buffer.
      */
     sendVideoFrame(data: Uint8Array, timestampUs: number): number
+    /** Bytes the link holds unsent; while it is high the sender skips frames before encoding. */
+    sendBacklog?(): number
 }
 
 export interface WaWebCallVideoSenderOptions {
@@ -34,7 +36,7 @@ export interface WaWebCallVideoSenderStats {
     readonly framesEncoded: number
     /** Encoded frames the plane put on the wire, as opposed to dropped for want of video. */
     readonly framesSent: number
-    /** Captured frames never encoded: thinned to the frame rate or shed under backlog. */
+    /** Captured frames never encoded: over the frame rate, or the encoder or link was behind. */
     readonly framesDropped: number
     readonly packetsSent: number
     readonly keyFrames: number
@@ -58,6 +60,12 @@ const MAX_ENCODED_HEIGHT = 720
  * outruns a busy encoder; a short queue keeps the latency to a frame or two.
  */
 const MAX_ENCODE_QUEUE = 2
+
+/**
+ * Link backlog past which frames are skipped before the encoder, so audio does not queue behind
+ * video: WhatsApp's `voip_settings.vid_rc.sctp_buffer_high_threshold_bytes`.
+ */
+export const MAX_SEND_BACKLOG_BYTES = 15_000
 
 /**
  * Encodes a video track to H.264 with WebCodecs and hands each access unit to a sink. Stamps
@@ -196,6 +204,7 @@ export class WaWebCallVideoSender {
         if (
             !encoder ||
             encoder.encodeQueueSize > MAX_ENCODE_QUEUE ||
+            (this.sink.sendBacklog?.() ?? 0) > MAX_SEND_BACKLOG_BYTES ||
             (this.lastFrameAtUs !== null &&
                 timestamp - this.lastFrameAtUs < this.minFrameIntervalUs)
         ) {
