@@ -8,6 +8,7 @@ import {
 import type { WaNewsletterMexDeps } from '@client/newsletter/mex'
 
 export { parseNewsletterMetadata } from '@client/newsletter/parse'
+export { WaNewsletterSendStatusError } from '@client/newsletter/status'
 
 export type {
     WaNewsletterAdminInfo,
@@ -38,6 +39,11 @@ export type {
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterSendStatusOptions,
+    WaNewsletterSendStatusResult,
+    WaNewsletterStatusContent,
+    WaNewsletterStatusMediaContent,
+    WaNewsletterStatusTextContent,
     WaNewsletterUploadMediaInput,
     WaNewsletterUploadMediaResult,
     WaNewsletterSimilarOptions,

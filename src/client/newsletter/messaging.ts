@@ -8,12 +8,16 @@ import {
     type WaNewsletterBuiltContent
 } from '@client/newsletter/content'
 import { ensureTosAccepted, runMex, type WaNewsletterMexDeps } from '@client/newsletter/mex'
+import { sendNewsletterStatus } from '@client/newsletter/status'
 import type {
     WaNewsletterMuteInput,
     WaNewsletterReactInput,
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterSendStatusOptions,
+    WaNewsletterSendStatusResult,
+    WaNewsletterStatusContent,
     WaNewsletterUploadMediaInput,
     WaNewsletterUploadMediaResult,
     WaNewsletterViewReceiptInput,
@@ -62,6 +66,18 @@ export interface WaNewsletterMessagingOps {
         content: WaSendMessageContent,
         options?: WaNewsletterSendOptions
     ) => Promise<WaNewsletterSendResult>
+    /**
+     * Publishes a newsletter status (channel status): a top-level `<status>`
+     * stanza, not a channel message. Requires the channel to hold the
+     * `CHANNEL_STATUS_PRODUCER` capability (see
+     * {@link WaNewsletterSendStatusOptions.checkCapability}); without it the
+     * server acks without `server_id` and this throws.
+     */
+    readonly sendStatus: (
+        newsletterJid: string,
+        content: WaNewsletterStatusContent,
+        options?: WaNewsletterSendStatusOptions
+    ) => Promise<WaNewsletterSendStatusResult>
     /** Edits a previously-published newsletter message. */
     readonly editMessage: (
         newsletterJid: string,
@@ -244,6 +260,8 @@ export function createMessagingOps(deps: WaNewsletterMessagingDeps): WaNewslette
             const result = await deps.publishMessageNode(node)
             return { ...result, upload: toUploadSummary(built) }
         },
+        sendStatus: (newsletterJid, content, sendOptions) =>
+            sendNewsletterStatus(deps, newsletterJid, content, sendOptions),
         editMessage: async (newsletterJid, parentMessageId, content) => {
             const built = await buildContent(deps, content)
             if (built.kind === 'poll-creation') {

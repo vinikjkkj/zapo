@@ -233,6 +233,11 @@ export type {
     WaNewsletterRevokeInput,
     WaNewsletterSendOptions,
     WaNewsletterSendResult,
+    WaNewsletterSendStatusOptions,
+    WaNewsletterSendStatusResult,
+    WaNewsletterStatusContent,
+    WaNewsletterStatusMediaContent,
+    WaNewsletterStatusTextContent,
     WaNewsletterUploadMediaInput,
     WaNewsletterUploadMediaResult,
     WaNewsletterSimilarOptions,
@@ -241,6 +246,7 @@ export type {
     WaNewsletterVotePollInput,
     WaPageInfo
 } from '@client/coordinators/WaNewsletterCoordinator'
+export { WaNewsletterSendStatusError } from '@client/coordinators/WaNewsletterCoordinator'
 export type {
     WaPrivacyAccountSyncResult,
     WaPrivacyCoordinator,

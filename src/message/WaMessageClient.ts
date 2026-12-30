@@ -69,15 +69,17 @@ export class WaMessageClient {
     }
 
     /**
-     * Publishes a `<message>` stanza and awaits its ack/receipt, retrying on
-     * retryable negative-ack errors up to `maxAttempts`. Returns the ack
-     * metadata extracted from the server response.
+     * Publishes a `<message>` stanza - or a newsletter `<status>` stanza,
+     * which is acked the same way (`<ack class="status">`) - and awaits its
+     * ack/receipt, retrying on retryable negative-ack errors up to
+     * `maxAttempts`. Returns the ack metadata extracted from the server
+     * response. Any other stanza tag is rejected.
      */
     public async publishNode(
         node: BinaryNode,
         options: WaMessagePublishOptions = {}
     ): Promise<WaMessagePublishResult> {
-        if (node.tag !== WA_MESSAGE_TAGS.MESSAGE) {
+        if (node.tag !== WA_MESSAGE_TAGS.MESSAGE && node.tag !== WA_NODE_TAGS.STATUS) {
             throw new Error(`invalid node tag for message publish: ${node.tag}`)
         }
 
