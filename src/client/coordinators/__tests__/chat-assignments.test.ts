@@ -489,8 +489,74 @@ async function encodeSnapshot(entries: readonly WaAppStateMutation[]): Promise<U
     }).finish()
 }
 
+async function encodePatches(entries: readonly WaAppStateMutation[]): Promise<BinaryNode[]> {
+    const crypto = new WaAppStateCrypto()
+    const nodes: BinaryNode[] = []
+    const current = new Map<string, Uint8Array>()
+    let hash = APP_STATE_EMPTY_LT_HASH
+    for (const [position, entry] of entries.entries()) {
+        const version = position + 1
+        const record = await crypto.encryptMutation({
+            ...syncKey,
+            operation: proto.SyncdMutation.SyncdOperation.SET,
+            index: entry.index,
+            value: { timestamp: entry.timestamp, ...entry.value },
+            version: 7
+        })
+        const replaced = current.get(entry.index)
+        const next = await crypto.ltHashSubtractThenAdd(
+            hash,
+            [record.valueMac],
+            replaced ? [replaced] : []
+        )
+        hash = next.hash
+        current.set(entry.index, record.valueMac)
+        const snapshotMac = await crypto.generateSnapshotMac(
+            syncKey.keyData,
+            hash,
+            version,
+            'regular'
+        )
+        nodes.push({
+            tag: 'patch',
+            attrs: {},
+            content: proto.SyncdPatch.encode({
+                version: { version },
+                keyId: { id: syncKey.keyId },
+                snapshotMac,
+                patchMac: await crypto.generatePatchMac(
+                    syncKey.keyData,
+                    snapshotMac,
+                    [record.valueMac],
+                    version,
+                    'regular'
+                ),
+                mutations: [
+                    {
+                        operation: proto.SyncdMutation.SyncdOperation.SET,
+                        record: {
+                            index: { blob: record.indexMac },
+                            value: { blob: record.valueBlob },
+                            keyId: { id: syncKey.keyId }
+                        }
+                    }
+                ]
+            }).finish()
+        })
+    }
+    return nodes
+}
+
 /** A session whose saved regular cursor predates assignments, over the real sync client. */
-async function legacySession(input: { withKey?: boolean; failFirstQuery?: boolean } = {}) {
+async function legacySession(
+    input: {
+        withKey?: boolean
+        failFirstQuery?: boolean
+        records?: readonly WaAppStateMutation[]
+        asPatches?: boolean
+        contacts?: WaContactMemoryStore
+    } = {}
+) {
     const store = new WaAppStateMemoryStore()
     if (input.withKey !== false) await store.upsertSyncKeys([syncKey])
     await store.setCollectionStates([
@@ -501,7 +567,10 @@ async function legacySession(input: { withKey?: boolean; failFirstQuery?: boolea
             indexValueMap: new Map()
         }
     ])
-    const snapshot = await encodeSnapshot([roster])
+    const records = input.records ?? [roster]
+    const snapshot = await encodeSnapshot(records)
+    const patches = input.asPatches ? await encodePatches(records) : []
+    const events: unknown[] = []
     const requests: string[][] = []
     const missingKeys: number[] = []
     let markStarted: () => void = () => undefined
@@ -541,20 +610,22 @@ async function legacySession(input: { withKey?: boolean; failFirstQuery?: boolea
                                 version: attrs.name === 'regular' ? String(++version) : '1'
                             },
                             content:
-                                attrs.name === 'regular' && attrs.return_snapshot === 'true'
-                                    ? [
-                                          {
-                                              tag: 'snapshot',
-                                              attrs: {},
-                                              content: proto.ExternalBlobReference.encode({
-                                                  directPath: '/test',
-                                                  mediaKey: new Uint8Array(32),
-                                                  fileSha256: new Uint8Array(32),
-                                                  fileEncSha256: new Uint8Array(32)
-                                              }).finish()
-                                          }
-                                      ]
-                                    : []
+                                attrs.name !== 'regular' || attrs.return_snapshot !== 'true'
+                                    ? []
+                                    : input.asPatches
+                                      ? [{ tag: 'patches', attrs: {}, content: patches }]
+                                      : [
+                                            {
+                                                tag: 'snapshot',
+                                                attrs: {},
+                                                content: proto.ExternalBlobReference.encode({
+                                                    directPath: '/test',
+                                                    mediaKey: new Uint8Array(32),
+                                                    fileSha256: new Uint8Array(32),
+                                                    fileEncSha256: new Uint8Array(32)
+                                                }).finish()
+                                            }
+                                        ]
                         }))
                     }
                 ]
@@ -564,12 +635,16 @@ async function legacySession(input: { withKey?: boolean; failFirstQuery?: boolea
     const chat = coordinator(async () => undefined, {
         appStateSync,
         assignments: store.assignments,
+        contacts: input.contacts,
+        emitAgent: (event) => events.push(event),
+        emitAssignment: (event) => events.push(event),
+        emitMutation: (event) => events.push(event),
         loadAssignmentState: () => store.getCollectionState('regular'),
         mediaTransfer: {
             downloadAndDecrypt: async () => snapshot
         } as unknown as WaMediaTransferClient
     })
-    return { store, chat, requests, missingKeys, started, release }
+    return { store, chat, requests, missingKeys, events, started, release }
 }
 
 test('a write queued behind a failing read is still uploaded', async () => {
@@ -612,6 +687,23 @@ test('a write queued behind a refresh keeps the refreshed checkpoint', async () 
     assert.deepEqual(saved.chats, [[lid, 'a']])
 })
 
+test('a saved cursor at version zero is an empty view and needs no snapshot', async () => {
+    const saved: (string | undefined)[] = []
+    const chat = coordinator(
+        async (options) => {
+            assert.ok(!options.refreshAssignments)
+            const page = { collection: 'regular', state: 'success', mutations: [roster] } as const
+            saved.push(await options.assignmentCheckpoint?.(page))
+            return { collections: [page] }
+        },
+        { loadAssignmentState: async () => ({ initialized: true, version: 0 }) }
+    )
+    assert.deepEqual(await chat.getAgents(), [])
+    await chat.sync()
+    assert.equal((await chat.getAgents()).length, 1)
+    assert.equal(JSON.parse(saved[0] ?? 'null').agents.length, 1)
+})
+
 test('an unreadable saved view does not stop the sync', async () => {
     let refreshed = false
     const chat = coordinator(
@@ -639,16 +731,34 @@ test('assigning by PN writes the LID index when the contact is mapped', async ()
 })
 
 test('the newest record of a PN and LID pair wins whatever the snapshot order', async () => {
-    const { chat, replace } = await fixture()
+    const contacts = new WaContactMemoryStore()
+    await contacts.upsert({ jid: lid, lid, phoneNumber: pn, lastUpdatedMs: 1 })
     const other = mutation(['deviceAgent', 'b'], { agentAction: {} })
-    const at = (entry: WaAppStateMutation, timestamp: number): WaAppStateMutation => ({
-        ...entry,
-        source: 'snapshot',
-        timestamp
+    const { chat, release } = await legacySession({
+        contacts,
+        records: [
+            roster,
+            other,
+            { ...assign(pn, 'b'), timestamp: 9 },
+            { ...assign(lid, 'a'), timestamp: 2 }
+        ]
     })
-    await replace(at(roster, 1), at(other, 1), at(assign(pn, 'b'), 9), at(assign(lid, 'a'), 2))
+    release()
     assert.equal((await chat.getChatAssignment(lid))?.id, 'b')
     assert.deepEqual(await chat.getAssignedChats('a'), [])
+})
+
+test('a refresh accepts the full patch history in place of a snapshot, without events', async () => {
+    const { chat, store, events, release } = await legacySession({
+        records: [roster, assign(lid, 'a'), assign(lid, ''), assign(lid, 'a')],
+        asPatches: true
+    })
+    release()
+    assert.equal((await chat.getChatAssignment(lid))?.id, 'a')
+    const saved = await store.getCollectionState('regular')
+    assert.equal(saved.version, 4)
+    assert.deepEqual(JSON.parse(saved.assignmentData ?? 'null').chats, [[lid, 'a']])
+    assert.deepEqual(events, [])
 })
 
 test('losing the visible agent is reported as a cleared assignment', async () => {

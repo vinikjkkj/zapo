@@ -295,6 +295,7 @@ function buildRemoveMutationFromSchema<S extends WaAppstateSchema>(input: {
 interface WaAppStateMutationCoordinatorOptions extends ChatAssignmentOptions {
     readonly loadAssignmentState?: () => Promise<{
         readonly initialized: boolean
+        readonly version?: number
         readonly assignmentData?: string
     }>
     readonly messageStore: WaMessageStore
@@ -750,7 +751,9 @@ export class WaAppStateMutationCoordinator {
         this.assignmentLoad ??= this.loadAssignmentState()
             .then((state) => {
                 if (!state.assignmentData) {
-                    if (state.initialized) this.needsAssignmentSnapshot = true
+                    // At version 0 the collection is empty and the server has no snapshot to send.
+                    if (state.initialized && state.version !== 0)
+                        this.needsAssignmentSnapshot = true
                     return
                 }
                 try {

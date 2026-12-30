@@ -80,14 +80,6 @@ function isSnapshotMutation(mutation: Mutation): boolean {
     return 'source' in mutation && mutation.source === 'snapshot'
 }
 
-/** Snapshot records have no order, so the newest write of a PN and LID pair must go last. */
-function orderByRecency(mutations: readonly Mutation[]): readonly Mutation[] {
-    return [
-        ...mutations.filter(isSnapshotMutation).sort((a, b) => a.timestamp - b.timestamp),
-        ...mutations.filter((mutation) => !isSnapshotMutation(mutation))
-    ]
-}
-
 /** Applies authenticated regular mutations to the session's Business view. */
 export class ChatAssignments {
     private readonly store: WaChatAssignmentStore
@@ -253,7 +245,7 @@ export class ChatAssignments {
         generation: number
     ): Promise<void> {
         const changes: AssignmentChange[] = []
-        for (const mutation of orderByRecency(mutations)) {
+        for (const mutation of mutations) {
             const change = parseChange(mutation, emitSnapshots)
             if (change) changes.push(change)
         }

@@ -836,11 +836,21 @@ export class WaAppStateSyncClient {
 
             if (payload.patches.length > 0) {
                 const readyPatches = await this.resolveReadyPatches(payload, options)
+                // A short history comes as every patch since version 1 instead of a snapshot.
+                const rebuilt =
+                    options.refreshAssignments === true &&
+                    (await this.getCollectionState(collection)).version === 0
                 for (const readyPatch of readyPatches) {
                     const patchMutations = await this.applyPatch(payload.collection, readyPatch)
-                    appliedMutations.push(...patchMutations)
+                    for (const mutation of patchMutations) {
+                        // Replayed changes are not news, so they follow the snapshot event rules.
+                        appliedMutations.push(
+                            rebuilt ? { ...mutation, source: 'snapshot' } : mutation
+                        )
+                    }
                     collectionStateChanged = true
                 }
+                if (rebuilt) replaced = true
             } else {
                 const outgoingContext = outgoingContexts.get(payload.collection)
                 if (
@@ -1178,7 +1188,8 @@ export class WaAppStateSyncClient {
             }
         }
         this.setCollectionState(collection, version, ltHash, indexValueMap)
-        return mutations
+        // Records have no order of their own, and a chat may have both a PN and a LID record.
+        return mutations.sort((left, right) => left.timestamp - right.timestamp)
     }
 
     private async applyPatch(
