@@ -88,6 +88,10 @@ export interface WaOwnUsernameResult {
 export interface WaSetUsernameInput {
     readonly username: string
     readonly reserved?: boolean
+    /**
+     * Identifies one username-picking session. wa-web generates a UUID and
+     * sends the same one on every availability check and on the final set.
+     */
     readonly sessionId?: string
     readonly source?: 'USER_INPUT'
 }
@@ -207,8 +211,14 @@ export interface WaProfileCoordinator {
      * @deprecated Use `getStatus`.
      */
     readonly getAboutStatus: (jid: string) => Promise<string | null>
-    /** Checks whether a username is available and returns server suggestions. */
-    readonly checkUsernameAvailability: (username: string) => Promise<WaUsernameAvailabilityResult>
+    /**
+     * Checks whether a username is available and returns server suggestions.
+     * Pass the same `sessionId` here and to {@link setUsername}.
+     */
+    readonly checkUsernameAvailability: (
+        username: string,
+        options?: Pick<WaSetUsernameInput, 'sessionId' | 'source'>
+    ) => Promise<WaUsernameAvailabilityResult>
     /**
      * Sets the username recovery PIN. Returns `true` on success.
      *
@@ -781,9 +791,11 @@ export function createProfileCoordinator(
         getAboutStatus: async (jid) =>
             (await getStatus(toUserJid(jid, { canonicalizeSignalServer: true }))).status || null,
 
-        checkUsernameAvailability: async (username) => {
+        checkUsernameAvailability: async (username, options) => {
             const data = await runMexQuery(mexSocket, 'UsernameAvailability', {
-                input: username
+                input: username,
+                session_id: options?.sessionId ?? '',
+                source: options?.source ?? 'USER_INPUT'
             })
             return parseUsernameAvailabilityMexResponse(data)
         },

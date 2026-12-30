@@ -1111,6 +1111,64 @@ test('profile coordinator setUsername sends mex variables with defaults', async 
     })
 })
 
+test('profile coordinator checkUsernameAvailability shares its session id with setUsername', async () => {
+    const variables: unknown[] = []
+    const coordinator = createProfileCoordinator({
+        generateSid: async () => 'test-sid',
+        applyOwnPushName: async () => undefined,
+        resolvePrivacyTokenNode: async () => null,
+        logger: createNoopLogger(),
+        mutations: { set: async () => undefined } as never,
+        queryLidsByPhoneJids: async () => [],
+        queryWithContext: async () => createIqResult(),
+        mexSocket: {
+            query: async (node: BinaryNode): Promise<BinaryNode> => {
+                const { content } = (node.content as readonly BinaryNode[])[0]
+                variables.push(
+                    JSON.parse(
+                        typeof content === 'string'
+                            ? content
+                            : TEXT_DECODER.decode(content as Uint8Array)
+                    ).variables
+                )
+                return {
+                    tag: 'iq',
+                    attrs: { type: 'result' },
+                    content: [
+                        {
+                            tag: 'result',
+                            attrs: {},
+                            content: TEXT_ENCODER.encode(
+                                JSON.stringify({
+                                    data: {
+                                        xwa2_username_check: {
+                                            result: 'SUCCESS',
+                                            suggestions: []
+                                        },
+                                        xwa2_username_set: { result: 'SUCCESS' }
+                                    }
+                                })
+                            )
+                        }
+                    ]
+                }
+            }
+        }
+    })
+
+    const sessionId = '0b1f7c52-6a3e-4d53-9d0c-6f6f3f0f8a11'
+    const check = await coordinator.checkUsernameAvailability('newhandle', { sessionId })
+    assert.equal(check.available, true)
+    await coordinator.setUsername({ username: 'newhandle', sessionId })
+    await coordinator.checkUsernameAvailability('newhandle')
+
+    assert.deepEqual(variables, [
+        { input: 'newhandle', session_id: sessionId, source: 'USER_INPUT' },
+        { input: 'newhandle', reserved: false, session_id: sessionId, source: 'USER_INPUT' },
+        { input: 'newhandle', session_id: '', source: 'USER_INPUT' }
+    ])
+})
+
 test('profile coordinator setUsername returns false on non-SUCCESS result', async () => {
     const coordinator = createProfileCoordinator({
         generateSid: async () => 'test-sid',
