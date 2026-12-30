@@ -12,6 +12,8 @@ import { toError } from '@util/primitives'
 
 const WA_FRAME_HANDLER_QUEUE_MAX_SIZE = 4096
 const WA_FRAME_HANDLER_MAX_CONCURRENCY = 8
+const WA_FRAME_HANDLER_STALL_MS = 10_000
+const WA_FRAME_HANDLER_REPEAT_STALL_MS = 1_000
 const WA_PENDING_FRAMES_MAX_COUNT = 2048
 const WA_PENDING_FRAMES_MAX_BYTES = 16 * 1024 * 1024
 
@@ -141,7 +143,17 @@ export class WaComms {
         this.frameProcessingQueue = Promise.resolve()
         this.frameHandlerQueue = new BoundedTaskQueue(
             WA_FRAME_HANDLER_QUEUE_MAX_SIZE,
-            WA_FRAME_HANDLER_MAX_CONCURRENCY
+            WA_FRAME_HANDLER_MAX_CONCURRENCY,
+            {
+                afterMs: WA_FRAME_HANDLER_STALL_MS,
+                repeatAfterMs: WA_FRAME_HANDLER_REPEAT_STALL_MS,
+                onStall: (stalled) => {
+                    this.logger.warn('frame handlers are not finishing, handling newer frames', {
+                        stalled,
+                        pending: this.frameHandlerQueue.pending()
+                    })
+                }
+            }
         )
     }
 
