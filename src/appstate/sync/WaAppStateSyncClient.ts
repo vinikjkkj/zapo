@@ -136,7 +136,11 @@ export class WaAppStateSyncClient {
         readonly collections: Map<AppStateCollectionName, WaAppStateCollectionStoreState>
         readonly dirtyCollections: Set<AppStateCollectionName>
     } | null
-    private syncPromise: Promise<WaAppStateSyncResult> | null
+    private inFlight: {
+        readonly result: Promise<WaAppStateSyncResult>
+        /** Collections a concurrent read may take from this run. Empty for writes and refreshes. */
+        readonly shared: ReadonlySet<AppStateCollectionName>
+    } | null
 
     public constructor(options: WaAppStateSyncClientOptions) {
         this.logger = options.logger
@@ -154,7 +158,7 @@ export class WaAppStateSyncClient {
         this.crypto = new WaAppStateCrypto(undefined, options.skipMacVerification === true)
         this.mobilePrimary = options.mobilePrimary ?? (() => false)
         this.syncContext = null
-        this.syncPromise = null
+        this.inFlight = null
     }
 
     /**
@@ -372,28 +376,32 @@ export class WaAppStateSyncClient {
     /**
      * Runs one app-state sync round across the requested collections,
      * applying any `pendingMutations` and downloading external snapshots
-     * via `options.downloadExternalBlob` when present. Concurrent reads
-     * share the in-flight promise. Writes wait for their own sync round.
+     * via `options.downloadExternalBlob` when present. A read joins a read in
+     * flight that covers its collections. Any other call waits for its own round.
      */
     public async sync(options: WaAppStateSyncOptions = {}): Promise<WaAppStateSyncResult> {
-        // A pending write cannot be acknowledged by a read that was already in flight.
-        while (
-            this.syncPromise &&
-            (options.pendingMutations?.length || options.refreshAssignments)
-        ) {
-            await this.syncPromise
+        const collections = options.collections ?? APP_STATE_DEFAULT_COLLECTIONS
+        const exclusive =
+            options.refreshAssignments === true || (options.pendingMutations?.length ?? 0) > 0
+        while (this.inFlight) {
+            const { result, shared } = this.inFlight
+            if (!exclusive && collections.every((collection) => shared.has(collection))) {
+                this.logger.debug('app-state sync already in flight, joining existing run')
+                return result
+            }
+            // The failure belongs to the caller that started that run.
+            await result.catch(() => undefined)
         }
-        if (this.syncPromise) {
-            this.logger.debug('app-state sync already in flight, joining existing run')
-            return this.syncPromise
+        const inFlight = {
+            result: this.syncOnce(options),
+            shared: new Set<AppStateCollectionName>(exclusive ? [] : collections)
         }
-        const inFlight = this.syncOnce(options)
-        this.syncPromise = inFlight
+        this.inFlight = inFlight
         try {
-            return await inFlight
+            return await inFlight.result
         } finally {
-            if (this.syncPromise === inFlight) {
-                this.syncPromise = null
+            if (this.inFlight === inFlight) {
+                this.inFlight = null
             }
         }
     }
@@ -467,6 +475,17 @@ export class WaAppStateSyncClient {
                     pendingByCollection,
                     options
                 )
+                if (
+                    missingKeysHandler &&
+                    round.missingKeyIds.length > 0 &&
+                    round.blockedCollections.length > 0
+                ) {
+                    await this.notifyMissingKeys({
+                        onMissingKeys: missingKeysHandler,
+                        keyIds: round.missingKeyIds,
+                        collections: round.blockedCollections
+                    })
+                }
                 const regular = round.results.find((result) => result.collection === 'regular')
                 if (options.refreshAssignments && syncIteration === 1 && !regular?.replaced) {
                     throw new Error('regular assignment snapshot unavailable')
@@ -492,17 +511,6 @@ export class WaAppStateSyncClient {
                         ...result,
                         ...(previous.replaced ? { replaced: true } : {}),
                         mutations: [...(previous.mutations ?? []), ...(result.mutations ?? [])]
-                    })
-                }
-                if (
-                    missingKeysHandler &&
-                    round.missingKeyIds.length > 0 &&
-                    round.blockedCollections.length > 0
-                ) {
-                    await this.notifyMissingKeys({
-                        onMissingKeys: missingKeysHandler,
-                        keyIds: round.missingKeyIds,
-                        collections: round.blockedCollections
                     })
                 }
 

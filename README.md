@@ -212,6 +212,7 @@ await client.chat.unassignChat(chatJid)
 
 An empty assignment is reported as `null`. An unknown agent stays pending until its record
 arrives. The contact store must know the PN and LID mapping for cross-address lookups.
+When it does, assignments are written under the LID, as the official clients do.
 The built-in app-state providers save the bounded view with the regular cursor. Upgrade
 the provider together with core to restore assignments offline. Custom stores can persist
 the optional `assignmentData` field on collection updates and return it on reads.

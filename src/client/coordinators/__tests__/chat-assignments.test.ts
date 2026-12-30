@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import type { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
+import { APP_STATE_EMPTY_LT_HASH } from '@appstate/constants'
+import { WaAppStateCrypto } from '@appstate/crypto/WaAppStateCrypto'
+import { WaAppStateSyncClient } from '@appstate/sync/WaAppStateSyncClient'
 import type {
     WaAppStateMutation,
     WaAppStateMutationInput,
@@ -16,6 +18,7 @@ import { withAppStateLock } from '@store/locks/appstate.lock'
 import { WaAppStateMemoryStore } from '@store/memory/appstate.store'
 import { WaContactMemoryStore } from '@store/memory/contact.store'
 import { WaMessageMemoryStore } from '@store/memory/message.store'
+import type { BinaryNode } from '@transport/types'
 
 const lid = 'chat@lid'
 const pn = 'chat@s.whatsapp.net'
@@ -404,7 +407,6 @@ test('reads wait for a replacement to finish', async () => {
     const held = new Promise<void>((resolve) => (release = resolve))
     const lookup = contacts.getByJid.bind(contacts)
     contacts.getByJid = async (jid) => {
-        // The first lookup reads the old view. The second runs once it is emptied.
         if (++lookups === holdAt) {
             started()
             await held
@@ -418,18 +420,17 @@ test('reads wait for a replacement to finish', async () => {
                     collection: 'regular',
                     state: 'success',
                     replaced: true,
-                    mutations: [assign(lid, 'a'), roster]
+                    mutations: [assign(pn, 'a'), roster]
                 }
             ]
         }),
         { contacts }
     )
     await chat.sync()
-    holdAt = lookups + 2
+    holdAt = lookups + 1
     const second = chat.sync()
     await reached
     const agents = chat.getAgents()
-    // Long enough for an unguarded read to return the emptied view.
     await new Promise((resolve) => setImmediate(resolve))
     release()
     await second
@@ -451,4 +452,314 @@ test('the checkpoint keeps chats beyond the default view limit', async () => {
     )
     await chat.sync()
     assert.equal(JSON.parse(saved).chats.length, 50_001)
+})
+
+const syncKey = {
+    keyId: new Uint8Array(6).fill(1),
+    keyData: new Uint8Array(32).fill(2),
+    timestamp: 1
+}
+
+async function encodeSnapshot(entries: readonly WaAppStateMutation[]): Promise<Uint8Array> {
+    const crypto = new WaAppStateCrypto()
+    const records = await Promise.all(
+        entries.map((entry) =>
+            crypto.encryptMutation({
+                ...syncKey,
+                operation: proto.SyncdMutation.SyncdOperation.SET,
+                index: entry.index,
+                value: { timestamp: entry.timestamp, ...entry.value },
+                version: 7
+            })
+        )
+    )
+    const hash = await crypto.ltHashAdd(
+        APP_STATE_EMPTY_LT_HASH,
+        records.map((record) => record.valueMac)
+    )
+    return proto.SyncdSnapshot.encode({
+        version: { version: 6 },
+        keyId: { id: syncKey.keyId },
+        records: records.map((record) => ({
+            index: { blob: record.indexMac },
+            value: { blob: record.valueBlob },
+            keyId: { id: syncKey.keyId }
+        })),
+        mac: await crypto.generateSnapshotMac(syncKey.keyData, hash, 6, 'regular')
+    }).finish()
+}
+
+/** A session whose saved regular cursor predates assignments, over the real sync client. */
+async function legacySession(input: { withKey?: boolean; failFirstQuery?: boolean } = {}) {
+    const store = new WaAppStateMemoryStore()
+    if (input.withKey !== false) await store.upsertSyncKeys([syncKey])
+    await store.setCollectionStates([
+        {
+            collection: 'regular',
+            version: 5,
+            hash: APP_STATE_EMPTY_LT_HASH,
+            indexValueMap: new Map()
+        }
+    ])
+    const snapshot = await encodeSnapshot([roster])
+    const requests: string[][] = []
+    const missingKeys: number[] = []
+    let markStarted: () => void = () => undefined
+    const started = new Promise<void>((resolve) => (markStarted = resolve))
+    let release: () => void = () => undefined
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let version = 5
+    const appStateSync = new WaAppStateSyncClient({
+        logger: createNoopLogger(),
+        store,
+        serverClock: { nowMs: () => 1, nowSeconds: () => 0 },
+        onMissingKeys: async (event) => {
+            missingKeys.push(event.keyIds.length)
+        },
+        query: async (node) => {
+            const sync = (node.content as readonly BinaryNode[])[0]
+            const collections = sync.content as readonly BinaryNode[]
+            requests.push(
+                collections.map((entry) => entry.attrs.name + (entry.content ? ':patch' : ''))
+            )
+            if (requests.length === 1) {
+                markStarted()
+                await held
+                if (input.failFirstQuery) throw new Error('query timeout')
+            }
+            return {
+                tag: 'iq',
+                attrs: { type: 'result' },
+                content: [
+                    {
+                        tag: 'sync',
+                        attrs: {},
+                        content: collections.map(({ attrs }) => ({
+                            tag: 'collection',
+                            attrs: {
+                                name: attrs.name,
+                                version: attrs.name === 'regular' ? String(++version) : '1'
+                            },
+                            content:
+                                attrs.name === 'regular' && attrs.return_snapshot === 'true'
+                                    ? [
+                                          {
+                                              tag: 'snapshot',
+                                              attrs: {},
+                                              content: proto.ExternalBlobReference.encode({
+                                                  directPath: '/test',
+                                                  mediaKey: new Uint8Array(32),
+                                                  fileSha256: new Uint8Array(32),
+                                                  fileEncSha256: new Uint8Array(32)
+                                              }).finish()
+                                          }
+                                      ]
+                                    : []
+                        }))
+                    }
+                ]
+            }
+        }
+    })
+    const chat = coordinator(async () => undefined, {
+        appStateSync,
+        assignments: store.assignments,
+        loadAssignmentState: () => store.getCollectionState('regular'),
+        mediaTransfer: {
+            downloadAndDecrypt: async () => snapshot
+        } as unknown as WaMediaTransferClient
+    })
+    return { store, chat, requests, missingKeys, started, release }
+}
+
+test('a write queued behind a failing read is still uploaded', async () => {
+    const { chat, requests, started, release } = await legacySession({ failFirstQuery: true })
+    const read = assert.rejects(chat.getAgents(), /query timeout/)
+    await started
+    const write = chat.assignChat(lid, 'a')
+    release()
+    await Promise.all([read, write])
+    assert.deepEqual(requests, [['regular'], ['regular:patch']])
+})
+
+test('a full sync requested during an assignment refresh still covers every collection', async () => {
+    const { chat, requests, started, release } = await legacySession()
+    const read = chat.getAgents()
+    await started
+    const full = chat.sync()
+    release()
+    await read
+    assert.equal((await full).collections.length, 5)
+    assert.equal(requests[1].length, 5)
+})
+
+test('a refresh blocked by a missing key requests that key', async () => {
+    const { chat, missingKeys, release } = await legacySession({ withKey: false })
+    release()
+    await assert.rejects(chat.getAgents(), /snapshot unavailable/)
+    assert.deepEqual(missingKeys, [1])
+})
+
+test('a write queued behind a refresh keeps the refreshed checkpoint', async () => {
+    const { chat, store, started, release } = await legacySession()
+    const read = chat.getAgents()
+    await started
+    const write = chat.assignChat(lid, 'a')
+    release()
+    await Promise.all([read, write])
+    const saved = JSON.parse((await store.getCollectionState('regular')).assignmentData ?? 'null')
+    assert.equal(saved.agents.length, 1)
+    assert.deepEqual(saved.chats, [[lid, 'a']])
+})
+
+test('an unreadable saved view does not stop the sync', async () => {
+    let refreshed = false
+    const chat = coordinator(
+        async (options) => {
+            refreshed = options.refreshAssignments === true
+            const replaced = refreshed
+            return {
+                collections: [
+                    { collection: 'regular', state: 'success', replaced, mutations: [roster] }
+                ]
+            }
+        },
+        { loadAssignmentState: async () => ({ initialized: true, assignmentData: '{' }) }
+    )
+    await chat.sync()
+    assert.equal((await chat.getAgents()).length, 1)
+    assert.equal(refreshed, true)
+})
+
+test('assigning by PN writes the LID index when the contact is mapped', async () => {
+    const { chat, sync, sent } = await fixture()
+    await sync(roster)
+    await chat.assignChat(pn, 'a')
+    assert.equal(sent[0].index, JSON.stringify(chatIndex))
+})
+
+test('the newest record of a PN and LID pair wins whatever the snapshot order', async () => {
+    const { chat, replace } = await fixture()
+    const other = mutation(['deviceAgent', 'b'], { agentAction: {} })
+    const at = (entry: WaAppStateMutation, timestamp: number): WaAppStateMutation => ({
+        ...entry,
+        source: 'snapshot',
+        timestamp
+    })
+    await replace(at(roster, 1), at(other, 1), at(assign(pn, 'b'), 9), at(assign(lid, 'a'), 2))
+    assert.equal((await chat.getChatAssignment(lid))?.id, 'b')
+    assert.deepEqual(await chat.getAssignedChats('a'), [])
+})
+
+test('losing the visible agent is reported as a cleared assignment', async () => {
+    const { sync, changes } = await fixture()
+    await sync(roster, assign(lid, 'a'), assign('other@lid', 'a'))
+    changes.length = 0
+    await sync(assign(lid, 'unknown'))
+    await sync(mutation(agentIndex, null, 'remove'))
+    assert.deepEqual(changes, [
+        { chatJid: lid, agentId: null },
+        { chatJid: 'other@lid', agentId: null }
+    ])
+})
+
+test('a silent replacement reports renamed agents and new assignments, a bootstrap does not', async () => {
+    const { replace, agents, changes } = await fixture()
+    const silent = (entry: WaAppStateMutation): WaAppStateMutation => ({
+        ...entry,
+        source: 'snapshot'
+    })
+    const named = (name: string) => silent(mutation(agentIndex, { agentAction: { name } }))
+    await replace(named('Desk'))
+    assert.equal(agents.length + changes.length, 0)
+    await replace(named('Sales'), silent(assign(lid, 'a')))
+    assert.deepEqual(
+        agents.map((event) => event.agent?.name),
+        ['Sales']
+    )
+    assert.deepEqual(changes, [{ chatJid: lid, agentId: 'a' }])
+})
+
+test('one failing listener does not hide the other pending chats', async () => {
+    const reported: string[] = []
+    const chat = coordinator(
+        async () => ({
+            collections: [
+                {
+                    collection: 'regular',
+                    state: 'success',
+                    mutations: [assign('one@lid', 'a'), assign('two@lid', 'a'), roster]
+                }
+            ]
+        }),
+        {
+            emitAssignment: ({ chatJid }) => {
+                reported.push(chatJid)
+                throw new Error('listener')
+            }
+        }
+    )
+    await chat.sync()
+    assert.deepEqual(reported, ['one@lid', 'two@lid'])
+})
+
+test('an accepted collection is not uploaded again after another one fails', async () => {
+    const uploads: string[][] = []
+    const chat = coordinator(async (options) => {
+        const pending = options.pendingMutations ?? []
+        uploads.push(pending.map((entry) => entry.collection))
+        if (uploads.length > 1)
+            return {
+                collections: (options.collections ?? []).map((collection) => ({
+                    collection,
+                    state: 'success'
+                }))
+            }
+        await options.onPartialSync?.({
+            collections: [{ collection: 'regular', state: 'success' }]
+        })
+        throw new Error('offline')
+    })
+    const results = await Promise.allSettled([
+        chat.assignChat(lid, 'a'),
+        chat.setChatLock(lid, true)
+    ])
+    assert.ok(results.some((result) => result.status === 'rejected'))
+    await chat.flushMutations()
+    assert.equal(uploads.flat().filter((collection) => collection === 'regular').length, 1)
+})
+
+test('a batch still resolving contacts cannot refill a cleared session', async () => {
+    const contacts = new WaContactMemoryStore()
+    let reached: () => void = () => undefined
+    const lookingUp = new Promise<void>((resolve) => (reached = resolve))
+    let release: () => void = () => undefined
+    const held = new Promise<void>((resolve) => (release = resolve))
+    contacts.getByJid = async () => {
+        reached()
+        await held
+        return null
+    }
+    const store = withAppStateLock(new WaAppStateMemoryStore())
+    const events: unknown[] = []
+    const chat = coordinator(
+        async () => ({
+            collections: [
+                { collection: 'regular', state: 'success', mutations: [roster, assign(pn, 'a')] }
+            ]
+        }),
+        {
+            contacts,
+            assignments: store.assignments,
+            emitAgent: (event) => events.push(event)
+        }
+    )
+    const run = chat.sync()
+    await lookingUp
+    chat.resetAssignments()
+    await store.clear()
+    release()
+    await run
+    assert.deepEqual(await chat.getAgents(), [])
+    assert.equal(events.length, 0)
 })

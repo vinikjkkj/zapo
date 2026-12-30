@@ -897,6 +897,7 @@ for (const failure of ['query', 'save', 'decode']) {
                 const result = await client.sync(options)
                 received = result.collections[0].mutations?.map((m) => m.index) ?? []
             } else await assert.rejects(client.sync(options), new RegExp(failure))
+            assert.ok(calls > 1, 'the second page was requested')
             assert.equal((await store.getCollectionState('regular')).version, 1)
             assert.deepEqual(received, [index])
         }

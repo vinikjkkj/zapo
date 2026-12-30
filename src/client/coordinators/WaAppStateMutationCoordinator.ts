@@ -365,6 +365,8 @@ export class WaAppStateMutationCoordinator {
     private assignmentLoad?: Promise<void>
     private assignmentRefresh?: Promise<void>
     private needsAssignmentSnapshot = false
+    private readonly activeSyncs = new Set<Promise<WaAppStateSyncResult>>()
+    private readonly deliveries = new WeakMap<WaAppStateSyncResult, Promise<void>>()
     private readonly pendingMutations: Map<string, WaAppStateMutationInput>
     private flushPromise: Promise<void> | null
 
@@ -410,13 +412,28 @@ export class WaAppStateMutationCoordinator {
               }
         if (!options.collections || options.collections.includes('regular'))
             await this.restoreAssignments()
+        // A write builds on the view that earlier runs deliver, not only on their saved cursor.
+        if (options.pendingMutations?.length || options.refreshAssignments) {
+            while (this.activeSyncs.size) await Promise.allSettled(this.activeSyncs)
+        }
+        const run = this.syncAndDeliver(syncOptions)
+        this.activeSyncs.add(run)
+        try {
+            return await run
+        } finally {
+            this.activeSyncs.delete(run)
+        }
+    }
+
+    private async syncAndDeliver(options: WaAppStateSyncOptions): Promise<WaAppStateSyncResult> {
+        const generation = this.assignments.generation
         let staged: ChatAssignments | undefined
-        let incomplete = this.needsAssignmentSnapshot
+        let replaced = false
         const syncResult = await this.appStateSync.sync({
-            ...syncOptions,
+            ...options,
             assignmentCheckpoint: async (page) => {
-                if (page.replaced) incomplete = false
-                if (incomplete) return undefined
+                if (page.replaced) replaced = true
+                if (!replaced && this.needsAssignmentSnapshot) return undefined
                 await this.assignments.settled()
                 staged ??= this.assignments.stage()
                 const pending =
@@ -431,7 +448,7 @@ export class WaAppStateMutationCoordinator {
                 return staged.serialize()
             },
             onPartialSync: async (saved) => {
-                await this.consumeSaved(saved, options.pendingMutations)
+                await this.consumeSaved(saved, options.pendingMutations, generation)
                 await options.onPartialSync?.(saved)
             }
         })
@@ -441,17 +458,25 @@ export class WaAppStateMutationCoordinator {
                 blockedCollections: blockedCollections.join(',')
             })
         }
-        await this.consumeSaved(syncResult, options.pendingMutations)
+        // Joined reads share one result, which must be delivered once.
+        let delivery = this.deliveries.get(syncResult)
+        if (!delivery) {
+            delivery = this.consumeSaved(syncResult, options.pendingMutations, generation)
+            this.deliveries.set(syncResult, delivery)
+        }
+        await delivery
         return syncResult
     }
 
     private async consumeSaved(
         syncResult: WaAppStateSyncResult,
-        pending?: readonly WaAppStateMutationInput[]
+        pending: readonly WaAppStateMutationInput[] | undefined,
+        generation: number
     ): Promise<void> {
         for (const result of syncResult.collections) {
             if (result.collection !== WA_APPSTATE_SCHEMAS.ChatAssignment.collection) continue
-            if (result.replaced) this.needsAssignmentSnapshot = false
+            if (result.replaced && generation === this.assignments.generation)
+                this.needsAssignmentSnapshot = false
             const acknowledged =
                 result.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !result.uploadDeferred
                     ? pending
@@ -460,7 +485,8 @@ export class WaAppStateMutationCoordinator {
             await this.assignments.applyBatch(
                 acknowledged?.length ? [...mutations, ...acknowledged] : mutations,
                 this.emitSnapshotMutations,
-                result.replaced
+                result.replaced,
+                generation
             )
         }
         this.emitEventsFromSyncResult(syncResult)
@@ -723,14 +749,32 @@ export class WaAppStateMutationCoordinator {
         if (!this.loadAssignmentState) return
         this.assignmentLoad ??= this.loadAssignmentState()
             .then((state) => {
-                if (state.assignmentData) this.assignments.restore(state.assignmentData)
-                else if (state.initialized) this.needsAssignmentSnapshot = true
+                if (!state.assignmentData) {
+                    if (state.initialized) this.needsAssignmentSnapshot = true
+                    return
+                }
+                try {
+                    this.assignments.restore(state.assignmentData)
+                } catch (error) {
+                    // The cursor is still valid, so only the view has to be requested again.
+                    this.needsAssignmentSnapshot = true
+                    this.logger.warn('saved chat assignments are unreadable', {
+                        message: toError(error).message
+                    })
+                }
             })
             .catch((error) => {
                 this.assignmentLoad = undefined
                 throw error
             })
         await this.assignmentLoad
+    }
+
+    /** @internal Drops the assignment view of a session whose stored state is being cleared. */
+    public resetAssignments(): void {
+        this.assignments.reset()
+        this.assignmentLoad = undefined
+        this.needsAssignmentSnapshot = false
     }
 
     private async ensureAssignments(): Promise<void> {
@@ -783,10 +827,11 @@ export class WaAppStateMutationCoordinator {
     }
 
     private async setChatAssignment(chatJid: string, deviceAgentId: string): Promise<void> {
+        const jid = await this.assignments.canonicalJid(this.normalizeChatMutationJid(chatJid))
         await this.enqueueAndFlush([
             buildSetMutationFromSchema({
                 schema: WA_APPSTATE_SCHEMAS.ChatAssignment,
-                indexArgs: { chatJid: this.normalizeChatMutationJid(chatJid) },
+                indexArgs: { chatJid: jid },
                 value: { chatAssignment: { deviceAgentId } },
                 timestamp: this.serverClock.nowMs()
             })
@@ -1051,6 +1096,7 @@ export class WaAppStateMutationCoordinator {
             })
 
             const collections: AppStateCollectionName[] = []
+            const accepted = new Set<AppStateCollectionName>()
             let syncResult: WaAppStateSyncResult
             try {
                 const seenCollections = new Set<AppStateCollectionName>()
@@ -1063,10 +1109,20 @@ export class WaAppStateMutationCoordinator {
                 }
                 syncResult = await this.sync({
                     collections,
-                    pendingMutations: batch
+                    pendingMutations: batch,
+                    onPartialSync: (saved) => {
+                        for (const { collection, state, uploadDeferred } of saved.collections) {
+                            if (state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !uploadDeferred)
+                                accepted.add(collection)
+                        }
+                        return Promise.resolve()
+                    }
                 })
             } catch (error) {
-                this.requeueMutations(batch)
+                // Sending an accepted write again could undo a newer one from another device.
+                this.requeueMutations(
+                    batch.filter((mutation) => !accepted.has(mutation.collection))
+                )
                 this.logger.warn('app-state mutation flush failed', {
                     pending: batch.length,
                     actions: this.describeMutationActions(batch),

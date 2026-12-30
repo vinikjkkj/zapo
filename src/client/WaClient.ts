@@ -790,7 +790,10 @@ class WaClientImpl extends EventEmitter {
         }
 
         if (shouldClear('auth')) await this.deps.authClient.clearStoredCredentials()
-        if (shouldClear('appState')) await this.stores.appState.clear()
+        if (shouldClear('appState')) {
+            this.deps.chatCoordinator.resetAssignments()
+            await this.stores.appState.clear()
+        }
         if (shouldClear('contacts')) await this.stores.contacts.clear()
         if (shouldClear('messages')) await this.stores.messages.clear()
         if (shouldClear('messageSecret')) await this.stores.messageSecret.clear()

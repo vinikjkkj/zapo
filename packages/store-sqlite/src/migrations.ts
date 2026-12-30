@@ -522,7 +522,9 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
         id: '0024_appstate_assignments',
         domain: 'appState',
         up: (db) => {
-            if (hasColumn(db, 'appstate_collection_versions', 'assignment_data')) return
+            if (hasColumn(db, 'appstate_collection_versions', 'assignment_data')) {
+                return
+            }
             db.exec('ALTER TABLE appstate_collection_versions ADD COLUMN assignment_data TEXT;')
         }
     }

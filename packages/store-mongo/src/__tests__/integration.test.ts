@@ -306,7 +306,7 @@ describe('store-mongo integration', { timeout: 60_000 }, () => {
         assert.deepEqual(Array.from(activeKey.keyId), Array.from(keyId))
         assert.deepEqual(Array.from(activeKey.keyData), Array.from(keyData))
 
-        const collection = WA_APP_STATE_COLLECTIONS.REGULAR_LOW
+        const collection = WA_APP_STATE_COLLECTIONS.REGULAR
         const hash = new Uint8Array([5, 6, 7])
         const indexValueMap = new Map<string, Uint8Array>([['aa11', new Uint8Array([4, 2])]])
         const assignmentData = JSON.stringify({ agents: [], chats: [['peer@lid', '']] })
@@ -328,7 +328,7 @@ describe('store-mongo integration', { timeout: 60_000 }, () => {
 
         const states = await appState.getCollectionStates([
             collection,
-            WA_APP_STATE_COLLECTIONS.REGULAR
+            WA_APP_STATE_COLLECTIONS.REGULAR_LOW
         ])
         assert.equal(states.length, 2)
         assert.equal(states[0].initialized, true)
