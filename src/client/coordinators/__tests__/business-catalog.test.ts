@@ -7,7 +7,7 @@ import {
     WaSmbSessionCoordinator,
     type WaSmbSessionCoordinatorDeps
 } from '@client/coordinators/WaSmbSessionCoordinator'
-import { WaCatalogError } from '@client/graph/catalog-operations'
+import { WaCatalogError, type WaCatalogProductEdit } from '@client/graph/catalog-operations'
 import { WaMetaGraphClient } from '@client/graph/graph-client'
 import { createNoopLogger } from '@infra/log/types'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
@@ -63,6 +63,7 @@ function setup(
         waitMs?: number
         uploadBody?: string
         onUpload?: () => void
+        getOwnJid?: () => Promise<string | null>
     } = {}
 ) {
     const iq: BinaryNode[] = []
@@ -129,7 +130,7 @@ function setup(
         isConnected: () => true,
         isOwnJid: () => options.owner ?? false,
         getPrimaryIdentityKeyPair: () => null,
-        getOwnJid: async () => '5511@s.whatsapp.net',
+        getOwnJid: options.getOwnJid ?? (async () => '5511@s.whatsapp.net'),
         queryWithContext: () => Promise.reject(new Error('unused')),
         getMediaConn: async () => ({
             auth: 'media-auth',
@@ -137,8 +138,15 @@ function setup(
             expiresAtMs: Date.now() + 60_000
         }),
         mediaTransfer: {
-            uploadStream: async ({ url }: { readonly url: string }) => {
+            uploadStream: async ({
+                url,
+                body
+            }: {
+                readonly url: string
+                readonly body: unknown
+            }) => {
                 uploads.push(url)
+                if (body instanceof Readable) await body.toArray()
                 options.onUpload?.()
                 return { status: 200, ok: true, headers: {}, body: null, url }
             },
@@ -661,8 +669,31 @@ test('catalog product validation happens before authentication and upload', asyn
         coordinator.editProduct('', { title: 'x', images, isHidden: false }),
         /product ID/
     )
+    await assert.rejects(
+        coordinator.editProduct('1', { title: 'x', images } as unknown as WaCatalogProductEdit),
+        /isHidden/
+    )
     await assert.rejects(coordinator.deleteProducts(['1', '']), /product ID/)
     assert.equal(iq.length + uploads.length, 0)
+})
+
+test('catalog writes waiting for the account JID do not survive a reconnect', async () => {
+    for (const write of ['createCatalog', 'deleteProducts', 'setProductHidden'] as const) {
+        let release = (_jid: string): void => undefined
+        const { coordinator, disconnect, iq, requests } = setup({
+            getOwnJid: () => new Promise((resolve) => (release = resolve))
+        })
+        const pending =
+            write === 'createCatalog'
+                ? coordinator.createCatalog()
+                : write === 'deleteProducts'
+                  ? coordinator.deleteProducts(['1'])
+                  : coordinator.setProductHidden('1', true)
+        disconnect()
+        release('5511@s.whatsapp.net')
+        await assert.rejects(pending, { code: 'CATALOG_DISCONNECTED' })
+        assert.equal(iq.length + requests.length, 0)
+    }
 })
 
 test('catalog product is not sent when auth fails, or the connection drops during upload', async () => {

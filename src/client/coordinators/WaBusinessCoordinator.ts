@@ -350,10 +350,15 @@ export function createBusinessCoordinator(
         return jid
     }
 
-    function mutateCatalog(
+    /** Fails when the connection it started on closes, even if a new one opens meanwhile. */
+    async function mutateCatalog(
         docId: string,
-        input: Readonly<Record<string, unknown>>
+        buildInput: (ownJid: string) => Readonly<Record<string, unknown>>
     ): Promise<Readonly<Record<string, unknown>>> {
+        assertCatalogConnected()
+        const { signal } = catalogAbort
+        const input = buildInput(await requireOwnJid())
+        assertCatalogActive(signal)
         return queryCatalog({
             owner: true,
             publicId: docId,
@@ -390,7 +395,6 @@ export function createBusinessCoordinator(
         const info = buildCatalogProductInfo(input)
         assertCatalogConnected()
         const { signal } = catalogAbort
-        const ownJid = await requireOwnJid()
         await getOwnerSession(signal)
         const imageUrls: string[] = []
         for (const image of input.images) {
@@ -401,7 +405,7 @@ export function createBusinessCoordinator(
         const adding = productId === undefined
         const data = await mutateCatalog(
             adding ? WA_CATALOG.ADD_PRODUCT_MUTATION : WA_CATALOG.EDIT_PRODUCT_MUTATION,
-            buildCatalogProductMutation(ownJid, info, imageUrls, productId)
+            (ownJid) => buildCatalogProductMutation(ownJid, info, imageUrls, productId)
         )
         return parseCatalogProductMutation(
             data,
@@ -411,33 +415,37 @@ export function createBusinessCoordinator(
 
     return {
         createCatalog: async () => {
-            const data = await mutateCatalog(WA_CATALOG.CREATE_CATALOG_MUTATION, {
-                product_catalog: { biz_jid: await requireOwnJid() },
+            const data = await mutateCatalog(WA_CATALOG.CREATE_CATALOG_MUTATION, (ownJid) => ({
+                product_catalog: { biz_jid: ownJid },
                 platform: 'WEB'
-            })
+            }))
             assertCatalogMutationSuccess(data, 'xfb_whatsapp_catalog_create')
         },
 
         createProduct: (input) => saveProduct(input),
 
-        editProduct: async (productId, input) => saveProduct(input, requireProductId(productId)),
+        editProduct: async (productId, input) => {
+            if (typeof input.isHidden !== 'boolean')
+                throw new Error('product edit requires isHidden')
+            return saveProduct(input, requireProductId(productId))
+        },
 
         deleteProducts: async (productIds) => {
             if (productIds.length === 0) return 0
             const ids = productIds.map(requireProductId)
-            const data = await mutateCatalog(WA_CATALOG.DELETE_PRODUCTS_MUTATION, {
-                biz_jid: await requireOwnJid(),
+            const data = await mutateCatalog(WA_CATALOG.DELETE_PRODUCTS_MUTATION, (ownJid) => ({
+                biz_jid: ownJid,
                 product_ids: ids
-            })
+            }))
             return parseCatalogDeletedCount(data)
         },
 
         setProductHidden: async (productId, isHidden) => {
             const id = requireProductId(productId)
-            const data = await mutateCatalog(WA_CATALOG.PRODUCT_VISIBILITY_MUTATION, {
-                jid: await requireOwnJid(),
+            const data = await mutateCatalog(WA_CATALOG.PRODUCT_VISIBILITY_MUTATION, (ownJid) => ({
+                jid: ownJid,
                 products: [{ product_id: id, is_hidden: isHidden }]
-            })
+            }))
             assertCatalogMutationSuccess(data, 'xfb_whatsapp_catalog_product_visibility_update')
         },
 
