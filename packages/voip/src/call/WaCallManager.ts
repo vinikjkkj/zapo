@@ -595,6 +595,16 @@ export class WaCallManager extends EventEmitter {
         }
     }
 
+    /** A `<reject>` that ends a ringing 1:1 call frees its slot. */
+    async handleCallReject(node: BinaryNode, peerJid: string): Promise<void> {
+        const session = this.resolveSessionFromNode(node)
+        if (!session) return
+        await session.handleCallReject(node, peerJid)
+        if (session.info.isEnded) {
+            await this.release(session.callId)
+        }
+    }
+
     async handleCallPreaccept(node: BinaryNode, peerJid: string): Promise<void> {
         const session = this.resolveSessionFromNode(node)
         if (!session) return

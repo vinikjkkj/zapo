@@ -60,6 +60,9 @@ export async function routeCallStanza(
         case 'accept':
             await manager.handleCallAccept(node, normalizedPeerJid)
             break
+        case 'reject':
+            await manager.handleCallReject(node, normalizedPeerJid)
+            break
         case 'transport':
             await manager.handleCallTransport(node)
             break

@@ -13,7 +13,7 @@ import {
 } from '@zapo-js/voip-media'
 
 import { derivePerJidSrtpKey } from '../crypto/encryption.js'
-import { isSameDeviceJid, toDeviceJid } from '../jid.js'
+import { addressDeviceJid, isSameDeviceJid, toDeviceJid } from '../jid.js'
 import { parseRelayFromAck } from '../relay/relay-ack.js'
 import { decryptCallKey } from '../signaling/call-key.js'
 import { extractNodeInfo, toCallServerJid } from '../signaling/call-stanza.js'
@@ -637,7 +637,6 @@ export class WaCallMediaSession {
         }
 
         const ourJid = selfJidOf(this.deps)
-        const ourBase = ourJid ? toUserJid(ourJid) : ''
         const callId = this.info.callId
         const callCreator = this.info.callCreator
 
@@ -649,32 +648,7 @@ export class WaCallMediaSession {
         this.streams.subscribeAccepted(acceptedPeerDeviceJid, acceptingDeviceJid)
         await this.publishSsrcsAndKeys(keys ?? this.deriveKeys())
 
-        if (this.info.relayData?.participantJids) {
-            const otherDevices = this.info.relayData.participantJids.filter((jid) => {
-                if (isSameDeviceJid(jid, acceptingDeviceJid)) return false
-                const jidBase = toUserJid(jid)
-                if (jidBase === ourBase) return false
-                return true
-            })
-
-            for (const deviceJid of otherDevices) {
-                try {
-                    const terminateNode = buildTerminateStanza(
-                        deviceJid,
-                        callId,
-                        callCreator,
-                        undefined,
-                        'accepted_elsewhere'
-                    )
-                    await this.stanzas.send(terminateNode)
-                } catch (err: unknown) {
-                    this.logger.error('error sending terminate_elsewhere', {
-                        deviceJid,
-                        message: toError(err).message
-                    })
-                }
-            }
-        }
+        await this.dismissOtherDevices(acceptingDeviceJid, 'accepted_elsewhere')
 
         await this.stanzas.sendLogged(
             () => buildTransportStanza(acceptingDeviceJid, callId, callCreator, '1', '1'),
@@ -698,6 +672,65 @@ export class WaCallMediaSession {
 
         // With a leg up the media starts at once; with none it dials the relays it holds.
         await this.plan.publish({ accepted: true })
+    }
+
+    /**
+     * A `<reject>` of a 1:1 call still ringing: the callee declining a call we placed, or on an
+     * incoming one another device of this account. A decline carries no reason and counts from
+     * any device; with a reason only the primary speaks for the account, a companion just for
+     * itself. `enc` is a device that could not decrypt the offer, never an answer.
+     */
+    async handleCallReject(node: BinaryNode, peerJid: string): Promise<void> {
+        const reason = extractNodeInfo(node)?.innerNode.attrs.reason
+        const isDeviceOnly =
+            reason === 'enc' || (!!reason && addressDeviceJid(peerJid).deviceId !== 0)
+        if (this.isGroupCall || !this.info.isRinging || isDeviceOnly) {
+            this.logger.trace('reject kept the call', {
+                callId: this.info.callId,
+                from: peerJid,
+                reason,
+                state: this.info.stateData.state
+            })
+            return
+        }
+        if (this.info.direction === CallDirection.Incoming) {
+            if (isOwnAccountJid(this.deps, peerJid)) this.handleCallTerminate('rejected_elsewhere')
+            return
+        }
+
+        let endReason = EndCallReason.Declined
+        if (reason) endReason = reason === 'busy' ? EndCallReason.Busy : EndCallReason.Failed
+        this.info.applyTransition({ type: 'remote_rejected', reason: endReason })
+        this.delegate.emitEnded(this.info)
+        this.delegate.emitState(this.info)
+        await this.dismissOtherDevices(peerJid, 'rejected_elsewhere')
+        this.cleanup()
+    }
+
+    /** Stops the ring on the callee's devices other than the one that answered or declined. */
+    private async dismissOtherDevices(
+        settledByJid: string,
+        reason: 'accepted_elsewhere' | 'rejected_elsewhere'
+    ): Promise<void> {
+        const ourJid = selfJidOf(this.deps)
+        const ourBase = ourJid ? toUserJid(ourJid) : ''
+        for (const deviceJid of this.info.relayData?.participantJids ?? []) {
+            if (isSameDeviceJid(deviceJid, settledByJid) || toUserJid(deviceJid) === ourBase)
+                continue
+            await this.stanzas.sendLogged(
+                () =>
+                    buildTerminateStanza(
+                        deviceJid,
+                        this.info.callId,
+                        this.info.callCreator,
+                        undefined,
+                        reason
+                    ),
+                'error sending terminate_elsewhere',
+                'error',
+                { deviceJid }
+            )
+        }
     }
 
     /** An `<accept>` on a group call; the roster usually connects a call we placed first. */
