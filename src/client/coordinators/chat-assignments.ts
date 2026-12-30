@@ -37,6 +37,9 @@ interface ReportedView {
 
 type Aliases = ReadonlyMap<string, readonly string[]>
 
+/** Contact lookups shared by the batches of one sync. */
+export type AssignmentAliases = Map<string, readonly string[]>
+
 const ALIAS_LOOKUP_CONCURRENCY = 32
 
 function parseChange(mutation: Mutation, emitSnapshots: boolean): AssignmentChange | null {
@@ -86,6 +89,7 @@ export class ChatAssignments {
     private applying: Promise<void> = Promise.resolve()
     private loaded = false
     private epoch = 0
+    private serialized?: string
 
     public constructor(private readonly options: ChatAssignmentOptions) {
         this.store = options.assignments ?? new WaChatAssignmentMemoryStore()
@@ -93,14 +97,16 @@ export class ChatAssignments {
 
     /** Preserve oldest-to-newest insertion order, including pending clears. */
     public serialize(): string {
-        return JSON.stringify({
+        this.serialized ??= JSON.stringify({
             agents: [...this.store.agents.values()],
             chats: [...this.store.chats]
         })
+        return this.serialized
     }
 
     public restore(data: string): void {
         const view = JSON.parse(data) as { agents: WaStoredAgent[]; chats: [string, string][] }
+        this.serialized = undefined
         this.store.clear()
         for (const agent of view.agents) this.store.setAgent(agent.id, agent)
         for (const [jid, id] of view.chats) this.store.setAssignment(jid, id)
@@ -115,6 +121,7 @@ export class ChatAssignments {
     /** Discards batches still in progress, so they cannot refill a cleared view. */
     public reset(): void {
         this.epoch += 1
+        this.serialized = undefined
         this.loaded = false
     }
 
@@ -175,9 +182,16 @@ export class ChatAssignments {
         return (await this.addresses(jid))[0]
     }
 
-    private async lookupAliases(jids: Iterable<string>): Promise<Aliases> {
-        const pending = [...new Set(jids)]
-        const aliases = new Map<string, readonly string[]>()
+    /** Whether any mutation can change the view. Most regular patches cannot. */
+    public affectedBy(mutations: readonly Mutation[]): boolean {
+        return mutations.some((mutation) => parseChange(mutation, false) !== null)
+    }
+
+    private async lookupAliases(
+        jids: Iterable<string>,
+        aliases: AssignmentAliases = new Map()
+    ): Promise<Aliases> {
+        const pending = [...new Set(jids)].filter((jid) => !aliases.has(jid))
         for (let start = 0; start < pending.length; start += ALIAS_LOOKUP_CONCURRENCY) {
             const batch = pending.slice(start, start + ALIAS_LOOKUP_CONCURRENCY)
             const resolved = await Promise.all(batch.map((jid) => this.addresses(jid)))
@@ -228,10 +242,11 @@ export class ChatAssignments {
         mutations: readonly Mutation[],
         emitSnapshots: boolean,
         replaced = false,
-        generation = this.epoch
+        generation = this.epoch,
+        aliases?: AssignmentAliases
     ): Promise<void> {
         const run = this.applying.then(() =>
-            this.applyNow(mutations, emitSnapshots, replaced, generation)
+            this.applyNow(mutations, emitSnapshots, replaced, generation, aliases)
         )
         this.applying = run.catch(() => undefined)
         return run
@@ -242,7 +257,8 @@ export class ChatAssignments {
         mutations: readonly Mutation[],
         emitSnapshots: boolean,
         replaced: boolean,
-        generation: number
+        generation: number,
+        known?: AssignmentAliases
     ): Promise<void> {
         const changes: AssignmentChange[] = []
         for (const mutation of mutations) {
@@ -250,8 +266,9 @@ export class ChatAssignments {
             if (change) changes.push(change)
         }
         if (!changes.length && !replaced) return
-        const aliases = await this.lookupChangeAliases(changes, replaced)
+        const aliases = await this.lookupChangeAliases(changes, replaced, known)
         if (generation !== this.epoch) return
+        this.serialized = undefined
 
         const events: (() => void)[] = []
         const reported = replaced ? this.reportedView(aliases) : undefined
@@ -279,7 +296,8 @@ export class ChatAssignments {
 
     private lookupChangeAliases(
         changes: readonly AssignmentChange[],
-        replaced: boolean
+        replaced: boolean,
+        known?: AssignmentAliases
     ): Promise<Aliases> {
         const stored = this.storedPnJids()
         const chats = changes.flatMap((change) => ('chat' in change ? [change.chat] : []))
@@ -289,7 +307,7 @@ export class ChatAssignments {
                 ? chats
                 : chats.filter((jid) => !isLidJid(jid))
         const needsStored = replaced || changes.some((change) => 'agent' in change)
-        return this.lookupAliases(needsStored ? [...jids, ...stored] : jids)
+        return this.lookupAliases(needsStored ? [...jids, ...stored] : jids, known)
     }
 
     private reportedView(aliases: Aliases): ReportedView {

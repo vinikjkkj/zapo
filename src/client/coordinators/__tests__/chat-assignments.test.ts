@@ -704,6 +704,39 @@ test('a saved cursor at version zero is an empty view and needs no snapshot', as
     assert.equal(JSON.parse(saved[0] ?? 'null').agents.length, 1)
 })
 
+test('one sync looks each contact up once and an unrelated patch looks up none', async () => {
+    let lookups = 0
+    const contacts = new WaContactMemoryStore()
+    contacts.getByJid = async () => {
+        lookups += 1
+        return null
+    }
+    const saved: (string | undefined)[] = []
+    const pages = [
+        { replaced: true, mutations: [roster, assign(pn, 'a'), assign('two@s.whatsapp.net', 'a')] },
+        { mutations: [mutation(['quick_reply', '1'], {})] },
+        { mutations: [assign(pn, '')] }
+    ]
+    const chat = coordinator(
+        async (options) => {
+            const page = { collection: 'regular', state: 'success', ...pages.shift() } as const
+            saved.push(await options.assignmentCheckpoint?.(page))
+            return { collections: [page] }
+        },
+        { contacts }
+    )
+    await chat.sync()
+    assert.equal(lookups, 2)
+    await chat.sync()
+    assert.equal(lookups, 2)
+    assert.equal(saved[1], saved[0])
+    await chat.sync()
+    assert.deepEqual(JSON.parse(saved[2] ?? 'null').chats, [
+        ['two@s.whatsapp.net', 'a'],
+        [pn, '']
+    ])
+})
+
 test('an unreadable saved view does not stop the sync', async () => {
     let refreshed = false
     const chat = coordinator(

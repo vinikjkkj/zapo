@@ -19,7 +19,11 @@ import {
     type WaAppstateLegacyIndexArgs,
     type WaAppstateSchema
 } from '@appstate-spec'
-import { type ChatAssignmentOptions, ChatAssignments } from '@client/coordinators/chat-assignments'
+import {
+    type AssignmentAliases,
+    type ChatAssignmentOptions,
+    ChatAssignments
+} from '@client/coordinators/chat-assignments'
 import { parseAppStateMutationEvent } from '@client/events/appstate-mutation'
 import type {
     WaAppStateMessageKey,
@@ -428,6 +432,7 @@ export class WaAppStateMutationCoordinator {
 
     private async syncAndDeliver(options: WaAppStateSyncOptions): Promise<WaAppStateSyncResult> {
         const generation = this.assignments.generation
+        const aliases: AssignmentAliases = new Map()
         let staged: ChatAssignments | undefined
         let replaced = false
         const syncResult = await this.appStateSync.sync({
@@ -436,20 +441,19 @@ export class WaAppStateMutationCoordinator {
                 if (page.replaced) replaced = true
                 if (!replaced && this.needsAssignmentSnapshot) return undefined
                 await this.assignments.settled()
-                staged ??= this.assignments.stage()
                 const pending =
                     page.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !page.uploadDeferred
                         ? options.pendingMutations
                         : undefined
-                await staged.applyBatch(
-                    [...(page.mutations ?? []), ...(pending ?? [])],
-                    false,
-                    page.replaced
-                )
+                const mutations = [...(page.mutations ?? []), ...(pending ?? [])]
+                if (!staged && !page.replaced && !this.assignments.affectedBy(mutations))
+                    return this.assignments.serialize()
+                staged ??= this.assignments.stage()
+                await staged.applyBatch(mutations, false, page.replaced, undefined, aliases)
                 return staged.serialize()
             },
             onPartialSync: async (saved) => {
-                await this.consumeSaved(saved, options.pendingMutations, generation)
+                await this.consumeSaved(saved, options.pendingMutations, generation, aliases)
                 await options.onPartialSync?.(saved)
             }
         })
@@ -462,7 +466,7 @@ export class WaAppStateMutationCoordinator {
         // Joined reads share one result, which must be delivered once.
         let delivery = this.deliveries.get(syncResult)
         if (!delivery) {
-            delivery = this.consumeSaved(syncResult, options.pendingMutations, generation)
+            delivery = this.consumeSaved(syncResult, options.pendingMutations, generation, aliases)
             this.deliveries.set(syncResult, delivery)
         }
         await delivery
@@ -472,7 +476,8 @@ export class WaAppStateMutationCoordinator {
     private async consumeSaved(
         syncResult: WaAppStateSyncResult,
         pending: readonly WaAppStateMutationInput[] | undefined,
-        generation: number
+        generation: number,
+        aliases: AssignmentAliases
     ): Promise<void> {
         for (const result of syncResult.collections) {
             if (result.collection !== WA_APPSTATE_SCHEMAS.ChatAssignment.collection) continue
@@ -487,7 +492,8 @@ export class WaAppStateMutationCoordinator {
                 acknowledged?.length ? [...mutations, ...acknowledged] : mutations,
                 this.emitSnapshotMutations,
                 result.replaced,
-                generation
+                generation,
+                aliases
             )
         }
         this.emitEventsFromSyncResult(syncResult)
