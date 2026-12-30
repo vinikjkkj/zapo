@@ -84,7 +84,9 @@ export async function applyContactUsernames(
         if (isCancelled()) return deferred
         const drained = await drainQueuedContacts(options, isCancelled)
         if (isCancelled()) return deferred
-        if (!drained && update.username === null) {
+        // Without a completed flush the stored row may be stale, so neither a
+        // delete nor a phone-number lookup is decided now.
+        if (!drained) {
             deferred.push(update)
             continue
         }
@@ -127,6 +129,11 @@ interface WaContactUsernameWriterOptions extends WaApplyContactUsernamesOptions 
 
 const DEFAULT_BATCH_TIMEOUT_MS = 30_000
 const DEFAULT_DELETE_RETRY_DELAY_MS = 1_000
+
+/** A referenced wait, so an awaiting caller always resumes. */
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 /**
  * Resolves `true` when `promise` settles (either way) first, `false` after
@@ -264,8 +271,18 @@ export function createContactUsernameWriter(
         },
         drain: async (timeoutMs) => {
             const deadline = Date.now() + timeoutMs
+            // One retry runs at once; after that, wait out the retry delay so a
+            // store that keeps failing cannot spin the drain.
+            let retriedNow = false
             while (true) {
-                if (retryTimer) retryNow()
+                if (retryTimer && retriedNow) {
+                    const waitMs = Math.min(retryDelayMs, deadline - Date.now())
+                    if (waitMs > 0) await delay(waitMs)
+                }
+                if (retryTimer) {
+                    retriedNow = true
+                    retryNow()
+                }
                 const current = chain
                 const remainingMs = deadline - Date.now()
                 if (remainingMs <= 0 || !(await settlesWithin(current, remainingMs, true))) break

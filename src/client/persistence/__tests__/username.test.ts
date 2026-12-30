@@ -104,6 +104,54 @@ test('applyContactUsernames reads after the queued writes, its own included', as
     assert.equal((await contactStore.getByJid('1@lid'))?.username, undefined)
 })
 
+test('contact username writer keeps a phone-number set made while the queue is stalled', async () => {
+    const { contactStore, state, options } = queuedStore()
+    state.queued.push({
+        jid: '1@lid',
+        phoneNumber: '5511@s.whatsapp.net',
+        username: 'old',
+        lastUpdatedMs: 1
+    })
+    state.stalled = true
+    const flushContacts = options.flushContacts
+    let calls = 0
+    const writer = createContactUsernameWriter({
+        ...options,
+        deleteRetryDelayMs: 1,
+        flushContacts: async () => {
+            calls += 1
+            if (calls > 2) state.stalled = false
+            return flushContacts()
+        },
+        logger: createNoopLogger()
+    })
+    writer.write([{ jid: '5511@s.whatsapp.net', username: 'new' }])
+    await writer.drain(1_000)
+    await flushContacts()
+    assert.equal((await contactStore.getByJid('1@lid'))?.username, 'new')
+})
+
+test('contact username writer drain backs off when every store read fails', async () => {
+    const { contactStore, options } = queuedStore()
+    let reads = 0
+    contactStore.getByJid = async () => {
+        reads += 1
+        throw new Error('store down')
+    }
+    let warnings = 0
+    const logger = { ...createNoopLogger(), warn: () => void (warnings += 1) }
+    const writer = createContactUsernameWriter({
+        ...options,
+        deleteRetryDelayMs: 50,
+        logger
+    })
+    writer.write([{ jid: '1@lid', username: null }])
+    await writer.drain(200)
+    // The first attempt, one immediate retry, then one per 50 ms delay.
+    assert.ok(reads >= 2 && reads <= 8, `reads: ${reads}`)
+    assert.ok(warnings <= 2 * reads + 2, `warnings: ${warnings}`)
+})
+
 test('applyContactUsernames defers a delete while the contact queue is stalled', async () => {
     const { contactStore, state, options } = queuedStore()
     state.queued.push({
