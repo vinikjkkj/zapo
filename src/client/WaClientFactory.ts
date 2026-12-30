@@ -275,12 +275,12 @@ function validateProxyOptions(options: WaClientOptions): void {
         readonly ws?: unknown
         readonly mediaUpload?: unknown
         readonly mediaDownload?: unknown
-        readonly catalog?: unknown
+        readonly graph?: unknown
     }
     assertProxyTransport(proxy?.ws, 'proxy.ws')
     assertProxyTransport(proxy?.mediaUpload, 'proxy.mediaUpload')
     assertProxyTransport(proxy?.mediaDownload, 'proxy.mediaDownload')
-    assertProxyTransport(proxy?.catalog, 'proxy.catalog')
+    assertProxyTransport(proxy?.graph, 'proxy.graph')
 }
 
 export function resolveWaClientBase(options: WaClientOptions, logger: Logger): WaClientBase {
@@ -719,6 +719,12 @@ export function buildWaClientDependencies(input: {
         isMobilePrimary
     })
 
+    const graphProxy =
+        options.proxy?.graph ??
+        options.proxy?.ws ??
+        options.proxy?.mediaUpload ??
+        options.proxy?.mediaDownload
+
     const businessCoordinator = createBusinessCoordinator({
         smbSession: smbSessionCoordinator,
         isOwnJid: (jid) => {
@@ -728,11 +734,7 @@ export function buildWaClientDependencies(input: {
         isConnected: () => connectionManager?.isConnected() ?? false,
         catalogGraph: new WaMetaGraphClient({
             logger,
-            proxy:
-                options.proxy?.catalog ??
-                options.proxy?.ws ??
-                options.proxy?.mediaUpload ??
-                options.proxy?.mediaDownload,
+            proxy: graphProxy,
             headers: { accept: 'application/json' },
             timeoutMs: WA_CATALOG.QUERY_TIMEOUT_MS,
             maxResponseBytes: WA_CATALOG.MAX_RESPONSE_BYTES
@@ -1614,7 +1616,7 @@ export function buildWaClientDependencies(input: {
         logger,
         authClient,
         smbSession: smbSessionCoordinator,
-        graphClient: new WaMetaGraphClient({ logger, proxy: options.proxy?.ws })
+        graphClient: new WaMetaGraphClient({ logger, proxy: graphProxy })
     })
 
     const mobileCoordinator = new WaMobileCoordinator({
