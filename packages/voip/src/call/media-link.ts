@@ -17,7 +17,8 @@ import {
     WaCallMediaMessageSequencer,
     WaCallMediaPlane,
     type WaCallMediaPlanUpdate,
-    type WaCallReaction
+    type WaCallReaction,
+    type WaMediaHost
 } from '@zapo-js/voip-media'
 import { nodeMediaHost, WaRawUdpLeg } from '@zapo-js/voip-media/node'
 
@@ -119,6 +120,7 @@ interface WaLocalCallMediaOptions {
     readonly useRawUdpTransport: boolean
     readonly mlowCompanionModel?: MLowCompanionModelSource
     readonly mlowRed?: boolean | MLowRedOptions
+    readonly createPeerConnection?: WaMediaHost['createPeerConnection']
 }
 
 /**
@@ -137,6 +139,9 @@ export class WaLocalCallMedia implements WaCallMediaLink {
         this.audio = new WaAudioEngine({ logger: logger.child({ component: 'audio-engine' }) })
         this.plane = new WaCallMediaPlane({
             ...nodeMediaHost,
+            // After the host spread, so a caller's factory wins over the Node host's own.
+            createPeerConnection:
+                options.createPeerConnection ?? nodeMediaHost.createPeerConnection,
             logger,
             useOriginalRelayPort: options.useOriginalRelayPort,
             mlowCompanionModel: options.mlowCompanionModel,
