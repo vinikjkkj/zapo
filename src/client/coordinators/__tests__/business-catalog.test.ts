@@ -128,6 +128,7 @@ function setup(
         }),
         isConnected: () => true,
         isOwnJid: () => options.owner ?? false,
+        getPrimaryIdentityKeyPair: () => null,
         getOwnJid: async () => '5511@s.whatsapp.net',
         queryWithContext: () => Promise.reject(new Error('unused')),
         getMediaConn: async () => ({

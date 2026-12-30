@@ -2,7 +2,11 @@ import {
     WaCoexSmbTokenError,
     type WaSmbSessionCoordinator
 } from '@client/coordinators/WaSmbSessionCoordinator'
-import { parseBusinessProfileNode, parseVerifiedNameNode } from '@client/events/business'
+import {
+    parseBusinessProfileNode,
+    parseVerifiedNameNode,
+    VN_ISSUER_SMB
+} from '@client/events/business'
 import {
     assertCatalogMutationSuccess,
     parseCatalogDeletedCount,
@@ -39,10 +43,12 @@ import {
     type WaUploadMediaSource
 } from '@client/media'
 import type { WaBusinessProfileResult, WaVerifiedNameResult } from '@client/types'
+import { randomIntAsync, type SignalKeyPair, xeddsaSign } from '@crypto'
 import type { Logger } from '@infra/log/types'
 import { CATALOG_IMAGE_UPLOAD_PATH, PPS_UPLOAD_PATHS } from '@media/constants'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
+import { proto } from '@proto'
 import { WA_CATALOG } from '@protocol/catalog'
 import { WA_COEX_SMB_IQ } from '@protocol/coex-graph'
 import { WA_NODE_TAGS } from '@protocol/nodes'
@@ -53,6 +59,7 @@ import {
     buildGetBusinessProfileIq,
     buildGetBusinessUsyncQueryNode,
     buildGetVerifiedNameIq,
+    buildSetVerifiedNameIq,
     type WaEditBusinessProfileInput
 } from '@transport/node/builders/business'
 import {
@@ -95,6 +102,11 @@ export interface WaBusinessCoordinator {
     readonly editBusinessProfile: (input: WaEditBusinessProfileInput) => Promise<void>
     /** Fetches a single business verified-name record (or `null`). */
     readonly getVerifiedName: (jid: string) => Promise<WaVerifiedNameResult | null>
+    /**
+     * Sets the current account's business name. **Business-only**, and only from a
+     * mobile-primary session: the certificate is signed with the primary identity key.
+     */
+    readonly setVerifiedName: (name: string) => Promise<void>
     /** Batched verified-name lookup over many JIDs (usync). */
     readonly getVerifiedNames: (
         jids: readonly string[]
@@ -153,6 +165,8 @@ interface WaBusinessCoordinatorOptions {
     readonly isOwnJid: (jid: string) => boolean
     /** User JID that catalog writes take: the LID when the server enables it, else the number. */
     readonly getOwnJid: () => Promise<string | null>
+    /** Identity key of a mobile-primary session, null on a companion. */
+    readonly getPrimaryIdentityKeyPair: () => SignalKeyPair | null
     readonly isConnected: () => boolean
     readonly catalogGraph: Pick<WaMetaGraphClient, 'execute'>
     readonly queryWithContext: (
@@ -189,6 +203,17 @@ function parseVerifiedName(result: BinaryNode): WaVerifiedNameResult | null {
     const vnNode = findNodeChild(result, WA_BUSINESS_NOTIFICATION_TAGS.VERIFIED_NAME)
     if (!vnNode) return null
     return parseVerifiedNameNode(vnNode)
+}
+
+async function signVerifiedName(name: string, identity: SignalKeyPair): Promise<Uint8Array> {
+    const serial = await randomIntAsync(1, 2 ** 48)
+    const details = proto.VerifiedNameCertificate.Details.encode({
+        serial,
+        issuer: VN_ISSUER_SMB,
+        verifiedName: name
+    }).finish()
+    const signature = await xeddsaSign(identity.privKey, details)
+    return proto.VerifiedNameCertificate.encode({ details, signature }).finish()
 }
 
 function parseUsyncVerifiedNames(result: BinaryNode): readonly WaVerifiedNameBatchEntry[] {
@@ -488,6 +513,15 @@ export function createBusinessCoordinator(
             })
             assertIqResult(result, 'business.getVerifiedName')
             return parseVerifiedName(result)
+        },
+
+        setVerifiedName: async (name) => {
+            if (!name.trim()) throw new Error('verified name cannot be empty')
+            const identity = options.getPrimaryIdentityKeyPair()
+            if (!identity) throw new Error('setVerifiedName requires a mobile-primary session')
+            const node = buildSetVerifiedNameIq(await signVerifiedName(name, identity))
+            const result = await queryWithContext('business.setVerifiedName', node)
+            assertIqResult(result, 'business.setVerifiedName')
         },
 
         getVerifiedNames: async (jids) => {

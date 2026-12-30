@@ -32,7 +32,7 @@ interface WaParseBusinessNotificationResult {
 }
 
 const VN_ISSUER_API = 'ent:wa'
-const VN_ISSUER_SMB = 'smb:wa'
+export const VN_ISSUER_SMB = 'smb:wa'
 
 function parseCertificateContent(
     contentBytes: Uint8Array

@@ -6,6 +6,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { createBusinessCoordinator } from '@client/coordinators/WaBusinessCoordinator'
+import { X25519, xeddsaVerify } from '@crypto'
 import { createNoopLogger } from '@infra/log/types'
 import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { proto } from '@proto'
@@ -32,6 +33,7 @@ function makeBusinessCoordinator(overrides: Partial<CoordinatorDeps> = {}) {
             discard: () => undefined
         },
         isOwnJid: () => false,
+        getPrimaryIdentityKeyPair: () => null,
         getOwnJid: async () => null,
         isConnected: () => true,
         catalogGraph: {
@@ -669,4 +671,61 @@ test('business coordinator deletes cover photo', async () => {
     assert.equal(coverNode.tag, 'cover_photo')
     assert.equal(coverNode.attrs.op, 'delete')
     assert.equal(coverNode.attrs.id, 'photo-456')
+})
+
+test('business coordinator signs and sets the verified name with the primary identity key', async () => {
+    const identity = await X25519.generateKeyPair()
+    const nodes: BinaryNode[] = []
+    const coordinator = makeBusinessCoordinator({
+        getPrimaryIdentityKeyPair: () => identity,
+        queryWithContext: async (_context, node) => {
+            nodes.push(node)
+            return createIqResult()
+        }
+    })
+    await coordinator.setVerifiedName('Example Store')
+    assert.equal(nodes.length, 1)
+    assert.equal(nodes[0].attrs.type, 'set')
+    assert.equal(nodes[0].attrs.xmlns, WA_XMLNS.BUSINESS)
+    const [child] = nodes[0].content as readonly BinaryNode[]
+    assert.equal(child.tag, 'verified_name')
+    assert.deepEqual(child.attrs, { v: '2' })
+    const certificate = proto.VerifiedNameCertificate.decode(child.content as Uint8Array)
+    assert.ok(certificate.details && certificate.signature)
+    const details = proto.VerifiedNameCertificate.Details.decode(certificate.details)
+    assert.equal(details.verifiedName, 'Example Store')
+    assert.equal(details.issuer, 'smb:wa')
+    assert.ok(Number(details.serial) > 0)
+    assert.equal(
+        await xeddsaVerify(identity.pubKey, certificate.details, certificate.signature),
+        true
+    )
+})
+
+test('business coordinator refuses to set the verified name on a companion, empty or on a server error', async () => {
+    const unsent = () => Promise.reject(new Error('must not send'))
+    await assert.rejects(
+        makeBusinessCoordinator({ queryWithContext: unsent }).setVerifiedName('Example Store'),
+        /mobile-primary/
+    )
+    const identity = await X25519.generateKeyPair()
+    const getPrimaryIdentityKeyPair = () => identity
+    await assert.rejects(
+        makeBusinessCoordinator({
+            getPrimaryIdentityKeyPair,
+            queryWithContext: unsent
+        }).setVerifiedName(' '),
+        /empty/
+    )
+    await assert.rejects(
+        makeBusinessCoordinator({
+            getPrimaryIdentityKeyPair,
+            queryWithContext: async () => ({
+                tag: 'iq',
+                attrs: { type: 'error' },
+                content: [{ tag: 'error', attrs: { code: '406', text: 'not-acceptable' } }]
+            })
+        }).setVerifiedName('Example Store'),
+        /406/
+    )
 })

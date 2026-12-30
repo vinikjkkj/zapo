@@ -219,6 +219,10 @@ omits them. New products go through a Meta review, reported in `reviewStatus`;
 other accounts may not see them before it is `APPROVED`. Writes are never retried; after a `CATALOG_QUERY_TIMEOUT` the change
 may have been applied.
 
+A mobile-primary business session can set its own name with
+`client.business.setVerifiedName(name)`; a linked companion cannot, because the
+primary identity key signs it.
+
 Meta GraphQL requests (catalog reads and writes, and coexistence onboarding) use `proxy.graph`,
 falling back to the first of `proxy.ws`, `proxy.mediaUpload`, and
 `proxy.mediaDownload`.

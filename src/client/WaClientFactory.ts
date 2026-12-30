@@ -731,6 +731,10 @@ export function buildWaClientDependencies(input: {
             const credentials = getCurrentCredentials()
             return isOwnAccountJid(jid, credentials?.meJid, credentials?.meLid)
         },
+        getPrimaryIdentityKeyPair: () =>
+            isMobilePrimary()
+                ? (getCurrentCredentials()?.registrationInfo.identityKeyPair ?? null)
+                : null,
         getOwnJid: async () => {
             await abPropsCoordinator.waitForSync()
             const credentials = getCurrentCredentials()
