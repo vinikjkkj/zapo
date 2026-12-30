@@ -47,6 +47,24 @@ test('buildAccountSyncDevicesNotification omits key-index when it is unknown', (
     assert.equal(entry.attrs['key-index'], undefined)
 })
 
+test('buildAccountSyncDevicesNotification puts the coex_token ahead of the devices as ASCII bytes', () => {
+    const token = 'dG9rZW4tZnJvbS10aGUtc2VydmVy'
+    const notification = buildAccountSyncDevicesNotification({
+        devices: [{ deviceJid: '5511999999999@s.whatsapp.net' }],
+        from: '5511999999999:99@hosted',
+        coexToken: token
+    })
+
+    assert.equal(notification.attrs.from, '5511999999999:99@hosted')
+    const entries = firstChild(notification).content as BinaryNode[]
+    assert.deepEqual(
+        entries.map((entry) => entry.tag),
+        ['coex_token', 'device']
+    )
+    assert.ok(entries[0].content instanceof Uint8Array)
+    assert.equal(new TextDecoder().decode(entries[0].content), token)
+})
+
 test('buildRegistrationCodeNotification carries the code, expiry and requesting device', () => {
     const notification = buildRegistrationCodeNotification({
         code: '123456',

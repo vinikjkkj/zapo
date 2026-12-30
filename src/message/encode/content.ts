@@ -1,6 +1,7 @@
 import type {
     WaMessageKey,
     WaMessageTargetInput,
+    WaSendBusinessMessage,
     WaSendEventMessage,
     WaSendEventResponseMessage,
     WaSendKeepMessage,
@@ -11,7 +12,8 @@ import type {
     WaSendReactionMessage,
     WaSendRevokeMessage,
     WaSendTextMessage,
-    WaSendTypedMessage
+    WaSendTypedMessage,
+    WaSendUnscheduleMessage
 } from '@message/types'
 import { proto, type Proto } from '@proto'
 import {
@@ -113,6 +115,16 @@ export function isSendRevokeMessage(content: unknown): content is WaSendRevokeMe
     )
 }
 
+export function isSendUnscheduleMessage(content: unknown): content is WaSendUnscheduleMessage {
+    return (
+        !!content &&
+        typeof content === 'object' &&
+        'type' in content &&
+        content.type === 'unschedule' &&
+        'target' in content
+    )
+}
+
 export function isSendPinMessage(content: unknown): content is WaSendPinMessage {
     if (!content || typeof content !== 'object' || !('type' in content) || !('target' in content)) {
         return false
@@ -175,11 +187,32 @@ export function isSendEventResponseMessage(
     )
 }
 
+/** Recognizes typed interactive/business content by its discriminator. */
+export function isSendBusinessMessage(content: unknown): content is WaSendBusinessMessage {
+    if (!content || typeof content !== 'object' || !('type' in content)) return false
+    switch (content.type) {
+        case 'buttons':
+        case 'interactive':
+        case 'list':
+        case 'carousel':
+        case 'native-form':
+        case 'payment':
+        case 'charge':
+        case 'catalog':
+        case 'product':
+            return true
+        default:
+            return false
+    }
+}
+
 export function isSendTypedMessage(content: unknown): content is WaSendTypedMessage {
     return (
+        isSendBusinessMessage(content) ||
         isSendTextMessage(content) ||
         isSendReactionMessage(content) ||
         isSendRevokeMessage(content) ||
+        isSendUnscheduleMessage(content) ||
         isSendPinMessage(content) ||
         isSendKeepMessage(content) ||
         isSendPollMessage(content) ||
@@ -205,6 +238,19 @@ const VIEW_ONCE_MEDIA_FIELDS = [
 
 export function supportsViewOnce(message: Proto.IMessage): boolean {
     return VIEW_ONCE_MEDIA_FIELDS.some((field) => message[field])
+}
+
+/** `true` when a view-once marker sits on any envelope layer or on the media inside it. */
+export function isViewOnceMessage(message: Proto.IMessage): boolean {
+    for (let layer: Proto.IMessage | null = message; layer; layer = unwrapMessageOnce(layer)) {
+        if (layer.viewOnceMessage || layer.viewOnceMessageV2 || layer.viewOnceMessageV2Extension) {
+            return true
+        }
+        for (const field of VIEW_ONCE_MEDIA_FIELDS) {
+            if (layer[field]?.viewOnce === true) return true
+        }
+    }
+    return false
 }
 
 export function wrapAsViewOnce(message: Proto.IMessage): Proto.IMessage {
@@ -249,6 +295,11 @@ export function unwrapMessage(message: Proto.IMessage): Proto.IMessage {
         if (inner === null) return msg
         msg = inner
     }
+}
+
+/** `true` when the message, however wrapped, is a live-location share. */
+export function isLiveLocationMessage(message: Proto.IMessage): boolean {
+    return !!unwrapMessage(message).liveLocationMessage
 }
 
 export function resolveMessageTypeAttr(message: Proto.IMessage): string {
@@ -338,7 +389,8 @@ function resolveDecryptFailAttrFrom(msg: Proto.IMessage): 'hide' | undefined {
         secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.EVENT_EDIT ||
         secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.POLL_EDIT ||
         secretEncType === proto.Message.SecretEncryptedMessage.SecretEncType.POLL_ADD_OPTION ||
-        msg.messageHistoryNotice
+        msg.messageHistoryNotice ||
+        msg.conditionalRevealMessage
     ) {
         return 'hide'
     }
@@ -347,6 +399,7 @@ function resolveDecryptFailAttrFrom(msg: Proto.IMessage): 'hide' | undefined {
         if (
             protocolType === proto.Message.ProtocolMessage.Type.EPHEMERAL_SYNC_RESPONSE ||
             protocolType === proto.Message.ProtocolMessage.Type.REQUEST_WELCOME_MESSAGE ||
+            protocolType === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE ||
             msg.protocolMessage.editedMessage
         ) {
             return 'hide'
@@ -386,6 +439,9 @@ function resolveEditAttrFrom(msg: Proto.IMessage): string | null {
         }
         if (protocolType === proto.Message.ProtocolMessage.Type.MESSAGE_EDIT) {
             return WA_EDIT_ATTRS.MESSAGE_EDIT
+        }
+        if (protocolType === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE) {
+            return WA_EDIT_ATTRS.SENDER_REVOKE
         }
         return null
     }
@@ -475,6 +531,8 @@ export type WaButtonAddonKind =
     | 'payment_info'
     | 'order_details'
     | 'form_message'
+    | 'catalog_message'
+    | 'cta_catalog'
 
 export function resolveButtonAddonKind(message: Proto.IMessage): WaButtonAddonKind | null {
     return resolveButtonAddonKindFrom(unwrapMessage(message))
@@ -486,16 +544,45 @@ function resolveNativeFlowAddonKind(
     const firstButtonName = nativeFlow.buttons?.[0]?.name
     if (firstButtonName === 'payment_info') return 'payment_info'
     if (firstButtonName === 'review_and_pay') return 'order_details'
+    if (firstButtonName === 'catalog_message') return 'catalog_message'
+    if (firstButtonName === 'cta_catalog') return 'cta_catalog'
     if (firstButtonName === 'form_message') return 'form_message'
     return 'interactive'
 }
 
 function resolveButtonAddonKindFrom(msg: Proto.IMessage): WaButtonAddonKind | null {
     if (msg.listMessage) return 'list'
-    if (msg.buttonsMessage) return 'interactive'
+    if (msg.buttonsMessage || msg.interactiveMessage?.carouselMessage) return 'interactive'
     const nativeFlow = msg.interactiveMessage?.nativeFlowMessage
     if (nativeFlow) return resolveNativeFlowAddonKind(nativeFlow)
     return null
+}
+
+/** `<extensions_metadata>` attrs Android adds under a galaxy_message `<native_flow>`. */
+export interface WaNativeFlowExtensionsMetadata {
+    readonly well_version: string
+    readonly flow_message_version: string
+}
+
+/** Reads the first galaxy_message button's params like the Android sender; `null` otherwise. */
+export function resolveNativeFlowExtensionsMetadata(
+    message: Proto.IMessage
+): WaNativeFlowExtensionsMetadata | null {
+    const button = unwrapMessage(message).interactiveMessage?.nativeFlowMessage?.buttons?.[0]
+    if (button?.name !== 'galaxy_message') return null
+    let params: unknown
+    try {
+        params = JSON.parse(button.buttonParamsJson || '{}')
+    } catch {
+        return { well_version: '', flow_message_version: '' }
+    }
+    const record = params && typeof params === 'object' ? (params as Record<string, unknown>) : {}
+    const wellVersion = record.well_version
+    const flowMessageVersion = record.flow_message_version
+    return {
+        well_version: typeof wellVersion === 'string' ? wellVersion.replace(/v/gi, '') : '',
+        flow_message_version: typeof flowMessageVersion === 'string' ? flowMessageVersion : ''
+    }
 }
 
 export interface MessageMetaAttrs {

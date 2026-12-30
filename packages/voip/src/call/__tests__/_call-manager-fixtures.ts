@@ -194,4 +194,30 @@ export function holdDeviceSync(deps: WaVoipDeps): () => void {
     return release
 }
 
+/** Holds the send of the first stanza whose inner tag is `tag`; `sent` records it as it leaves. */
+export function holdSend(
+    deps: WaVoipDeps,
+    sent: BinaryNode[],
+    tag: string
+): { reached: Promise<void>; release: () => void } {
+    let release!: () => void
+    let reachedNow!: () => void
+    const gate = new Promise<void>((resolve) => {
+        release = resolve
+    })
+    const reached = new Promise<void>((resolve) => {
+        reachedNow = resolve
+    })
+    const coordinator = deps.lowLevelCoordinator as unknown as {
+        sendNode: (node: BinaryNode) => Promise<void>
+    }
+    coordinator.sendNode = async (node) => {
+        sent.push(node)
+        if (findByInnerTag([node], tag).length === 0) return
+        reachedNow()
+        await gate
+    }
+    return { reached, release }
+}
+
 export const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))

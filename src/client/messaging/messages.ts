@@ -5,6 +5,7 @@ import {
     assertMediaUploadStatus,
     buildMediaUploadUrl,
     cleanupTempFile,
+    closeStream,
     getScopedMediaLogger,
     hasMediaProcessingTasks,
     isReadableStream,
@@ -36,7 +37,9 @@ import {
     createUseCaseSecret,
     WA_USE_CASE_SECRET_MODIFICATION_TYPES
 } from '@message/crypto/use-case-secret'
+import { buildBusinessMessage } from '@message/encode/business'
 import {
+    isSendBusinessMessage,
     isSendEventMessage,
     isSendEventResponseMessage,
     isSendKeepMessage,
@@ -47,6 +50,7 @@ import {
     isSendRevokeMessage,
     isSendTextMessage,
     isSendTypedMessage,
+    isSendUnscheduleMessage,
     resolveMessageTarget
 } from '@message/encode/content'
 import {
@@ -71,7 +75,8 @@ import type {
     WaSendRevokeMessage,
     WaSendStickerPackMessage,
     WaSendTextMessage,
-    WaSendTypedMessage
+    WaSendTypedMessage,
+    WaSendUnscheduleMessage
 } from '@message/types'
 import { proto, type Proto } from '@proto'
 import { WA_DEFAULTS } from '@protocol/constants'
@@ -169,6 +174,22 @@ function buildRevokeMessage(
     return {
         protocolMessage: {
             type: proto.Message.ProtocolMessage.Type.REVOKE,
+            key: targetMessageKey(ctx!.to, resolveMessageTarget(content.target))
+        }
+    }
+}
+
+function buildUnscheduleMessage(
+    content: WaSendUnscheduleMessage,
+    ctx?: WaBuildMessageContext
+): Proto.IMessage {
+    requireCtxField(ctx, 'to', 'unschedule')
+    if (!content.revealKeyId) {
+        throw new Error('unschedule message requires revealKeyId')
+    }
+    return {
+        protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE,
             key: targetMessageKey(ctx!.to, resolveMessageTarget(content.target))
         }
     }
@@ -415,6 +436,21 @@ async function buildTypedMessageContent(
     content: WaSendTypedMessage,
     ctx?: WaBuildMessageContext
 ): Promise<WaMessageBuildResult> {
+    if (isSendBusinessMessage(content)) {
+        const built = buildBusinessMessage(content, ctx?.meJid)
+        if (content.type === 'carousel') {
+            const cards = built.message.interactiveMessage!.carouselMessage!.cards!
+            for (let index = 0; index < content.cards.length; index += 1) {
+                const uploaded = await buildMediaMessage(options, content.cards[index].media)
+                const header = cards[index].header!
+                if (uploaded.message.imageMessage)
+                    header.imageMessage = { ...uploaded.message.imageMessage, caption: undefined }
+                else if (uploaded.message.videoMessage)
+                    header.videoMessage = { ...uploaded.message.videoMessage, caption: undefined }
+            }
+        }
+        return built
+    }
     if (isSendTextMessage(content)) {
         if (options.linkPreviewResolver) {
             try {
@@ -440,6 +476,7 @@ async function buildTypedMessageContent(
         return { message: buildReactionMessage(content, options.serverClock, ctx) }
     }
     if (isSendRevokeMessage(content)) return { message: buildRevokeMessage(content, ctx) }
+    if (isSendUnscheduleMessage(content)) return { message: buildUnscheduleMessage(content, ctx) }
     if (isSendPinMessage(content)) {
         return { message: buildPinMessage(content, options.serverClock, ctx) }
     }
@@ -506,6 +543,7 @@ async function resolveMimetype(
     )
 }
 
+/** Builds uploaded media and releases only builder-owned streams and temporary files. */
 async function buildMediaMessage(
     options: WaMediaMessageOptions,
     content: WaSendMediaMessage
@@ -543,14 +581,13 @@ async function buildMediaMessage(
         (content.type === 'sticker' && content.firstFrameLength === undefined) ||
         needsMimetypeDetection
     const resolved = await resolveMediaInputs(needsTempFile, content.media)
-    const mimetype = await resolveMimetype(
-        content,
-        options.media,
-        resolved.processorInput,
-        processorCtx
-    )
-
     try {
+        const mimetype = await resolveMimetype(
+            content,
+            options.media,
+            resolved.processorInput,
+            processorCtx
+        )
         let detectedFirstFrameLength: number | undefined
         if (
             content.type === 'sticker' &&
@@ -723,6 +760,8 @@ async function buildMediaMessage(
                 )
         }
     } finally {
+        if (resolved.ownsUploadStream && isReadableStream(resolved.uploadMedia))
+            await closeStream(resolved.uploadMedia)
         if (resolved.tempFilePath) {
             await cleanupTempFile(resolved.tempFilePath)
         }

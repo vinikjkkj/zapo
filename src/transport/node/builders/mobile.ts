@@ -28,12 +28,15 @@ export interface PairDeviceIqInput {
         readonly aesGcmKeyBytes: Uint8Array
         readonly ttlSeconds: number
     }
+    /** Certificate of a hosted (Cloud API) device's pairing ref; sent as the last child. */
+    readonly refCert?: string
 }
 
 /**
  * Builds the primary's `<iq type="set" xmlns="md">` carrying `<pair-device>`
  * with `ref`, `pub-key`, `device-identity`, `key-index-list`, and optional
- * `client-props`/`pem` children. The `id` is assigned by the send path.
+ * `client-props`/`pem` children, and `ref-cert` last for a hosted device. The `id` is
+ * assigned by the send path.
  */
 export function buildPairDeviceIq(input: PairDeviceIqInput): BinaryNode {
     const children: BinaryNode[] = [
@@ -67,6 +70,9 @@ export function buildPairDeviceIq(input: PairDeviceIqInput): BinaryNode {
                 { tag: WA_NODE_TAGS.KEY_ID, attrs: {}, content: '1' }
             ]
         })
+    }
+    if (input.refCert !== undefined) {
+        children.push({ tag: WA_NODE_TAGS.REF_CERT, attrs: {}, content: input.refCert })
     }
     return buildIqNode(WA_IQ_TYPES.SET, WA_DEFAULTS.HOST_DOMAIN, WA_XMLNS.MD, [
         { tag: WA_NODE_TAGS.PAIR_DEVICE, attrs: {}, content: children }

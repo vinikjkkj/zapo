@@ -494,10 +494,18 @@ export class WaMediaTransferClient {
         for (let index = 0; index < urls.length; index += 1) {
             const url = urls[index]
             const abort = this.createAbortContext(timeoutMs, signal)
+            let cleanupDeferred = false
             try {
                 const response = await send(url, abort.signal)
+                // The timeout only bounds the wait for the headers; the caller's signal keeps
+                // cancelling until the body closes.
+                abort.headersReceived()
                 const shouldFallback = response.status >= 500 && index < urls.length - 1
                 if (!shouldFallback) {
+                    if (response.body) {
+                        cleanupDeferred = true
+                        response.body.once('close', () => abort.cleanup())
+                    }
                     return {
                         url,
                         status: response.status,
@@ -525,7 +533,7 @@ export class WaMediaTransferClient {
                     message: normalized.message
                 })
             } finally {
-                abort.cleanup()
+                if (!cleanupDeferred) abort.cleanup()
             }
         }
 
@@ -537,6 +545,7 @@ export class WaMediaTransferClient {
         externalSignal: AbortSignal | undefined
     ): {
         readonly signal: AbortSignal
+        headersReceived(): void
         cleanup(): void
     } {
         const controller = new AbortController()
@@ -557,6 +566,9 @@ export class WaMediaTransferClient {
 
         return {
             signal: controller.signal,
+            headersReceived: () => {
+                clearTimeout(timer)
+            },
             cleanup: () => {
                 clearTimeout(timer)
                 if (externalSignal && onExternalAbort) {

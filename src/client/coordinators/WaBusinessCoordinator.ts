@@ -1,4 +1,24 @@
+import {
+    WaCoexSmbTokenError,
+    type WaSmbSessionCoordinator
+} from '@client/coordinators/WaSmbSessionCoordinator'
 import { parseBusinessProfileNode, parseVerifiedNameNode } from '@client/events/business'
+import { parseCatalogPage, parseCatalogProductResponse } from '@client/events/catalog'
+import type { WaSmbSession } from '@client/events/smb-token'
+import {
+    buildCatalogPageVariables,
+    buildCatalogProductVariables,
+    isCatalogNotFound,
+    isCatalogTokenRejected,
+    resolveCatalogTarget,
+    toCatalogQueryError,
+    WaCatalogError,
+    type WaCatalogPage,
+    type WaCatalogPageOptions,
+    type WaCatalogProduct,
+    type WaCatalogQueryOptions
+} from '@client/graph/catalog-operations'
+import type { WaMetaGraphClient } from '@client/graph/graph-client'
 import {
     assertMediaUploadStatus,
     parseMediaUploadJsonBody,
@@ -10,6 +30,8 @@ import type { Logger } from '@infra/log/types'
 import { PPS_UPLOAD_PATHS } from '@media/constants'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
+import { WA_CATALOG } from '@protocol/catalog'
+import { WA_COEX_SMB_IQ } from '@protocol/coex-graph'
 import { WA_NODE_TAGS } from '@protocol/nodes'
 import { WA_BUSINESS_NOTIFICATION_TAGS } from '@protocol/notification'
 import {
@@ -37,10 +59,13 @@ export interface WaVerifiedNameBatchEntry {
 
 /**
  * Coordinates WhatsApp Business profile reads/writes (profile body, verified
- * name, cover photo). Accessed via {@link WaClient.business}.
+ * name, cover photo) and catalog/product queries. Accessed via {@link WaClient.business}.
  *
  * Read methods (`getBusinessProfile`, `getVerifiedName`, `getVerifiedNames`)
- * work from any account. Write methods (`editBusinessProfile`,
+ * work from any account. Catalog reads (`getCatalog`, `getProduct`) use the public
+ * view for other accounts; the current account's owner view requires server-side
+ * Business eligibility and successful catalog authentication.
+ * Write methods (`editBusinessProfile`,
  * `updateCoverPhoto`, `deleteCoverPhoto`) are **business-only**: they target
  * the current account's own business profile and the server rejects them
  * when the account is not registered as a WhatsApp Business account.
@@ -73,9 +98,31 @@ export interface WaBusinessCoordinator {
      * WhatsApp accounts.
      */
     readonly deleteCoverPhoto: (id: string) => Promise<void>
+    /** Reads one catalog page (owner view for the current account); empty when there is no catalog.
+     * @throws WaCatalogError on query, authentication, recovery or malformed-response failures.
+     */
+    readonly getCatalog: (jid: string, options?: WaCatalogPageOptions) => Promise<WaCatalogPage>
+    /** Reads a product, or null when the product or the catalog does not exist.
+     * @throws WaCatalogError on other query/authentication failures.
+     */
+    readonly getProduct: (
+        jid: string,
+        productId: string,
+        options?: WaCatalogQueryOptions
+    ) => Promise<WaCatalogProduct | null>
+}
+
+/** Internal lifecycle hooks for the business coordinator. */
+export interface WaBusinessCoordinatorRuntime extends WaBusinessCoordinator {
+    /** Fails the catalog reads in flight, so none completes on a new connection. */
+    readonly resetCatalog: () => void
 }
 
 interface WaBusinessCoordinatorOptions {
+    readonly smbSession: Pick<WaSmbSessionCoordinator, 'getSession' | 'discard'>
+    readonly isOwnJid: (jid: string) => boolean
+    readonly isConnected: () => boolean
+    readonly catalogGraph: Pick<WaMetaGraphClient, 'execute'>
     readonly queryWithContext: (
         context: string,
         node: BinaryNode,
@@ -136,13 +183,155 @@ function parseUsyncVerifiedNames(result: BinaryNode): readonly WaVerifiedNameBat
     return out
 }
 
+/** Maps a token failure to the catalog error, without the server text it may carry. */
+function toCatalogAuthError(error: unknown): WaCatalogError {
+    if (!(error instanceof WaCoexSmbTokenError))
+        return new WaCatalogError('CATALOG_AUTH_FAILED', 'catalog authentication failed')
+    const remoteCode = error.iqCode ?? null
+    if (remoteCode === WA_COEX_SMB_IQ.INCORRECT_NONCE_CODE)
+        return new WaCatalogError(
+            'CATALOG_INCORRECT_NONCE',
+            'catalog authentication failed',
+            remoteCode
+        )
+    switch (error.code) {
+        case 'rate_limited':
+            return new WaCatalogError(
+                'CATALOG_THROTTLED',
+                'catalog authentication failed',
+                remoteCode
+            )
+        case 'recovery_required':
+            return new WaCatalogError(
+                'CATALOG_RECOVERY_REQUIRED',
+                'catalog account recovery is required',
+                remoteCode
+            )
+        case 'nonce_timeout':
+            return new WaCatalogError('CATALOG_NONCE_TIMEOUT', 'catalog nonce timed out')
+        case 'invalid_response':
+            return new WaCatalogError(
+                'CATALOG_INVALID_RESPONSE',
+                'catalog authentication response is invalid'
+            )
+        default:
+            return new WaCatalogError(
+                'CATALOG_AUTH_FAILED',
+                'catalog authentication failed',
+                remoteCode
+            )
+    }
+}
+
+/** Prevents work from a disconnected session from completing on a new connection. */
+function assertCatalogActive(signal: AbortSignal): void {
+    if (signal.aborted)
+        throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog connection closed')
+}
+
 /** Builds a {@link WaBusinessCoordinator} from its IQ/media dependencies. */
 export function createBusinessCoordinator(
     options: WaBusinessCoordinatorOptions
-): WaBusinessCoordinator {
+): WaBusinessCoordinatorRuntime {
     const { queryWithContext, mediaTransfer, getMediaConn, logger, generateSid } = options
+    const { smbSession, catalogGraph, isOwnJid, isConnected } = options
+    let catalogAbort = new AbortController()
+
+    async function getOwnerSession(signal: AbortSignal): Promise<WaSmbSession> {
+        try {
+            return await smbSession.getSession({ failFast: true })
+        } catch (error) {
+            assertCatalogActive(signal)
+            throw toCatalogAuthError(error)
+        }
+    }
+
+    /** Runs the public query, or the owner one with the account's token. */
+    async function queryCatalog(input: {
+        readonly owner: boolean
+        readonly publicId: string
+        readonly ownerId: string
+        readonly locale: string
+        readonly variables: Readonly<Record<string, unknown>>
+    }): Promise<Readonly<Record<string, unknown>>> {
+        if (!isConnected())
+            throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog requires a connected client')
+        const { signal } = catalogAbort
+        const session = input.owner ? await getOwnerSession(signal) : null
+        assertCatalogActive(signal)
+        try {
+            const data = await catalogGraph.execute({
+                docId: input.owner ? input.ownerId : input.publicId,
+                docIdAsString: true,
+                variables: input.variables,
+                signal,
+                ...(session
+                    ? { accessToken: session.accessToken, locale: input.locale }
+                    : {
+                          accessToken: WA_CATALOG.PUBLIC_APPLICATION_TOKEN,
+                          endpoint: WA_CATALOG.PUBLIC_ENDPOINT,
+                          lang: input.locale
+                      })
+            })
+            assertCatalogActive(signal)
+            return data
+        } catch (error) {
+            if (session && isCatalogTokenRejected(error)) smbSession.discard(session)
+            assertCatalogActive(signal)
+            throw toCatalogQueryError(error)
+        }
+    }
 
     return {
+        getCatalog: async (jid, pageOptions) => {
+            const target = resolveCatalogTarget(jid, pageOptions)
+            const owner = isOwnJid(target.jid)
+            try {
+                const data = await queryCatalog({
+                    owner,
+                    publicId: WA_CATALOG.PUBLIC_CATALOG_QUERY,
+                    ownerId: WA_CATALOG.OWNER_CATALOG_QUERY,
+                    locale: target.locale,
+                    variables: buildCatalogPageVariables(target, owner, pageOptions?.after)
+                })
+                return parseCatalogPage(data, owner)
+            } catch (error) {
+                if (!isCatalogNotFound(error, [WA_CATALOG.NO_CATALOG_ERROR])) throw error
+                return {
+                    products: [],
+                    after: null,
+                    before: null,
+                    catalogId: null,
+                    catalogName: null
+                }
+            }
+        },
+
+        getProduct: async (jid, productId, queryOptions) => {
+            const target = resolveCatalogTarget(jid, queryOptions)
+            const variables = buildCatalogProductVariables(target, productId)
+            const owner = isOwnJid(target.jid)
+            try {
+                const data = await queryCatalog({
+                    owner,
+                    publicId: WA_CATALOG.PUBLIC_PRODUCT_QUERY,
+                    ownerId: WA_CATALOG.OWNER_PRODUCT_QUERY,
+                    locale: target.locale,
+                    variables
+                })
+                return parseCatalogProductResponse(data, owner)
+            } catch (error) {
+                const missing = [WA_CATALOG.NO_CATALOG_ERROR, WA_CATALOG.PRODUCT_NOT_FOUND_ERROR]
+                if (isCatalogNotFound(error, missing)) return null
+                throw error
+            }
+        },
+
+        resetCatalog: () => {
+            catalogAbort.abort()
+            catalogAbort = new AbortController()
+        },
+
         getBusinessProfile: async (jids) => {
             if (jids.length === 0) return []
             const node = buildGetBusinessProfileIq(jids)

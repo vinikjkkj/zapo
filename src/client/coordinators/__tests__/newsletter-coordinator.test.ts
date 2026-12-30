@@ -603,3 +603,96 @@ test('coordinator fetchMessages requires queryWithContext and forwards stanza', 
     assert.equal(messagesNode.tag, 'messages')
     assert.equal(messagesNode.attrs.before, '1234')
 })
+
+test('coordinator uploadMedia uploads plaintext blob and returns the descriptor', async () => {
+    const responseBody = new TextEncoder().encode(
+        JSON.stringify({
+            url: 'https://media.example/blob',
+            direct_path: '/v/abc',
+            handle: 'H1'
+        })
+    )
+    const captured: { url?: string; method?: string } = {}
+    const mediaTransfer = {
+        uploadStream: async (request: { url: string; method?: string }) => {
+            captured.url = request.url
+            captured.method = request.method
+            return { url: request.url, status: 200, ok: true, headers: {}, body: null }
+        },
+        readResponseBytes: async () => responseBody
+    }
+    const env = createTestCoordinator(
+        { resultData: null },
+        {
+            mediaTransfer: mediaTransfer as unknown as Parameters<
+                typeof createNewsletterCoordinator
+            >[0]['mediaTransfer'],
+            getMediaConn: async () => ({
+                auth: 'AUTH',
+                expiresAtMs: Date.now() + 60_000,
+                hosts: [{ hostname: 'mmg.whatsapp.net', isFallback: false }]
+            })
+        }
+    )
+
+    const result = await env.coordinator.uploadMedia({
+        type: 'video',
+        media: new Uint8Array([1, 2, 3, 4]),
+        mimetype: 'video/mp4'
+    })
+    assert.match(captured.url ?? '', /\/newsletter\/newsletter-video\//)
+    assert.equal(captured.method, 'POST')
+    assert.equal(result.url, 'https://media.example/blob')
+    assert.equal(result.directPath, '/v/abc')
+    assert.equal(result.handle, 'H1')
+    assert.equal(result.fileLength, 4)
+    assert.equal(result.fileSha256.byteLength, 32)
+    assert.ok(result.mediaId.length > 0)
+    assert.equal(env.sendCalls.length, 0)
+})
+
+test('coordinator uploadMedia throws without media dependencies', async () => {
+    const env = createTestCoordinator({ resultData: null })
+    await assert.rejects(
+        () =>
+            env.coordinator.uploadMedia({
+                type: 'image',
+                media: new Uint8Array([1]),
+                mimetype: 'image/jpeg'
+            }),
+        /requires mediaTransfer and getMediaConn/
+    )
+})
+
+test('coordinator downloadMedia streams plaintext channel media', async () => {
+    const { Readable } = await import('node:stream')
+    const { createHash } = await import('node:crypto')
+    const bytes = new TextEncoder().encode('channel-image')
+    const fileSha256 = new Uint8Array(createHash('sha256').update(bytes).digest())
+    const mediaTransfer = {
+        downloadStream: async () => ({
+            url: 'https://mmg.whatsapp.net/i/abc',
+            status: 200,
+            ok: true,
+            headers: {},
+            body: Readable.from([bytes])
+        })
+    }
+    const env = createTestCoordinator(
+        { resultData: null },
+        {
+            mediaTransfer: mediaTransfer as unknown as Parameters<
+                typeof createNewsletterCoordinator
+            >[0]['mediaTransfer']
+        }
+    )
+
+    const stream = await env.coordinator.downloadMedia({
+        imageMessage: { directPath: '/i/abc', fileSha256, mimetype: 'image/jpeg' }
+    })
+    const chunks: Uint8Array[] = []
+    for await (const chunk of stream) {
+        chunks.push(chunk as Uint8Array)
+    }
+    assert.equal(new TextDecoder().decode(chunks[0]), 'channel-image')
+})

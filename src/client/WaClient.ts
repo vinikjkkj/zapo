@@ -79,6 +79,8 @@ class WaClientImpl extends EventEmitter {
     private readonly observeEphemeralSetting!: (event: WaIncomingMessageEvent) => void
     private connectPromise: Promise<void> | null = null
     private acceptingIncomingEvents = true
+    /** Bumped by every `disconnect()`: a connect that recovers a transition checks it before it opens. */
+    private disconnects = 0
     private activeIncomingHandlers = 0
     private readonly incomingHandlersDrainedWaiters: Array<() => void> = []
     private disposePlugins: (() => Promise<void>) | null = null
@@ -153,6 +155,8 @@ class WaClientImpl extends EventEmitter {
         this.bindNodeTransportEvents()
         this.on('connection', (event) => {
             if (event.status !== 'close') return
+            this.deps.businessCoordinator.resetCatalog()
+            this.deps.smbSessionCoordinator.reset()
             if (!this.options.recoverFromClientTooOld) return
             if (event.reason !== WA_DISCONNECT_REASONS.FAILURE_CLIENT_TOO_OLD) return
             this.logger.warn(
@@ -164,7 +168,7 @@ class WaClientImpl extends EventEmitter {
         })
         this.on('connection', (event) => {
             if (event.status !== 'open') return
-            void this.deps.mobileCoordinator.reconcileCompanions().catch((error) => {
+            void this.deps.mobileCoordinator.handleConnectionOpen().catch((error) => {
                 this.logger.debug('companion reconcile on connect failed', {
                     message: toError(error).message
                 })
@@ -546,24 +550,47 @@ class WaClientImpl extends EventEmitter {
         this.writeBehind.restart()
 
         this.acceptingIncomingEvents = true
+        const disconnects = this.disconnects
         this.connectPromise = this.deps.connectionManager
             .connect((frame) => this.handleIncomingFrame(frame))
             .then(() => {
                 if (!this.deps.authClient.getCurrentCredentials()?.meJid) {
                     return
                 }
-                this.emit('connection', {
-                    status: 'open',
-                    reason: 'connected',
-                    code: null,
-                    isLogout: false,
-                    isNewLogin: false
-                })
+                const recovery = this.deps.mobileCoordinator.recoverBeforeOpen()
+                if (!recovery) {
+                    this.emitConnected()
+                    return
+                }
+                return recovery.then(
+                    () => {
+                        if (disconnects !== this.disconnects) {
+                            throw new Error('connect superseded by disconnect')
+                        }
+                        this.emitConnected()
+                    },
+                    async (error: unknown) => {
+                        if (disconnects === this.disconnects) {
+                            await this.deps.connectionManager.disconnect()
+                        }
+                        throw error
+                    }
+                )
             })
             .finally(() => {
                 this.connectPromise = null
             })
         return this.connectPromise
+    }
+
+    private emitConnected(): void {
+        this.emit('connection', {
+            status: 'open',
+            reason: 'connected',
+            code: null,
+            isLogout: false,
+            isNewLogin: false
+        })
     }
 
     /**
@@ -576,6 +603,7 @@ class WaClientImpl extends EventEmitter {
      * your own backoff.
      */
     public async disconnect(): Promise<void> {
+        this.disconnects += 1
         this.deps.privacyCoordinator.stopAccountSyncRefresh()
         await this.pauseIncomingEventsAndWaitDrain()
         const writeBehindFlush = await this.writeBehind.flush(
@@ -681,8 +709,8 @@ class WaClientImpl extends EventEmitter {
         return this.deps.profileCoordinator
     }
     /**
-     * Business coordinator: business profile, verified-name lookups. Reads
-     * work from any account; **writes (`editBusinessProfile`,
+     * Business coordinator: business profile, verified-name lookups and catalog
+     * reads (`getCatalog`, `getProduct`). Reads work from any account; **writes (`editBusinessProfile`,
      * `updateCoverPhoto`, `deleteCoverPhoto`) are business-only** and throw
      * on regular accounts. See {@link WaBusinessCoordinator}.
      */

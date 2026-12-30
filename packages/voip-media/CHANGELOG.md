@@ -1,5 +1,12 @@
 # @zapo-js/voip-media
 
+## 0.4.1
+
+### Patch Changes
+
+- 1df4c52: A call that ends while it is still being accepted no longer leaves its relay connections open. Closing the media during the first relay dial made the pending update dial again, and nothing closed those connections until the process exited. The call also no longer sends its `<accept>` after it ended, and a group call torn down while connecting no longer starts its heartbeat.
+- 030330d: `WaWebCallVideoSender` skips frames before encoding them while the relay link holds more than 15000 bytes unsent (`vid_rc.sctp_buffer_high_threshold_bytes`), so audio no longer queues for seconds behind video on a congested link. `WaCallMediaPlane.sendBacklog()` reports those bytes to a host that encodes its own video; it stays 0 on `@roamhq/wrtc`, which does not report them.
+
 ## 0.4.0
 
 ### Minor Changes

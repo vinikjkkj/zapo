@@ -677,6 +677,15 @@ export class WaCallMediaPlane {
     }
 
     /**
+     * Bytes the relay link holds unsent, which everything sent next waits behind, audio included.
+     * A video host skips frames before encoding them while it is high: one dropped once encoded
+     * breaks the stream until a key frame, and that key frame adds to the backlog.
+     */
+    sendBacklog(): number {
+        return this.flowing ? this.sctpRelay.sendBacklog() : 0
+    }
+
+    /**
      * Sends one Annex-B H.264 access unit and returns the RTP packet count, or 0 when video
      * cannot go out yet or is held for the peer. The stream opens on a key frame.
      * `timestampUs` may use any epoch: it is mapped onto the call's media clock.
@@ -1263,7 +1272,12 @@ export class WaCallMediaPlane {
         this.inboundVideo.push(header, payload, now, senderId)
     }
 
+    /**
+     * Dials the relays, never once stopped: `stop` may run while an update awaits its first dial,
+     * and nothing would close the legs of a second one.
+     */
     private async connectRelays(relays: WaCallMediaRelays): Promise<void> {
+        if (this.stopped) return
         this.logger.debug('connecting relays', {
             endpointCount: relays.endpoints.length,
             generation: relays.generation ?? 0

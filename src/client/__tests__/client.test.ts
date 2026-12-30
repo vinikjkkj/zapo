@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Agent as HttpsAgent } from 'node:https'
 import test, { type TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 
@@ -740,6 +741,82 @@ test('buildWaClientDependencies wires privacy coordinator', () => {
     assert.equal(typeof dependencies.privacyCoordinator.getPrivacySettings, 'function')
 })
 
+test('proxy.graph carries the catalog and the coexistence requests, with the other proxies as fallback', async () => {
+    const recorder = (name: string, seen: string[]) =>
+        Object.assign(new HttpsAgent(), {
+            addRequest: (
+                request: { emit: (event: 'error', error: Error) => boolean },
+                { host }: { readonly host?: string }
+            ) => {
+                seen.push(`${name} ${host}`)
+                process.nextTick(() => request.emit('error', new Error('proxy reached')))
+            }
+        })
+    for (const [names, expected] of [
+        [['ws', 'graph'], 'graph'],
+        [['mediaUpload', 'ws'], 'ws'],
+        [['mediaDownload'], 'mediaDownload']
+    ] as const) {
+        const seen: string[] = []
+        const proxy = Object.fromEntries(names.map((name) => [name, recorder(name, seen)]))
+
+        const sessionStore = {
+            auth: {} as never,
+            signal: {} as never,
+            senderKey: {} as never,
+            appState: {} as never,
+            messages: {} as never,
+            threads: {} as never,
+            contacts: {} as never,
+            retry: {} as never,
+            groupMetadata: {} as never,
+            deviceList: {} as never,
+            privacyToken: {} as never
+        }
+        const options = {
+            store: {
+                session: () => sessionStore
+            },
+            sessionId: 'session',
+            proxy
+        } as unknown as WaClientOptions
+
+        const base = resolveWaClientBase(options, createNoopLogger())
+        const runtime = {
+            sendNode: async (_node: BinaryNode) => undefined,
+            query: async (_node: BinaryNode) =>
+                ({ tag: 'iq', attrs: { type: 'result' } }) as BinaryNode,
+            queryWithContext: async (_context: string, _node: BinaryNode) =>
+                ({ tag: 'iq', attrs: { type: 'result' } }) as BinaryNode,
+            syncAppState: async () => undefined,
+            syncAppStateWithOptions: async () => ({ collections: [] }) as never,
+            emitEvent: (() => undefined) as never,
+            handleIncomingMessageEvent: async () => undefined,
+            handleError: (_error: Error) => undefined,
+            handleIncomingFrame: async (_frame: Uint8Array) => undefined,
+            clearStoredState: async () => undefined,
+            resumeIncomingEvents: () => undefined,
+            subscribeProtocolMessage: () => () => undefined,
+            hasEventListener: () => false,
+            persistContact: () => undefined
+        }
+
+        const dependencies = buildWaClientDependencies({ base, runtime })
+        dependencies.connectionManager.isConnected = () => true
+        dependencies.smbSessionCoordinator.getSession = async () => ({
+            businessPersonId: '1',
+            accessToken: 'test-token'
+        })
+        dependencies.authClient.getCurrentCredentials = () =>
+            ({ meJid: '5511999999999@s.whatsapp.net' }) as WaAuthCredentials
+        await assert.rejects(
+            dependencies.businessCoordinator.getCatalog('5511888888888@s.whatsapp.net')
+        )
+        await assert.rejects(dependencies.coexGraphCoordinator.callGraph('1', {}))
+        assert.deepEqual(seen, [`${expected} graph.whatsapp.com`, `${expected} graph.facebook.com`])
+    }
+})
+
 test('buildWaClientDependencies wires trusted contact token AB prop overrides', () => {
     const sessionStore = {
         auth: {} as never,
@@ -1465,4 +1542,143 @@ test('history.sink is skipped when history.enabled is false, and the primary is 
 
     assert.equal(calls, 0)
     assert.deepEqual(result.timeline, ['receipt'])
+})
+
+interface ConnectFake {
+    connectPromise: Promise<void> | null
+    disconnects: number
+    readonly events: string[]
+    readonly [key: string]: unknown
+}
+
+function createConnectFake(input: {
+    readonly recoverBeforeOpen: () => Promise<void> | null
+    readonly registered?: boolean
+}): ConnectFake {
+    const events: string[] = []
+    const prototype = WaClient.prototype as unknown as Record<string, unknown>
+    return {
+        connectPromise: null,
+        disconnects: 0,
+        events,
+        disposePlugins: () => undefined,
+        writeBehind: { restart: () => undefined },
+        acceptingIncomingEvents: false,
+        logger: createNoopLogger(),
+        handleIncomingFrame: () => Promise.resolve(),
+        emit: (name: string, payload: { status: string }) =>
+            events.push(`${name}:${payload.status}`),
+        emitConnected: prototype.emitConnected,
+        deps: {
+            connectionManager: {
+                connect: () => {
+                    events.push('socket')
+                    return Promise.resolve()
+                },
+                disconnect: () => {
+                    events.push('socket closed')
+                    return Promise.resolve()
+                }
+            },
+            authClient: {
+                getCurrentCredentials: () => (input.registered === false ? null : { meJid: 'me' })
+            },
+            mobileCoordinator: { recoverBeforeOpen: input.recoverBeforeOpen }
+        }
+    }
+}
+
+function runConnect(fake: ConnectFake): Promise<void> {
+    const connect = (WaClient.prototype as unknown as { connect: (this: unknown) => Promise<void> })
+        .connect
+    return connect.call(fake)
+}
+
+test('connect opens the client at once when nothing needs recovering', async () => {
+    const fake = createConnectFake({ recoverBeforeOpen: () => null })
+
+    await runConnect(fake)
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect waits for the recovery and opens only after it', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(fake.events, ['socket'])
+    finish()
+    await connecting
+
+    assert.deepEqual(fake.events, ['socket', 'connection:open'])
+})
+
+test('connect closes the socket and fails when the recovery fails, without opening', async () => {
+    const fake = createConnectFake({
+        recoverBeforeOpen: () => Promise.reject(new Error('identity diverged'))
+    })
+
+    await assert.rejects(() => runConnect(fake), /identity diverged/)
+
+    assert.deepEqual(fake.events, ['socket', 'socket closed'])
+    assert.equal(fake.connectPromise, null)
+})
+
+test('connect does not open a client that was disconnected while its recovery ran', async () => {
+    let finish!: () => void
+    const fake = createConnectFake({
+        recoverBeforeOpen: () =>
+            new Promise<void>((resolve) => {
+                finish = resolve
+            })
+    })
+
+    const connecting = runConnect(fake)
+    const rejected = assert.rejects(connecting, /superseded by disconnect/)
+    await new Promise((resolve) => setImmediate(resolve))
+    fake.disconnects += 1
+    finish()
+    await rejected
+
+    assert.deepEqual(fake.events, ['socket'])
+})
+
+test('buildNewsletterMessageContent rejects unschedule content', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    await assert.rejects(
+        () =>
+            buildNewsletterMessageContent(
+                { logger: createNoopLogger() },
+                {
+                    type: 'unschedule',
+                    target: {
+                        remoteJid: '120363000000000000@newsletter',
+                        id: 'SCHEDULED1',
+                        fromMe: true
+                    },
+                    revealKeyId: 'rk-1'
+                }
+            ),
+        /do not accept 'unschedule'/
+    )
+})
+
+test('buildNewsletterMessageContent rejects a raw unschedule payload, wrapped or not', async () => {
+    const { buildNewsletterMessageContent } = await import('@client/newsletter/content')
+    const unschedule = {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE }
+    }
+    for (const content of [unschedule, { ephemeralMessage: { message: unschedule } }]) {
+        await assert.rejects(
+            () => buildNewsletterMessageContent({ logger: createNoopLogger() }, content),
+            /do not accept addon\/update/
+        )
+    }
 })

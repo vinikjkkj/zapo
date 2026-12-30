@@ -1,7 +1,15 @@
 export const WA_USERNAME_LIMITS = Object.freeze({
     MIN_LENGTH: 3,
     MAX_LENGTH: 35,
-    KEY_LENGTH: 4
+    /**
+     * Length of the older 4-digit key only.
+     *
+     * @deprecated keys can also be 6 characters long; use `KEY_LENGTHS` or
+     * `isUsernameKey` instead.
+     */
+    KEY_LENGTH: 4,
+    /** Every valid username key length: the 4-digit key and the 6-character key. */
+    KEY_LENGTHS: Object.freeze([4, 6] as const)
 } as const)
 
 export const WA_USERNAME_VALIDATION_ERRORS = Object.freeze({
@@ -97,14 +105,15 @@ export function isValidUsername(username: string): boolean {
     return validateUsernameLocally(username).isValid
 }
 
-/** True for the 4-digit numeric username key (recovery PIN). */
+/**
+ * WhatsApp Web's default `username_key_regex` AB prop: the older 4-digit key or
+ * the 6-character key of uppercase letters and digits.
+ */
+const USERNAME_KEY_PATTERN = /^(?:[0-9]{4}|[A-Z0-9]{6})$/
+
+/** True for a username key (recovery PIN): 4 digits, or 6 uppercase letters and digits. */
 export function isUsernameKey(key: string): boolean {
-    if (key.length !== WA_USERNAME_LIMITS.KEY_LENGTH) return false
-    for (let index = 0; index < key.length; index += 1) {
-        const digit = key.charCodeAt(index) - 48
-        if (digit < 0 || digit > 9) return false
-    }
-    return true
+    return USERNAME_KEY_PATTERN.test(key)
 }
 
 /**
@@ -140,7 +149,7 @@ export function splitUsernameHandle(input: string): ParsedUsernameHandle {
     }
 }
 
-/** Parses `@user`, `user` or `@user:1234`. `null` when either part is invalid. */
+/** Parses `@user`, `user`, `@user:1234` or `@user:AB12CD`. `null` when either part is invalid. */
 export function parseUsernameHandle(input: string): ParsedUsernameHandle | null {
     const { username, usernameKey } = splitUsernameHandle(input)
     if (!isValidUsername(username)) return null

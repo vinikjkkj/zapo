@@ -21,6 +21,26 @@ interface WaConnectionManagerOptions {
     readonly getPassiveTasks: () => WaPassiveTasksCoordinator | null
     readonly clearStoredCredentials: () => Promise<void>
     readonly onPostPairReconnected: () => void
+    /** The client had a socket and a failed restart left it with none, without a close of its own. */
+    readonly onCommsLost?: () => void
+}
+
+interface LoginSuccessWait {
+    readonly wait: Promise<void>
+    /** Starts the deadline; a `success` that already arrived stands. */
+    readonly arm: (timeoutMs: number) => void
+    readonly cancel: () => void
+}
+
+interface RestartedComms {
+    readonly loggedIn: LoginSuccessWait
+    readonly comms: WaComms | null
+}
+
+interface LoginSuccessWaiter {
+    resolve: () => void
+    reject: (error: Error) => void
+    timer: ReturnType<typeof setTimeout> | null
 }
 
 export class WaConnectionManager {
@@ -33,6 +53,7 @@ export class WaConnectionManager {
     private readonly getPassiveTasks: () => WaPassiveTasksCoordinator | null
     private readonly clearStoredCredentialsCallback: () => Promise<void>
     private readonly onPostPairReconnected: () => void
+    private readonly onCommsLost: () => void
     private comms: WaComms | null
     private clockSkewMs: number | null
     private mediaConnCache: WaMediaConn | null
@@ -43,6 +64,7 @@ export class WaConnectionManager {
     private pendingComms: WaComms | null
     private lifecycleGeneration: number
     private lifecycleQueue: Promise<void>
+    private readonly loginSuccessWaiters = new Set<LoginSuccessWaiter>()
 
     public constructor(options: WaConnectionManagerOptions) {
         this.logger = options.logger
@@ -54,6 +76,7 @@ export class WaConnectionManager {
         this.getPassiveTasks = options.getPassiveTasks
         this.clearStoredCredentialsCallback = options.clearStoredCredentials
         this.onPostPairReconnected = options.onPostPairReconnected
+        this.onCommsLost = options.onCommsLost ?? (() => undefined)
         this.comms = null
         this.clockSkewMs = null
         this.mediaConnCache = null
@@ -120,7 +143,54 @@ export class WaConnectionManager {
         return this.pairingReconnectPromise !== null
     }
 
+    /**
+     * Replaces the socket with a fresh login under the current credentials and resolves once
+     * the server's `success` for it is in. No connection events are emitted.
+     *
+     * @throws when there is no active connection, the login fails, or no `success` arrives
+     * in time.
+     */
+    public async restartComms(): Promise<void> {
+        const lifecycleGeneration = this.nextLifecycleGeneration()
+        const { loggedIn, comms } = await this.runLifecycleOperation(() =>
+            this.restartCommsInternal(lifecycleGeneration)
+        )
+        try {
+            await loggedIn.wait
+        } catch (error) {
+            await this.discardReplacement(comms)
+            throw error
+        }
+    }
+
+    /** Drops a replacement socket whose login did not complete, unless a newer one took its place. */
+    private discardReplacement(comms: WaComms | null): Promise<void> {
+        return this.runLifecycleOperation(async () => {
+            if (!comms || this.comms !== comms) {
+                return
+            }
+            this.keepAlive.stop()
+            this.nodeOrchestrator.clearPending(new Error('login did not complete'))
+            this.clearCommsBinding(comms)
+            await this.stopCommsQuietly(
+                comms,
+                'failed to stop the replacement after a login timeout'
+            )
+            this.onCommsLost()
+        })
+    }
+
+    /** Called when the `success` stanza that closes a login is received. */
+    public markLoginSuccess(): void {
+        for (const waiter of this.loginSuccessWaiters) {
+            clearTimeout(waiter.timer ?? undefined)
+            waiter.resolve()
+        }
+        this.loginSuccessWaiters.clear()
+    }
+
     public async disconnect(): Promise<void> {
+        this.rejectLoginSuccessWaiters(new Error('client disconnected'))
         this.clearPairRestartTimer()
         const lifecycleGeneration = this.nextLifecycleGeneration()
         this.invalidatePendingComms('failed to stop pending comms during disconnect')
@@ -284,16 +354,119 @@ export class WaConnectionManager {
         this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
 
         this.logger.info('pairing completed, restarting comms as registered')
-        this.keepAlive.stop()
-        this.nodeOrchestrator.clearPending(new Error('restarting comms after pairing'))
-        this.clearCommsBinding(currentComms)
-        await this.stopCommsQuietly(currentComms, 'failed to stop pre-registration comms')
-        this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
-
-        await this.startCommsWithCredentials(credentials, frameHandler, lifecycleGeneration)
-        this.assertLifecycleCurrent(lifecycleGeneration, 'pairing reconnect')
+        await this.replaceComms({
+            currentComms,
+            credentials,
+            frameHandler,
+            lifecycleGeneration,
+            context: 'pairing reconnect',
+            stopWarning: 'failed to stop pre-registration comms',
+            pendingError: 'restarting comms after pairing'
+        })
 
         this.onPostPairReconnected()
+    }
+
+    /**
+     * Swaps the socket and returns the wait for its `success`. The wait is registered before
+     * the new login starts, so a `success` is never missed, and its deadline starts once the
+     * replacement is connected, not while the old socket is still stopping.
+     */
+    private async restartCommsInternal(lifecycleGeneration: number): Promise<RestartedComms> {
+        this.assertLifecycleCurrent(lifecycleGeneration, 'comms restart')
+        const frameHandler = this.frameHandler
+        const currentComms = this.comms
+        const credentials = this.authClient.getCurrentCredentials()
+        if (!frameHandler || !currentComms || !credentials?.meJid) {
+            throw new Error('comms restart requires an active, registered connection')
+        }
+
+        this.logger.info('restarting comms with a fresh login')
+        const loggedIn = this.waitForLoginSuccess()
+        loggedIn.wait.catch(() => undefined)
+        try {
+            await this.replaceComms({
+                currentComms,
+                credentials,
+                frameHandler,
+                lifecycleGeneration,
+                context: 'comms restart',
+                stopWarning: 'failed to stop comms before restart',
+                pendingError: 'restarting comms with a fresh login',
+                onConnected: () =>
+                    loggedIn.arm(this.options.iqTimeoutMs ?? WA_DEFAULTS.IQ_TIMEOUT_MS)
+            })
+        } catch (error) {
+            loggedIn.cancel()
+            if (this.comms === null && this.isLifecycleCurrent(lifecycleGeneration)) {
+                this.onCommsLost()
+            }
+            throw error
+        }
+        return { loggedIn, comms: this.comms }
+    }
+
+    private async replaceComms(input: {
+        readonly currentComms: WaComms
+        readonly credentials: WaAuthCredentials
+        readonly frameHandler: (frame: Uint8Array) => Promise<void>
+        readonly lifecycleGeneration: number
+        readonly context: string
+        readonly stopWarning: string
+        readonly pendingError: string
+        readonly onConnected?: () => void
+    }): Promise<void> {
+        const { currentComms, lifecycleGeneration, context } = input
+        this.keepAlive.stop()
+        this.nodeOrchestrator.clearPending(new Error(input.pendingError))
+        this.clearCommsBinding(currentComms)
+        await this.stopCommsQuietly(currentComms, input.stopWarning)
+        this.assertLifecycleCurrent(lifecycleGeneration, context)
+
+        await this.startCommsWithCredentials(
+            input.credentials,
+            input.frameHandler,
+            lifecycleGeneration,
+            input.onConnected
+        )
+        this.assertLifecycleCurrent(lifecycleGeneration, context)
+    }
+
+    private waitForLoginSuccess(): LoginSuccessWait {
+        const waiter: LoginSuccessWaiter = {
+            resolve: () => undefined,
+            reject: () => undefined,
+            timer: null
+        }
+        const wait = new Promise<void>((resolve, reject) => {
+            waiter.resolve = resolve
+            waiter.reject = reject
+        })
+        this.loginSuccessWaiters.add(waiter)
+        return {
+            wait,
+            arm: (timeoutMs) => {
+                if (!this.loginSuccessWaiters.has(waiter)) {
+                    return
+                }
+                waiter.timer = setTimeout(() => {
+                    this.loginSuccessWaiters.delete(waiter)
+                    waiter.reject(new Error(`login success not received after ${timeoutMs}ms`))
+                }, timeoutMs)
+            },
+            cancel: () => {
+                clearTimeout(waiter.timer ?? undefined)
+                this.loginSuccessWaiters.delete(waiter)
+            }
+        }
+    }
+
+    private rejectLoginSuccessWaiters(error: Error): void {
+        for (const waiter of this.loginSuccessWaiters) {
+            clearTimeout(waiter.timer ?? undefined)
+            waiter.reject(error)
+        }
+        this.loginSuccessWaiters.clear()
     }
 
     private async disconnectInternal(lifecycleGeneration: number): Promise<void> {
@@ -337,7 +510,8 @@ export class WaConnectionManager {
     private async startCommsWithCredentials(
         credentials: WaAuthCredentials,
         frameHandler: (frame: Uint8Array) => Promise<void>,
-        lifecycleGeneration: number
+        lifecycleGeneration: number,
+        onConnected?: () => void
     ): Promise<void> {
         this.assertLifecycleCurrent(lifecycleGeneration, 'start comms')
 
@@ -365,6 +539,7 @@ export class WaConnectionManager {
             this.pendingComms = null
             this.nodeTransport.bindComms(comms)
             this.logger.debug('comms connected')
+            onConnected?.()
             comms.startHandlingRequests()
 
             if (credentials.meJid) {

@@ -48,6 +48,7 @@ export class WaGroupLiveness {
     private readonly invisibleReported = new Set<string>()
     private invisibleSweep: ReturnType<typeof setInterval> | null = null
     private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+    private stopped = false
 
     constructor(options: WaGroupLivenessOptions) {
         this.info = options.info
@@ -94,7 +95,9 @@ export class WaGroupLiveness {
 
     /** Sends the call a `<heartbeat>` now and on every interval while this group call lasts. */
     startHeartbeat(): void {
-        if (!this.info.isGroupCall || this.heartbeatTimer || this.info.isEnded) return
+        if (!this.info.isGroupCall || this.heartbeatTimer || this.stopped || this.info.isEnded) {
+            return
+        }
         const intervalMs = this.info.voipSettings?.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS
         this.sendHeartbeat()
         this.heartbeatTimer = setInterval(() => this.sendHeartbeat(), intervalMs)
@@ -104,7 +107,7 @@ export class WaGroupLiveness {
 
     /** Starts checking, on a group call, for members nobody hears. */
     startSweep(): void {
-        if (!this.info.isGroupCall || this.invisibleSweep) return
+        if (!this.info.isGroupCall || this.invisibleSweep || this.stopped) return
         this.invisibleSweep = setInterval(
             () => this.sweepInvisibleSenders(),
             PEER_INVISIBLE_SWEEP_MS
@@ -112,8 +115,9 @@ export class WaGroupLiveness {
         this.invisibleSweep.unref?.()
     }
 
-    /** Stops the sweep, then the heartbeat. */
+    /** Stops the sweep, then the heartbeat, for good: neither starts again. */
     stop(): void {
+        this.stopped = true
         if (this.invisibleSweep) clearInterval(this.invisibleSweep)
         this.invisibleSweep = null
         if (this.heartbeatTimer) clearInterval(this.heartbeatTimer)

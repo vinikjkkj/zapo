@@ -213,6 +213,8 @@ export class WaRelayLegDialer {
                 }
             }
 
+            // Reliable, unlike WhatsApp Web's `maxRetransmits: 0`: we send no video FEC and answer
+            // no NACK or PLI, so one lost packet would break the video until the next key frame.
             const channel = pc.createDataChannel('wa-web-call', {
                 ordered: false
             })

@@ -13,11 +13,19 @@ export interface ClientSignedPreKey {
     readonly signature: Uint8Array
 }
 
+/** The `<op mode="set" reason>` a coexistence account transition puts ahead of the keys. */
+export interface ClientPreKeyTransition {
+    readonly reason: string
+    readonly coexToken: string | null
+}
+
 export interface ClientPreKeyBundle {
     readonly registrationId: number
     readonly identityKey: Uint8Array
     readonly signedPreKey: ClientSignedPreKey
     readonly preKeys: readonly ClientPreKeyEntry[]
+    /** Set when the upload carried a transition `<op>`. */
+    readonly transition?: ClientPreKeyTransition
 }
 
 export class PreKeyUploadParseError extends Error {
@@ -56,11 +64,31 @@ export function parsePreKeyUploadIq(iq: BinaryNode): ClientPreKeyBundle {
     const signedPreKey = parseSignedPreKey(skeyNode)
     const preKeys = parsePreKeyList(listNode)
 
+    const transition = parseTransition(findChild(children, 'op'))
     return {
         registrationId,
         identityKey,
         signedPreKey,
-        preKeys
+        preKeys,
+        ...(transition ? { transition } : {})
+    }
+}
+
+function parseTransition(node: BinaryNode | null): ClientPreKeyTransition | null {
+    const reason = node?.attrs.reason
+    if (!node || typeof reason !== 'string') {
+        return null
+    }
+    const tokenNode = Array.isArray(node.content) ? findChild(node.content, 'coex_token') : null
+    const token = tokenNode?.content
+    return {
+        reason,
+        coexToken:
+            typeof token === 'string'
+                ? token
+                : token instanceof Uint8Array
+                  ? new TextDecoder().decode(token)
+                  : null
     }
 }
 

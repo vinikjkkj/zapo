@@ -4,12 +4,14 @@ import test from 'node:test'
 import {
     getContentType,
     isSendMediaMessage,
+    isViewOnceMessage,
     resolveButtonAddonKind,
     resolveDecryptFailAttr,
     resolveEditAttr,
     resolveEncMediaType,
     resolveMessageTypeAttr,
     resolveMetaAttrs,
+    resolveNativeFlowExtensionsMetadata,
     resolveOutboundMessageAttrs,
     unwrapMessage
 } from '@message/encode/content'
@@ -135,6 +137,47 @@ test('an empty lottie or audio sticker wrapper still carries the sticker mediaty
     assert.equal(resolveEncMediaType(empty), 'sticker')
     assert.equal(resolveEncMediaType({ lottieStickerMessage: {} }), 'sticker')
     assert.equal(resolveEncMediaType({ audioStickerMessage: { message: null } }), 'sticker')
+})
+
+test('isViewOnceMessage finds a view-once marker on any envelope layer', () => {
+    const image = { imageMessage: {} }
+    const deviceSent = (message: Proto.IMessage): Proto.IMessage => ({
+        deviceSentMessage: { destinationJid: 'peer@s.whatsapp.net', message }
+    })
+
+    assert.equal(isViewOnceMessage(deviceSent({ viewOnceMessageV2: { message: image } })), true)
+    assert.equal(isViewOnceMessage(deviceSent({ viewOnceMessage: { message: image } })), true)
+    assert.equal(
+        isViewOnceMessage(deviceSent({ viewOnceMessageV2Extension: { message: image } })),
+        true
+    )
+    assert.equal(
+        isViewOnceMessage({
+            ephemeralMessage: { message: deviceSent({ viewOnceMessageV2: { message: image } }) }
+        }),
+        true,
+        'a marker three layers down'
+    )
+    assert.equal(isViewOnceMessage(deviceSent({ imageMessage: { viewOnce: true } })), true)
+    assert.equal(
+        isViewOnceMessage({ viewOnceMessageV2: { message: deviceSent(image) } }),
+        true,
+        'a marker above the media'
+    )
+})
+
+test('isViewOnceMessage keeps ordinary wrapped media eligible', () => {
+    const wrapped = (message: Proto.IMessage): Proto.IMessage => ({
+        deviceSentMessage: { destinationJid: 'peer@s.whatsapp.net', message }
+    })
+
+    assert.equal(isViewOnceMessage({ conversation: 'hi' }), false)
+    assert.equal(isViewOnceMessage({ imageMessage: { viewOnce: false } }), false)
+    assert.equal(isViewOnceMessage(wrapped({ imageMessage: {} })), false)
+    assert.equal(
+        isViewOnceMessage({ ephemeralMessage: { message: wrapped({ videoMessage: {} }) } }),
+        false
+    )
 })
 
 test('getContentType picks the payload key, including the unsuffixed ones', () => {
@@ -341,4 +384,49 @@ test('resolveOutboundMessageAttrs matches the individual resolvers', () => {
         assert.deepEqual(combined.metaAttrs, resolveMetaAttrs(message), label)
         assert.equal(combined.decryptFail, resolveDecryptFailAttr(message), label)
     }
+})
+
+test('resolveNativeFlowExtensionsMetadata reads the first galaxy_message button like Android', () => {
+    const flow = (name: string, buttonParamsJson?: string): Proto.IMessage => ({
+        interactiveMessage: {
+            nativeFlowMessage: {
+                buttons: [
+                    { name, buttonParamsJson },
+                    {
+                        name: 'galaxy_message',
+                        buttonParamsJson: '{"well_version":"v9","flow_message_version":"9"}'
+                    }
+                ]
+            }
+        }
+    })
+    assert.deepEqual(
+        resolveNativeFlowExtensionsMetadata(
+            flow('galaxy_message', '{"well_version":"v2","flow_message_version":"3"}')
+        ),
+        { well_version: '2', flow_message_version: '3' }
+    )
+    assert.deepEqual(resolveNativeFlowExtensionsMetadata(flow('galaxy_message')), {
+        well_version: '',
+        flow_message_version: ''
+    })
+    assert.equal(resolveNativeFlowExtensionsMetadata(flow('quick_reply', '{}')), null)
+    assert.deepEqual(resolveNativeFlowExtensionsMetadata(flow('galaxy_message', '{bad')), {
+        well_version: '',
+        flow_message_version: ''
+    })
+    assert.equal(resolveNativeFlowExtensionsMetadata({ conversation: 'hi' }), null)
+})
+
+test('unschedule protocol message resolves edit=7, decrypt-fail=hide and type=text', () => {
+    const message: Proto.IMessage = {
+        protocolMessage: { type: proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE }
+    }
+    assert.equal(resolveEditAttr(message), '7')
+    assert.equal(resolveDecryptFailAttr(message), 'hide')
+    assert.equal(resolveMessageTypeAttr(message), 'text')
+})
+
+test('a sealed conditional reveal message resolves decrypt-fail=hide', () => {
+    assert.equal(resolveDecryptFailAttr({ conditionalRevealMessage: {} }), 'hide')
 })

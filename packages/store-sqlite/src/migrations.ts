@@ -1,6 +1,7 @@
 import type { Logger } from 'zapo-js'
 
 import type { WaSqliteConnection } from './connection'
+import type { WaSqliteTableName } from './types'
 
 const UNIQUE_CONSTRAINT_ID_RE = /UNIQUE constraint failed: [A-Za-z_][A-Za-z0-9_]*\.id/
 
@@ -506,9 +507,22 @@ const SQLITE_MIGRATIONS: readonly WaSqliteMigration[] = [
         }
     },
     {
-        id: '0023_appstate_assignments',
+        id: '0023_auth_credentials_adv_account_type',
+        domain: 'auth',
+        up: (db) => {
+            if (hasColumn(db, 'auth_credentials', 'adv_account_type')) {
+                return
+            }
+            db.exec(`
+                ALTER TABLE auth_credentials ADD COLUMN adv_account_type INTEGER;
+            `)
+        }
+    },
+    {
+        id: '0024_appstate_assignments',
         domain: 'appState',
         up: (db) => {
+            if (hasColumn(db, 'appstate_collection_versions', 'assignment_data')) return
             db.exec('ALTER TABLE appstate_collection_versions ADD COLUMN assignment_data TEXT;')
         }
     }
@@ -542,6 +556,11 @@ function hasMigration(db: WaSqliteConnection, id: string): boolean {
         [id]
     )
     return !!row
+}
+
+/** The table name is inlined, not bound, so the connection's `tableNames` rewrite reaches it. */
+function hasColumn(db: WaSqliteConnection, table: WaSqliteTableName, column: string): boolean {
+    return !!db.get(`SELECT name FROM pragma_table_info('${table}') WHERE name = ?`, [column])
 }
 
 function hasDomain(

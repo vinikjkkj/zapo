@@ -22,6 +22,7 @@ import {
     applyDeviceToJid,
     buildDeviceJid,
     canonicalizeOwnAccountJid,
+    canonicalizeOwnHostedJid,
     canonicalizeSignalJid,
     canonicalizeSignalServer,
     getLoginIdentity,
@@ -39,7 +40,9 @@ import {
     normalizeRecipientJid,
     parsePhoneJid,
     parseSignalAddressFromJid,
+    resolveSelfLidReceiptJids,
     splitJid,
+    toSignalSessionAddress,
     toUserJid
 } from '@protocol/jid'
 import type {
@@ -85,6 +88,157 @@ test('canonicalizeOwnAccountJid maps own PN device JIDs to LID', () => {
         canonicalizeOwnAccountJid('5512988950329@s.whatsapp.net', meJid, null),
         '5512988950329@s.whatsapp.net'
     )
+})
+
+test('resolveSelfLidReceiptJids moves the own phone number to the lid and the peer with it when known', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const peerLid = '999988887777666@lid'
+
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:12@s.whatsapp.net',
+            recipient: peerPn,
+            meJid,
+            meLid,
+            recipientLid: peerLid
+        }),
+        { to: '111122223333444:12@lid', recipient: peerLid }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:99@hosted',
+            recipient: peerPn,
+            meJid,
+            meLid,
+            recipientLid: peerLid
+        }),
+        { to: '111122223333444:99@hosted.lid', recipient: peerLid }
+    )
+})
+
+test('resolveSelfLidReceiptJids keeps the addressing the message came with when the two ends would differ', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+    const peerPn = '5511888888888@s.whatsapp.net'
+    const phone = '5511900001111:12@s.whatsapp.net'
+
+    assert.deepEqual(resolveSelfLidReceiptJids({ to: phone, recipient: peerPn, meJid, meLid }), {
+        to: phone,
+        recipient: peerPn
+    })
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '111122223333444:3@lid',
+            recipient: peerPn,
+            meJid,
+            meLid
+        }),
+        { to: '111122223333444:3@lid', recipient: peerPn }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: phone,
+            recipient: '999988887777666@lid',
+            meJid,
+            meLid: null
+        }),
+        { to: phone, recipient: '999988887777666@lid' }
+    )
+})
+
+test('resolveSelfLidReceiptJids rewrites the own phone number as the recipient and tolerates no recipient', () => {
+    const meJid = '5511900001111:0@s.whatsapp.net'
+    const meLid = '111122223333444:0@lid'
+
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({
+            to: '5511900001111:12@s.whatsapp.net',
+            recipient: '5511900001111@s.whatsapp.net',
+            meJid,
+            meLid
+        }),
+        { to: '111122223333444:12@lid', recipient: '111122223333444@lid' }
+    )
+    assert.deepEqual(
+        resolveSelfLidReceiptJids({ to: '5511900001111:12@s.whatsapp.net', meJid, meLid }),
+        { to: '111122223333444:12@lid', recipient: undefined }
+    )
+})
+
+test('canonicalizeOwnAccountJid maps every spelling of the own hosted device to hosted.lid', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    const hostedLid = '111122223333444:99@hosted.lid'
+    assert.equal(canonicalizeOwnAccountJid('5511900001111:99@hosted', meJid, meLid), hostedLid)
+    assert.equal(
+        canonicalizeOwnAccountJid('5511900001111:99@s.whatsapp.net', meJid, meLid),
+        hostedLid
+    )
+    assert.equal(canonicalizeOwnAccountJid('111122223333444:99@lid', meJid, meLid), hostedLid)
+    assert.equal(canonicalizeOwnAccountJid(hostedLid, meJid, meLid), hostedLid)
+    assert.equal(
+        canonicalizeOwnAccountJid('111122223333444:12@lid', meJid, meLid),
+        '111122223333444:12@lid'
+    )
+})
+
+test('canonicalizeOwnAccountJid leaves other accounts and an unknown LID alone', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    for (const jid of [
+        '5511999999999:99@hosted',
+        '5511999999999:99@s.whatsapp.net',
+        '999999999999999:99@lid',
+        '999999999999999:99@hosted.lid',
+        '5511900001111:12@hosted'
+    ]) {
+        assert.equal(canonicalizeOwnAccountJid(jid, meJid, meLid), jid)
+    }
+    assert.equal(
+        canonicalizeOwnAccountJid('5511900001111:99@hosted', meJid, null),
+        '5511900001111:99@hosted'
+    )
+    assert.equal(canonicalizeOwnAccountJid('not a jid', meJid, meLid), 'not a jid')
+})
+
+test('canonicalizeOwnHostedJid keys only the own hosted device to hosted.lid', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    const hostedLid = '111122223333444:99@hosted.lid'
+    for (const jid of ['5511900001111:99@hosted', '111122223333444:99@lid', hostedLid]) {
+        assert.equal(canonicalizeOwnHostedJid(jid, meJid, meLid), hostedLid)
+    }
+    for (const jid of [
+        '5511900001111:12@s.whatsapp.net',
+        '111122223333444:12@lid',
+        '5511900001111@s.whatsapp.net',
+        '5511999999999:99@hosted',
+        '999999999999999:99@hosted.lid',
+        '5511999999999:12@s.whatsapp.net'
+    ]) {
+        assert.equal(canonicalizeOwnHostedJid(jid, meJid, meLid), jid)
+    }
+    assert.equal(
+        canonicalizeOwnHostedJid('5511900001111:99@hosted', meJid, null),
+        '5511900001111:99@hosted'
+    )
+})
+
+test('toSignalSessionAddress parses the session jid of the own hosted device', () => {
+    const meJid = '5511900001111@s.whatsapp.net'
+    const meLid = '111122223333444@lid'
+    assert.deepEqual(toSignalSessionAddress('5511900001111:99@hosted', meJid, meLid), {
+        user: '111122223333444',
+        server: 'hosted.lid',
+        device: 99
+    })
+    assert.deepEqual(toSignalSessionAddress('5511900001111:12@s.whatsapp.net', meJid, meLid), {
+        user: '5511900001111',
+        server: 's.whatsapp.net',
+        device: 12
+    })
 })
 
 test('jid split and normalization helpers', () => {
@@ -380,6 +534,13 @@ test('username key and handle parsing', () => {
     assert.equal(isUsernameKey('1234'), true)
     assert.equal(isUsernameKey('123'), false)
     assert.equal(isUsernameKey('12a4'), false)
+    assert.equal(isUsernameKey('AB12CD'), true)
+    assert.equal(isUsernameKey('123456'), true)
+    assert.equal(isUsernameKey('ab12cd'), false)
+    assert.equal(isUsernameKey('12345'), false)
+    assert.equal(isUsernameKey('ABCD'), false)
+    assert.equal(isUsernameKey('AB12CD7'), false)
+    assert.deepEqual(WA_USERNAME_LIMITS.KEY_LENGTHS, [4, 6])
     assert.equal(normalizeUsername('@joao'), 'joao')
     assert.equal(normalizeUsername('joao'), 'joao')
     assert.equal(displayUsername('joao'), '@joao')
@@ -387,6 +548,10 @@ test('username key and handle parsing', () => {
     assert.deepEqual(parseUsernameHandle('@joao'), { username: 'joao', usernameKey: null })
     assert.deepEqual(parseUsernameHandle('  joao  '), { username: 'joao', usernameKey: null })
     assert.deepEqual(parseUsernameHandle('@joao:1234'), { username: 'joao', usernameKey: '1234' })
+    assert.deepEqual(parseUsernameHandle('@joao:AB12CD'), {
+        username: 'joao',
+        usernameKey: 'AB12CD'
+    })
     assert.equal(parseUsernameHandle('@joao:12'), null)
     assert.equal(parseUsernameHandle('@ab'), null)
     assert.equal(parseUsernameHandle('   '), null)

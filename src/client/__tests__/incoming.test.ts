@@ -13,6 +13,7 @@ import type {
     WaAccountTakeoverNoticeEvent,
     WaBusinessEvent,
     WaIncomingCallEvent,
+    WaIncomingNotificationEvent,
     WaIncomingReceiptEvent,
     WaIncomingUnhandledStanzaEvent,
     WaRegistrationCodeEvent
@@ -685,4 +686,36 @@ test('receipt exposes the participant username handle without the @ prefix', asy
     assert.equal(events.length, 2)
     assert.equal(events[0].participantUsername, 'joao')
     assert.equal(events[1].participantUsername, undefined)
+})
+
+test('hosted notifications are acked and no longer reported as out of scope', async () => {
+    const sent: BinaryNode[] = []
+    const notifications: WaIncomingNotificationEvent[] = []
+    const unhandled: WaIncomingUnhandledStanzaEvent[] = []
+    const handler = createIncomingNotificationHandler({
+        logger: createNoopLogger(),
+        sendNode: async (node) => {
+            sent.push(node)
+        },
+        emitIncomingNotification: (event) => {
+            notifications.push(event)
+        },
+        emitMexNotification: () => undefined,
+        emitUnhandledStanza: (event) => {
+            unhandled.push(event)
+        }
+    })
+
+    await handler({
+        tag: 'notification',
+        attrs: { id: 'hosted-1', from: 's.whatsapp.net', type: 'hosted' },
+        content: [{ tag: 'offboarding', attrs: { product_surface: 'bb_pro' } }]
+    })
+
+    assert.equal(notifications.length, 1)
+    assert.equal(notifications[0].classification, 'core')
+    assert.deepEqual(unhandled, [])
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].tag, 'ack')
+    assert.equal(sent[0].attrs.type, 'hosted')
 })

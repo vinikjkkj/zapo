@@ -73,6 +73,10 @@ export class ConsoleLogger implements Logger {
             CONSOLE_WRITERS[level](message, { ...this.bindings, ...context })
             return
         }
+        if (context === undefined) {
+            CONSOLE_WRITERS[level](message)
+            return
+        }
         CONSOLE_WRITERS[level](message, context)
     }
 }

@@ -233,3 +233,40 @@ test('destroyClient drops one session client but keeps the siblings', async () =
         await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
 })
+
+test('the coex and companion-host events are buffered, the noisy transport ones are not', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mcp-coex-'))
+    const runtime = new McpRuntime(cfg({ authPath: join(dir, 'state.sqlite') }))
+    try {
+        const client = await runtime.ensureClient('coex')
+        const node = { tag: 'notification', attrs: { type: 'hosted' } }
+        client.emit('hosted_notification', { kind: 'sync', rawNode: node })
+        client.emit('coex_history_requested', {
+            requestId: 'R1',
+            requesterJid: '5511999999999:99@hosted',
+            responseCode: 0
+        })
+        client.emit('companion_host_linked', {
+            deviceJid: '5511999999999:99@hosted',
+            keyIndex: 1,
+            hosted: true
+        })
+        client.emit('companion_host_revoked', { deviceJid: '5511999999999:99@hosted' })
+        client.emit('companion_host_error', new Error('identity diverged'))
+        client.emit('debug_transport_frame_in', { frame: new Uint8Array(1) })
+
+        assert.deepStrictEqual(
+            runtime.listEvents({}, 'coex').map((event) => event.type),
+            [
+                'hosted_notification',
+                'coex_history_requested',
+                'companion_host_linked',
+                'companion_host_revoked',
+                'companion_host_error'
+            ]
+        )
+    } finally {
+        await runtime.destroyAll()
+        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+})

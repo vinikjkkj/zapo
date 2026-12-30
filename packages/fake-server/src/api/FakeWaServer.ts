@@ -42,6 +42,7 @@ import {
     buildAccountSyncDevicesNotification,
     type FakeAccountDevice
 } from '../protocol/push/mobile-notification'
+import { buildNotification } from '../protocol/push/notification'
 import type { ClientPreKeyBundle } from '../protocol/signal/prekey-upload'
 import type { FakeCompanionHostState } from '../state/fake-companion-host'
 import {
@@ -51,7 +52,8 @@ import {
     type PublishMediaInput
 } from '../state/fake-media-store'
 import { type BinaryNode } from '../transport/codec'
-import { type SignalKeyPair, X25519 } from '../transport/crypto'
+import { randomBytesAsync, type SignalKeyPair, X25519 } from '../transport/crypto'
+import { bytesToBase64 } from '../transport/util'
 
 import { type AppStateSyncManager, type CapturedAppStateMutation } from './AppStateSyncManager'
 import { FakePairingDriver, type FakePairingDriverOptions } from './FakePairingDriver'
@@ -419,6 +421,11 @@ export class FakeWaServer {
         return this.preKeyDispenser.capturedPreKeyBundleSnapshot()
     }
 
+    /** Recent prekey uploads, oldest first; the ones of a coexistence transition carry `transition`. */
+    public capturedPreKeyUploadsSnapshot(): readonly ClientPreKeyBundle[] {
+        return this.preKeyDispenser.capturedPreKeyUploadsSnapshot()
+    }
+
     public dispenseOneTimePreKey(): {
         readonly keyId: number
         readonly publicKey: Uint8Array
@@ -476,7 +483,13 @@ export class FakeWaServer {
      */
     public async pushAccountSyncDevices(
         pipeline: WaFakeConnectionPipeline,
-        options: { readonly devices?: readonly FakeAccountDevice[] } = {}
+        options: {
+            readonly devices?: readonly FakeAccountDevice[]
+            /** Stanza `from`, e.g. the hosted device on a coexistence teardown. */
+            readonly from?: string
+            /** Rides in `<devices>` ahead of the list, as on a coexistence teardown. */
+            readonly coexToken?: string
+        } = {}
     ): Promise<void> {
         const session = this.sessionFor(pipeline)
         const primary = session.companionHost.primary
@@ -490,7 +503,54 @@ export class FakeWaServer {
                 keyIndex: companion.keyIndex
             }))
         ]
-        await pipeline.sendStanza(buildAccountSyncDevicesNotification({ devices }))
+        await pipeline.sendStanza(
+            buildAccountSyncDevicesNotification({
+                devices,
+                ...(options.from !== undefined ? { from: options.from } : {}),
+                ...(options.coexToken !== undefined ? { coexToken: options.coexToken } : {})
+            })
+        )
+    }
+
+    /**
+     * Plays the provider ending the coexistence from its side (the Business Manager removing
+     * the number): drops the hosted device, arms the teardown so the primary's prekey upload
+     * is refused with 503 unless it is an `e2ee_transition` carrying the token, and pushes the
+     * `account_sync` that delivers the token from the hosted device. Resolves with the token.
+     */
+    public async removeHostedDeviceByProvider(
+        pipeline: WaFakeConnectionPipeline,
+        options: { readonly coexToken?: string } = {}
+    ): Promise<string> {
+        const session = this.sessionFor(pipeline)
+        const hosted = session.companionHost
+            .linkedCompanions()
+            .filter((companion) => companion.hosted === true)
+        if (hosted.length === 0) {
+            throw new Error('cannot remove the hosted device: this session has none linked')
+        }
+        const token = options.coexToken ?? bytesToBase64(await randomBytesAsync(75))
+        session.revokeCompanionDevices(hosted.map((companion) => companion.deviceJid))
+        session.companionHost.requireCoexTokenForTeardown(token)
+        await this.pushAccountSyncDevices(pipeline, {
+            from: hosted[0].deviceJid,
+            coexToken: token
+        })
+        return token
+    }
+
+    /** Pushes `<notification type="hosted">` carrying the given children (e.g. `<sync/>`). */
+    public async pushHostedNotification(
+        pipeline: WaFakeConnectionPipeline,
+        children: readonly BinaryNode[]
+    ): Promise<void> {
+        await pipeline.sendStanza(
+            buildNotification({
+                id: `hosted-${Math.random().toString(36).slice(2, 10)}`,
+                type: 'hosted',
+                content: children
+            })
+        )
     }
 
     public onAuthenticatedPipeline(listener: AuthenticatedPipelineListener): () => void {

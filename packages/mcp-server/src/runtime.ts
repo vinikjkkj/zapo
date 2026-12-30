@@ -330,6 +330,12 @@ const ALL_EVENT_NAMES = [
     'mobile_registration_code',
     'mobile_account_takeover_notice',
 
+    'companion_host_linked',
+    'companion_host_revoked',
+    'companion_host_error',
+    'hosted_notification',
+    'coex_history_requested',
+
     'debug_connection_success',
     'debug_notification',
     'debug_privacy_token',

@@ -134,15 +134,21 @@ export class SignalDeviceSyncApi {
 
     /**
      * Refreshes the device list for every JID in `userJids`. Returns the
-     * resolved per-user device JIDs (matches the on-store snapshot).
+     * resolved per-user device JIDs (matches the on-store snapshot). `fresh` skips the
+     * deduplication and the cached snapshot, so the answer is one the server gave after
+     * this call, not a lookup already in flight or a stored list.
      */
     public syncDeviceList(
         userJids: readonly string[],
-        timeoutMs = this.defaultTimeoutMs
+        timeoutMs = this.defaultTimeoutMs,
+        options: { readonly fresh?: boolean } = {}
     ): Promise<readonly { readonly jid: string; readonly deviceJids: readonly string[] }[]> {
         const normalizedUsers = this.normalizeUsers(userJids)
         if (normalizedUsers.length === 0) {
             return Promise.resolve([])
+        }
+        if (options.fresh) {
+            return this.syncDeviceListInternal(normalizedUsers, timeoutMs, true)
         }
 
         const dedupKey = normalizedUsers.join(',')
@@ -153,18 +159,20 @@ export class SignalDeviceSyncApi {
 
     private async syncDeviceListInternal(
         normalizedUsers: readonly string[],
-        timeoutMs: number
+        timeoutMs: number,
+        skipCache = false
     ): Promise<readonly { readonly jid: string; readonly deviceJids: readonly string[] }[]> {
         const nowMs = Date.now()
         const cachedByUser = new Map<string, readonly string[]>()
-        const usersToQuery = this.deviceListStore
-            ? await this.collectUsersToQuery(
-                  normalizedUsers,
-                  nowMs,
-                  cachedByUser,
-                  this.deviceListStore
-              )
-            : normalizedUsers
+        const usersToQuery =
+            this.deviceListStore && !skipCache
+                ? await this.collectUsersToQuery(
+                      normalizedUsers,
+                      nowMs,
+                      cachedByUser,
+                      this.deviceListStore
+                  )
+                : normalizedUsers
 
         if (usersToQuery.length === 0) {
             const fromCache = new Array<{

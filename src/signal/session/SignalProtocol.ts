@@ -1,4 +1,5 @@
 import { toRawPubKey, toSerializedPubKey, xeddsaVerify } from '@crypto'
+import { isCanonicalCurvePublicKey } from '@crypto/curves/X25519'
 import { isMlKemSupported, kemDecapsulate, kemEncapsulate } from '@crypto/kem/MlKem'
 import { ConsoleLogger } from '@infra/log/ConsoleLogger'
 import type { Logger } from '@infra/log/types'
@@ -562,6 +563,9 @@ export class SignalProtocol {
                 ? Promise.resolve(null)
                 : requirePreKey(this.stores.preKey, parsed.localOneTimeKeyId)
         ])
+        if (!isCanonicalCurvePublicKey(toRawPubKey(parsed.sessionBaseKey))) {
+            throw new Error('signal pkmsg base key is not canonical')
+        }
         let pqSharedSecret: Uint8Array | null = null
         let usedKyberPreKeyId: number | null = null
         if (parsed.kemCiphertext && parsed.localKyberPreKeyId !== null) {

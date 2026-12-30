@@ -7,6 +7,7 @@ import {
     type WaUploadMediaSource
 } from '@client/media'
 import type { ResolvedLinkPreviewResult } from '@client/messaging/link-preview'
+import type { WaNewsletterUploadMediaResult } from '@client/newsletter/types'
 import type { Logger } from '@infra/log/types'
 import { NEWSLETTER_MEDIA_UPLOAD_PATHS, type NewsletterMediaKind } from '@media/constants'
 import { createStickerPackZipStream } from '@media/sticker/sticker-pack'
@@ -15,6 +16,7 @@ import type { WaMediaConn } from '@media/types'
 import { buildExtendedTextWithPreview } from '@message/addons/link-preview/builder'
 import { applyContextInfo, type WaSendContextInfo } from '@message/context-info'
 import {
+    isSendBusinessMessage,
     isSendEventMessage,
     isSendEventResponseMessage,
     isSendKeepMessage,
@@ -25,6 +27,7 @@ import {
     isSendReactionMessage,
     isSendRevokeMessage,
     isSendTextMessage,
+    isSendUnscheduleMessage,
     resolveEncMediaType,
     resolveMessageTypeAttr,
     unwrapMessage
@@ -54,17 +57,8 @@ export interface WaNewsletterUploadInput {
     readonly mediaConn: WaMediaConn
 }
 
-export interface WaNewsletterUploadResult {
-    readonly url: string
-    readonly directPath: string
-    readonly handle?: string
-    readonly metadataUrl?: string
-    readonly thumbnailDirectPath?: string
-    readonly thumbnailSha256?: Uint8Array
-    readonly fileSha256: Uint8Array
-    readonly fileLength: number
-    readonly mediaId: string
-}
+/** Alias of the public upload descriptor; see `newsletter.uploadMedia`. */
+export type WaNewsletterUploadResult = WaNewsletterUploadMediaResult
 
 interface NewsletterUploadResponseJson {
     readonly url?: string
@@ -375,6 +369,9 @@ export async function buildNewsletterMessageContent(
             "newsletter sends do not accept 'poll-vote' content; use newsletter.votePoll() instead"
         )
     }
+    if (isSendBusinessMessage(content)) {
+        throw new Error(`newsletter sends do not accept typed business content: ${content.type}`)
+    }
     if (isSendPollMessage(content) || isSendEventMessage(content)) {
         throw new Error(
             `newsletter sends do not accept typed '${content.type}' content; pass the raw Proto.IMessage instead`
@@ -383,7 +380,8 @@ export async function buildNewsletterMessageContent(
     if (
         isSendPinMessage(content) ||
         isSendKeepMessage(content) ||
-        isSendEventResponseMessage(content)
+        isSendEventResponseMessage(content) ||
+        isSendUnscheduleMessage(content)
     ) {
         throw new Error(`newsletter sends do not accept '${content.type}' content`)
     }
@@ -398,7 +396,8 @@ export async function buildNewsletterMessageContent(
         inner.encCommentMessage ||
         inner.pinInChatMessage ||
         inner.keepInChatMessage ||
-        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE
+        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.REVOKE ||
+        inner.protocolMessage?.type === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE
     ) {
         throw new Error(
             'newsletter sends do not accept addon/update protobuf payloads; use the newsletter helpers instead'

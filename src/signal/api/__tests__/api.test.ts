@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { sha1 } from '@crypto'
+import { sha1, sha256 } from '@crypto'
 import { createNoopLogger } from '@infra/log/types'
 import { WA_IQ_TYPES, WA_NODE_TAGS } from '@protocol/constants'
 import { parseSignalAddressFromJid } from '@protocol/jid'
@@ -11,7 +11,8 @@ import {
     SIGNAL_KEY_DATA_LENGTH,
     SIGNAL_KEY_ID_LENGTH,
     SIGNAL_REGISTRATION_ID_LENGTH,
-    SIGNAL_SIGNATURE_LENGTH
+    SIGNAL_SIGNATURE_LENGTH,
+    signalPqUploadRetryDelayMs
 } from '@signal/api/constants'
 import { SignalDeviceSyncApi, type SignalLidSyncResult } from '@signal/api/SignalDeviceSyncApi'
 import { SignalDigestSyncApi } from '@signal/api/SignalDigestSyncApi'
@@ -461,6 +462,110 @@ test('signal digest api validates key bundle hash and maps digest mismatch reaso
     assert.equal(mismatch.reason, 'registration_mismatch')
 })
 
+test('signal digest api validates the sha-256 digest that covers the kyber keys', async () => {
+    const signalStore = new WaSignalMemoryStore()
+    const preKeyStore = new WaPreKeyMemoryStore()
+    const registration = await generateRegistrationInfo()
+    const signedPreKey = await generateSignedPreKey(3, registration.identityKeyPair.privKey)
+    const [preKey, nextPreKey] = await Promise.all([generatePreKeyPair(10), generatePreKeyPair(11)])
+    // the digest only hashes public keys, so no ML-KEM support is needed here
+    const kyber = (keyId: number, lastResort = false) => ({
+        keyId,
+        keyPair: { pubKey: makeBytes(1568, keyId), privKey: makeBytes(64, keyId) },
+        signature: makeBytes(64, keyId + 100),
+        lastResort
+    })
+    const lastResort = kyber(40, true)
+    const [first, second] = [kyber(20), kyber(21)]
+    await signalStore.setRegistrationInfo(registration)
+    await signalStore.setSignedPreKey(signedPreKey)
+    await preKeyStore.putPreKey(preKey)
+    await preKeyStore.putPreKey(nextPreKey)
+    await preKeyStore.putKyberPreKeys([lastResort, first, second])
+
+    const classic = [
+        registration.identityKeyPair.pubKey,
+        signedPreKey.keyPair.pubKey,
+        signedPreKey.signature,
+        preKey.keyPair.pubKey,
+        nextPreKey.keyPair.pubKey
+    ]
+    const node = (tag: string, content: BinaryNode['content']): BinaryNode => ({
+        tag,
+        attrs: {},
+        content
+    })
+    const idNode = (keyId: number) => node(WA_NODE_TAGS.ID, intToBytes(SIGNAL_KEY_ID_LENGTH, keyId))
+    const validate = (hash: Uint8Array, pqIds: readonly number[], withLastResort = true) =>
+        new SignalDigestSyncApi({
+            logger: createNoopLogger(),
+            signalStore,
+            preKeyStore,
+            query: async () =>
+                iqResult([
+                    node(WA_NODE_TAGS.DIGEST, [
+                        node(
+                            WA_NODE_TAGS.REGISTRATION,
+                            intToBytes(SIGNAL_REGISTRATION_ID_LENGTH, registration.registrationId)
+                        ),
+                        node(WA_NODE_TAGS.TYPE, SIGNAL_KEY_BUNDLE_TYPE_BYTES),
+                        node(WA_NODE_TAGS.IDENTITY, registration.identityKeyPair.pubKey),
+                        node(WA_NODE_TAGS.SKEY, [
+                            idNode(signedPreKey.keyId),
+                            node(WA_NODE_TAGS.VALUE, signedPreKey.keyPair.pubKey),
+                            node(WA_NODE_TAGS.SIGNATURE, signedPreKey.signature)
+                        ]),
+                        node(WA_NODE_TAGS.LIST, [idNode(nextPreKey.keyId), idNode(preKey.keyId)]),
+                        ...(withLastResort
+                            ? [node(WA_NODE_TAGS.PQ_LAST_RESORT_KEY, [idNode(lastResort.keyId)])]
+                            : []),
+                        node(WA_NODE_TAGS.PQ_LIST, pqIds.map(idNode)),
+                        node(WA_NODE_TAGS.HASH, hash)
+                    ])
+                ])
+        }).validateLocalKeyBundle()
+
+    const pqHash = sha256(
+        concatBytes([
+            ...classic,
+            lastResort.keyPair.pubKey,
+            lastResort.signature,
+            first.keyPair.pubKey,
+            second.keyPair.pubKey
+        ])
+    )
+    // the server may list the one-time keys in any order
+    for (const ids of [
+        [20, 21],
+        [21, 20]
+    ]) {
+        assert.equal((await validate(pqHash, ids)).reason, 'ok')
+    }
+    assert.equal((await validate(sha256(concatBytes(classic)), [], false)).reason, 'ok')
+    assert.equal((await validate(sha1(concatBytes(classic)), [20, 21])).reason, 'ok')
+
+    const mismatch = await validate(pqHash, [20])
+    assert.equal(mismatch.reason, 'hash_mismatch')
+    assert.equal(mismatch.shouldReupload, true)
+
+    const missing = await validate(pqHash, [20, 22])
+    assert.equal(missing.reason, 'missing_local_prekey')
+    assert.equal(missing.shouldReupload, true)
+
+    await assert.rejects(() => validate(pqHash.subarray(0, 24), [20, 21]), /invalid length 24/)
+})
+
+test('signal pq upload backoff follows the capped fibonacci schedule', () => {
+    const schedule = [10, 10, 11, 12, 14, 17]
+    for (let attempt = 0; attempt < schedule.length; attempt += 1) {
+        const delayMs = signalPqUploadRetryDelayMs(attempt)
+        assert.ok(delayMs >= schedule[attempt] * 1_000, `attempt ${attempt}: ${delayMs}`)
+        assert.ok(delayMs <= schedule[attempt] * 1_100, `attempt ${attempt}: ${delayMs}`)
+    }
+    const capped = signalPqUploadRetryDelayMs(1_000_000)
+    assert.ok(capped >= 620_000 && capped <= 682_000)
+})
+
 test('signal digest api accepts prefetched local key bundle context', async () => {
     const registration = await generateRegistrationInfo()
     const signedPreKey = await generateSignedPreKey(6, registration.identityKeyPair.privKey)
@@ -622,6 +727,77 @@ test('signal device sync api parses users/devices and reuses cache when still fr
         const second = await api.syncDeviceList(['5511999999999@s.whatsapp.net'])
         assert.equal(second.length, 1)
         assert.equal(queryCalls, 1)
+    } finally {
+        await deviceListStore.destroy()
+    }
+})
+
+test('signal device sync api asks the server for a fresh call even when the store holds a live snapshot', async () => {
+    const deviceListStore = new WaDeviceListMemoryStore(60_000)
+    const answers = [['0', '1'], ['0']]
+    let queryCalls = 0
+    const user = '5511999999999@s.whatsapp.net'
+
+    try {
+        const api = new SignalDeviceSyncApi({
+            logger: createNoopLogger(),
+            deviceListStore,
+            query: async () => {
+                const ids = answers[queryCalls]
+                queryCalls += 1
+                return iqResult([
+                    {
+                        tag: WA_NODE_TAGS.USYNC,
+                        attrs: {},
+                        content: [
+                            {
+                                tag: WA_NODE_TAGS.LIST,
+                                attrs: {},
+                                content: [
+                                    {
+                                        tag: WA_NODE_TAGS.USER,
+                                        attrs: { jid: user },
+                                        content: [
+                                            {
+                                                tag: WA_NODE_TAGS.DEVICES,
+                                                attrs: {},
+                                                content: [
+                                                    {
+                                                        tag: 'device-list',
+                                                        attrs: {},
+                                                        content: ids.map((id) => ({
+                                                            tag: 'device',
+                                                            attrs: { id }
+                                                        }))
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ])
+            }
+        })
+
+        const first = await api.syncDeviceList([user])
+        assert.equal(first[0].deviceJids.length, 2)
+        const cached = await api.syncDeviceList([user])
+        assert.equal(cached[0].deviceJids.length, 2)
+        assert.equal(queryCalls, 1, 'an ordinary call reuses the live snapshot')
+
+        const fresh = await api.syncDeviceList([user], undefined, { fresh: true })
+
+        assert.equal(queryCalls, 2, 'a fresh call goes to the server')
+        assert.deepEqual(fresh[0].deviceJids, [user])
+        const afterwards = await api.syncDeviceList([user])
+        assert.deepEqual(
+            afterwards[0].deviceJids,
+            [user],
+            'the fresh answer is what the store keeps'
+        )
     } finally {
         await deviceListStore.destroy()
     }

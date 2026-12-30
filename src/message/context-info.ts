@@ -193,9 +193,20 @@ export function pickIncomingEphemeralSettingTimestamp(
     return undefined
 }
 
+/**
+ * Keys that ride along with the content and never carry its `contextInfo`: the
+ * piggy-backed sender-key distribution of a group message comes first in the
+ * proto, so picking it would hide the quote, mentions and forward flag.
+ */
+const NON_CONTENT_KEYS = new Set([
+    'messageContextInfo',
+    'senderKeyDistributionMessage',
+    'fastRatchetKeySenderKeyDistributionMessage'
+])
+
 function pickContextInfoKey(message: Proto.IMessage): string | null {
     for (const key of Object.keys(message)) {
-        if (key === 'messageContextInfo') continue
+        if (NON_CONTENT_KEYS.has(key)) continue
         const value = (message as Record<string, unknown>)[key]
         if (
             value &&

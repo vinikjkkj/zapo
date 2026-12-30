@@ -1,5 +1,13 @@
 # @zapo-js/store-postgres
 
+## 1.4.0
+
+### Minor Changes
+
+- 3df8835: Persist the ADV account type of a mobile-primary session (`advAccountType` on the credentials).
+
+    The SQL providers add a nullable `adv_account_type` column to `auth_credentials` in a new migration; redis and mongo store it as a new field. Sessions saved before the field existed load it as unset, which reads as `E2EE`.
+
 ## 1.3.0
 
 ### Minor Changes
