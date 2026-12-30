@@ -25,6 +25,22 @@ export const WA_USERNAME_VALIDATION_ERRORS = Object.freeze({
 export type WaUsernameValidationError =
     (typeof WA_USERNAME_VALIDATION_ERRORS)[keyof typeof WA_USERNAME_VALIDATION_ERRORS]
 
+/**
+ * `code` values of the `WaServerStatusError` a username request can throw.
+ * The first three come from setting a username, the last two from resolving one
+ * with a key too often, as the requester or against the same account.
+ */
+export const WA_USERNAME_ERROR_CODES = Object.freeze({
+    NOT_AVAILABLE: 40601,
+    SET_OVER_LIMIT: 40602,
+    CHANGE_BLOCKED: 40603,
+    KEY_REQUESTOR_RATE_LIMITED: 42901,
+    KEY_REQUESTEE_RATE_LIMITED: 42902
+} as const)
+
+export type WaUsernameErrorCode =
+    (typeof WA_USERNAME_ERROR_CODES)[keyof typeof WA_USERNAME_ERROR_CODES]
+
 export type WaUsernameValidation =
     | { readonly isValid: true }
     | { readonly isValid: false; readonly errorType: WaUsernameValidationError }

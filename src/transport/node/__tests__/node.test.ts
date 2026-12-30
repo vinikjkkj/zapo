@@ -108,7 +108,16 @@ test('iq helper functions build, parse and assert response results', async () =>
     assert.equal(parsed.text, 'not-found')
     assert.equal(parsed.numericCode, 404)
 
-    assert.throws(() => assertIqResult(errNode, 'ctx'), /ctx iq failed \(404: not-found\)/)
+    assert.throws(() => assertIqResult(errNode, 'ctx'), {
+        name: 'WaServerStatusError',
+        code: 404,
+        backoffSeconds: null,
+        message: 'ctx iq failed (404: not-found)'
+    })
+    assert.throws(() => assertIqResult({ tag: 'iq', attrs: { type: 'error' } }, 'ctx'), {
+        name: 'Error',
+        message: 'ctx iq failed (error: unknown)'
+    })
 
     const warnings: Array<Record<string, unknown>> = []
     const logger: Logger = {

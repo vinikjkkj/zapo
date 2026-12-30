@@ -31,7 +31,7 @@ import {
 } from '@transport/node/builders/usync'
 import { findNodeChild, getNodeTextContent } from '@transport/node/helpers'
 import { runMexQuery, type WaMexQuerySocket } from '@transport/node/mex/client'
-import { assertIqResult } from '@transport/node/query'
+import { assertIqResult, WaServerStatusError } from '@transport/node/query'
 import { logUsyncProtocolErrors } from '@transport/node/usync'
 import type { BinaryNode } from '@transport/types'
 import { tryAsRecord, tryAsString } from '@util/coercion'
@@ -185,17 +185,22 @@ export interface WaProfileCoordinator {
      * JID - repeat the call with `usernameKey`.
      *
      * @throws when the handle fails local validation, before any round-trip.
+     * @throws {WaServerStatusError} when the server rejects the lookup. `code`
+     * is `WA_USERNAME_ERROR_CODES.KEY_REQUESTOR_RATE_LIMITED` or
+     * `KEY_REQUESTEE_RATE_LIMITED` after too many keys were tried.
      */
     readonly resolveUsername: (input: WaResolveUsernameInput) => Promise<WaUsernameLookupResult>
     /** Fetches the current account's username record (value, state, recovery pin). */
     readonly getOwnUsername: () => Promise<WaOwnUsernameResult>
     /**
      * Reserves/sets a username on the current account. Returns `true` only
-     * when the server reports `'SUCCESS'`; on any other server outcome (taken,
-     * rate-limited) it returns `false` without throwing - check the value and
-     * consult {@link checkUsernameAvailability} for suggestions.
+     * when the server reports `'SUCCESS'`, and `false` when it answers with any
+     * other result - consult {@link checkUsernameAvailability} for suggestions.
      *
      * @throws when the handle fails local validation, before any round-trip.
+     * @throws {WaServerStatusError} when the server answers with an error.
+     * `code` is `WA_USERNAME_ERROR_CODES.NOT_AVAILABLE`, `SET_OVER_LIMIT` or
+     * `CHANGE_BLOCKED` when the username itself was refused.
      */
     readonly setUsername: (input: WaSetUsernameInput) => Promise<boolean>
     /** Deletes the current account's username. Returns `true` on success. */
@@ -741,11 +746,19 @@ export function createProfileCoordinator(
                 withKey: usernameKey !== undefined
             })
             assertIqResult(result, 'profile.resolveUsername')
-            logUsyncProtocolErrors(
-                parseUsyncResultEnvelope(result),
-                logger,
-                'profile.resolveUsername'
-            )
+            const envelope = parseUsyncResultEnvelope(result)
+            logUsyncProtocolErrors(envelope, logger, 'profile.resolveUsername')
+            const contactError = envelope.errors[WA_NODE_TAGS.CONTACT]
+            if (contactError) {
+                const message = `profile.resolveUsername failed (${contactError.code ?? 'unknown'}: ${contactError.text ?? 'unknown'})`
+                throw contactError.code !== null
+                    ? new WaServerStatusError(
+                          contactError.code,
+                          message,
+                          contactError.backoffSeconds
+                      )
+                    : new Error(message)
+            }
             return parseUsernameLookup(result)
         },
 

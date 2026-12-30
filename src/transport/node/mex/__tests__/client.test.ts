@@ -109,6 +109,37 @@ test('dispatchMexQuery surfaces GraphQL errors with path and code', async () => 
     )
 })
 
+test('dispatchMexQuery exposes the numeric error code WhatsApp Web would pick', async () => {
+    const dispatchErrors = (errors: readonly unknown[]) =>
+        dispatchMexQuery(
+            {
+                query: async (): Promise<BinaryNode> => ({
+                    tag: 'iq',
+                    attrs: { type: 'result' },
+                    content: [{ tag: 'result', attrs: {}, content: jsonBytes({ errors }) }]
+                })
+            },
+            { docId: 'a', clientDocId: 'b', variables: {}, opName: 'SetUsername' }
+        )
+
+    await assert.rejects(
+        () => dispatchErrors([{ message: 'first' }, { extensions: { error_code: 40601 } }]),
+        { name: 'WaServerStatusError', code: 40601, backoffSeconds: null }
+    )
+    await assert.rejects(
+        () =>
+            dispatchErrors([
+                { extensions: { error_code: 500 } },
+                { extensions: { error_code: 40602, backoff_sec: 30, is_summary: true } }
+            ]),
+        { name: 'WaServerStatusError', code: 40602, backoffSeconds: 30 }
+    )
+    await assert.rejects(() => dispatchErrors([{ message: 'no code', extensions: null }]), {
+        name: 'Error',
+        message: 'mex/SetUsername errors: ?: no code @'
+    })
+})
+
 function argoSocket(payload: Uint8Array): { query: () => Promise<BinaryNode> } {
     return {
         query: async (): Promise<BinaryNode> => ({
