@@ -436,3 +436,19 @@ test('a re-rung group offer with no relay takes the one the ack of our accept br
     })
     assert.equal(relaysPublished(plain.link).length, before)
 })
+
+test('the ack of our accept is ignored while we leave the group call', async () => {
+    const harness = await createSession()
+    await harness.session.acceptCall()
+    const before = relaysPublished(harness.link).length
+
+    const leaving = harness.session.leaveCall()
+    await harness.session.handleCallAck({
+        tag: 'ack',
+        attrs: { class: 'call', type: 'accept', from: `${ID}@call` },
+        content: [relayDescriptor({ selfPid: '2', relays: [GRU] })]
+    })
+    await leaving
+
+    assert.equal(relaysPublished(harness.link).length, before)
+})

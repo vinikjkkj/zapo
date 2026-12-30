@@ -106,21 +106,27 @@ export interface AckRelay {
 }
 
 /**
- * The server's ack to our offer: the relay block, every device of the call as a
- * `<participant>`, and one `<te2>` per relay, all sharing one token and key.
+ * The server's ack to `offer`, our `<call>`: it echoes the stanza id and names the call only on
+ * the relay block, with every device of the call as a `<participant>` and one `<te2>` per relay,
+ * all sharing one token and key.
  */
 export function buildOfferAckNode(
-    callId: string,
+    offer: BinaryNode,
     participantJids: readonly string[],
     relays: readonly AckRelay[] = [{ name: 'gru1c01', ip: [10, 0, 0, 1], c2rRtt: 17 }]
 ): BinaryNode {
     return {
         tag: 'ack',
-        attrs: { class: 'call', type: 'offer', 'call-id': callId, id: 'OFFERMSGID' },
+        attrs: { class: 'call', type: 'offer', id: offer.attrs.id, from: offer.attrs.to },
         content: [
             {
                 tag: 'relay',
-                attrs: { uuid: 'UUID', self_pid: '1', peer_pid: '2' },
+                attrs: {
+                    uuid: 'UUID',
+                    self_pid: '1',
+                    peer_pid: '2',
+                    'call-id': callIdOf(offer) ?? ''
+                },
                 content: [
                     ...participantJids.map((jid) => ({ tag: 'participant', attrs: { jid } })),
                     { tag: 'token', attrs: { id: '0' }, content: new Uint8Array([7, 7, 7]) },

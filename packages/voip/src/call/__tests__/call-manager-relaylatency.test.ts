@@ -27,7 +27,7 @@ test('the relaylatency a caller sends on the preaccept names only the relays it 
     const callId = await manager.startCall({ peerJid: '2222222222@lid' })
     await manager.handleCallAck(
         buildOfferAckNode(
-            callId,
+            sent[0],
             ['2222222222:0@lid', '1111111111:3@lid'],
             [
                 { name: 'tcp1c01', ip: [10, 0, 0, 2], protocol: '1', c2rRtt: 5 },
@@ -81,7 +81,7 @@ test('a caller announces each relay once, however many devices of the peer preac
     const callId = await manager.startCall({ peerJid: '2222222222@lid' })
     await manager.handleCallAck(
         buildOfferAckNode(
-            callId,
+            sent[0],
             ['2222222222@lid'],
             [
                 { name: 'gru1c01', ip: [10, 0, 0, 1], c2rRtt: 17 },
@@ -135,11 +135,12 @@ test('after setup a call sends no relaylatency, however many the peer sends', as
         let callId = 'CA11CA110000000000000000000000A0'
         if (direction === 'outgoing') {
             callId = await manager.startCall({ peerJid: '2222222222@lid' })
-            await manager.handleCallAck(buildOfferAckNode(callId, ['2222222222@lid'], relays))
+            await manager.handleCallAck(buildOfferAckNode(sent[0], ['2222222222@lid'], relays))
             answerRelays(manager, callId, ['gru1c01', 'gig4c02'])
             await routeCallStanza(manager, deps, preacceptNode(callId, peer))
         } else {
-            const relayNode = (buildOfferAckNode(callId, [], relays).content as BinaryNode[])[0]
+            const offer = buildOfferNode(callId, peer)
+            const relayNode = (buildOfferAckNode(offer, [], relays).content as BinaryNode[])[0]
             await routeCallStanza(
                 manager,
                 deps,
@@ -166,7 +167,7 @@ test('a relay reachable over IPv4 and IPv6 is announced once, by its IPv4 addres
     const callId = await manager.startCall({ peerJid: '2222222222@lid' })
     await manager.handleCallAck(
         buildOfferAckNode(
-            callId,
+            sent[0],
             ['2222222222@lid'],
             [{ name: 'gru1c01', ip: [10, 0, 0, 1], c2rRtt: 17, ipv6 }]
         )

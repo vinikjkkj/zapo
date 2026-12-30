@@ -145,6 +145,8 @@ export interface WaCallMediaSessionOptions {
  */
 export class WaCallMediaSession {
     readonly info: CallInfo
+    /** Stanza id our 1:1 offer went out under, which its ack echoes. */
+    offerStanzaId: string | null = null
 
     private readonly deps: WaVoipDeps
     private readonly logger: Logger
@@ -766,6 +768,7 @@ export class WaCallMediaSession {
     }
 
     async handleCallAck(node: BinaryNode): Promise<void> {
+        if (this.isOver) return
         const ackType = node.attrs?.type
         // A re-rung group offer comes with no relay: the ack of our accept may bring it.
         if (ackType === 'accept' && this.isGroupCall) {
@@ -815,6 +818,7 @@ export class WaCallMediaSession {
                 })
             }
             await this.publishSsrcsAndKeys(keys)
+            if (this.isOver) return
         }
 
         if (this.info.isInitiator && !this.outgoingPreacceptSent && !this.isGroupCall) {

@@ -443,7 +443,7 @@ test('a group offer the server refuses ends the call and frees it', async () => 
 
     await manager.handleCallAck({
         tag: 'ack',
-        attrs: { class: 'call', type: 'offer', 'call-id': callId, error: '400' }
+        attrs: { class: 'call', type: 'offer', from: `${callId}@call`, error: '400' }
     })
 
     assert.equal(manager.getCall(callId), null)

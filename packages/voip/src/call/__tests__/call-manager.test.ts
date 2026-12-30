@@ -375,7 +375,7 @@ test('on a call we placed, accepted_elsewhere is dropped only from a device othe
         ['2222222222:0@lid', true],
         ['2222222222:87@lid', false]
     ] as const) {
-        const { deps, stores } = createMockDeps()
+        const { deps, stores, sent } = createMockDeps()
         const manager = new WaCallManager({
             deps,
             stores,
@@ -384,7 +384,11 @@ test('on a call we placed, accepted_elsewhere is dropped only from a device othe
         })
         const callId = await manager.startCall({ peerJid: '2222222222@lid' })
         await manager.handleCallAck(
-            buildOfferAckNode(callId, ['2222222222:0@lid', '2222222222:87@lid', '1111111111:3@lid'])
+            buildOfferAckNode(sent[0], [
+                '2222222222:0@lid',
+                '2222222222:87@lid',
+                '1111111111:3@lid'
+            ])
         )
         await routeCallStanza(
             manager,
@@ -521,7 +525,7 @@ test('an offer the server refuses ends the call with setup_failed instead of rin
 
     await manager.handleCallAck({
         tag: 'ack',
-        attrs: { class: 'call', type: 'offer', 'call-id': callId, id: 'OFFERMSGID', error: '400' }
+        attrs: { ...buildOfferAckNode(sent[0], []).attrs, error: '400' }
     })
 
     assert.equal(manager.getCall(callId), null)
