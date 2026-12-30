@@ -1,17 +1,25 @@
 import type { PoolConnection } from 'mysql2/promise'
 import { isUserJid } from 'zapo-js'
-import type { WaContactStore, WaStoredContactRecord } from 'zapo-js/store'
+import type { WaContactStore, WaContactUpsert, WaStoredContactRecord } from 'zapo-js/store'
 
 import { BaseMysqlStore } from './BaseMysqlStore'
 import { affectedRows, queryFirst } from './helpers'
 import type { MysqlParam, WaMysqlStorageOptions } from './types'
+
+/**
+ * A `null` username is written as `''`, which the upsert turns into SQL `NULL`.
+ * A new row keeps the `''` and reads back as no username.
+ */
+function encodeUsername(username: string | null | undefined): string | null {
+    return username === null ? '' : (username ?? null)
+}
 
 export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStore {
     public constructor(options: WaMysqlStorageOptions) {
         super(options, ['mailbox'])
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         await this.ensureReady()
         await this.pool.execute(
             `INSERT INTO ${this.t('mailbox_contacts')} (
@@ -23,7 +31,7 @@ export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStor
                 push_name = COALESCE(VALUES(push_name), push_name),
                 lid = COALESCE(VALUES(lid), lid),
                 phone_number = COALESCE(VALUES(phone_number), phone_number),
-                username = COALESCE(VALUES(username), username),
+                username = NULLIF(COALESCE(VALUES(username), username), ''),
                 last_updated_ms = VALUES(last_updated_ms)`,
             [
                 this.sessionId,
@@ -32,17 +40,17 @@ export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStor
                 record.pushName ?? null,
                 record.lid ?? null,
                 record.phoneNumber ?? null,
-                record.username ?? null,
+                encodeUsername(record.username),
                 record.lastUpdatedMs
             ]
         )
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         if (records.length === 0) return
         const runChunk = async (
             executor: { execute: PoolConnection['execute'] },
-            chunk: readonly WaStoredContactRecord[]
+            chunk: readonly WaContactUpsert[]
         ): Promise<void> => {
             const placeholders = chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ')
             const params: MysqlParam[] = []
@@ -54,7 +62,7 @@ export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStor
                     record.pushName ?? null,
                     record.lid ?? null,
                     record.phoneNumber ?? null,
-                    record.username ?? null,
+                    encodeUsername(record.username),
                     record.lastUpdatedMs
                 )
             }
@@ -68,7 +76,7 @@ export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStor
                     push_name = COALESCE(VALUES(push_name), push_name),
                     lid = COALESCE(VALUES(lid), lid),
                     phone_number = COALESCE(VALUES(phone_number), phone_number),
-                    username = COALESCE(VALUES(username), username),
+                    username = NULLIF(COALESCE(VALUES(username), username), ''),
                     last_updated_ms = VALUES(last_updated_ms)`,
                 params
             )
@@ -128,7 +136,7 @@ export class WaContactMysqlStore extends BaseMysqlStore implements WaContactStor
             pushName: (row.push_name as string | null) ?? undefined,
             lid: (row.lid as string | null) ?? undefined,
             phoneNumber: (row.phone_number as string | null) ?? undefined,
-            username: (row.username as string | null) ?? undefined,
+            username: (row.username as string | null) || undefined,
             lastUpdatedMs: Number(row.last_updated_ms)
         }
     }

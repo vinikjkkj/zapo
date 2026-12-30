@@ -1,5 +1,9 @@
 import { isUserJid } from 'zapo-js'
-import type { WaContactStore as Contract, WaStoredContactRecord } from 'zapo-js/store'
+import type {
+    WaContactStore as Contract,
+    WaContactUpsert,
+    WaStoredContactRecord
+} from 'zapo-js/store'
 import { asNumber, asOptionalString, asString } from 'zapo-js/util'
 
 import { BaseSqliteStore } from './BaseSqliteStore'
@@ -16,6 +20,14 @@ interface ContactRow extends Record<string, unknown> {
     readonly last_updated_ms: unknown
 }
 
+/**
+ * A `null` username is written as `''`, which the upsert turns into SQL `NULL`.
+ * A new row keeps the `''` and reads back as no username.
+ */
+function encodeUsername(username: string | null | undefined): string | null {
+    return username === null ? '' : (username ?? null)
+}
+
 function decodeContactRow(row: ContactRow): WaStoredContactRecord {
     return {
         jid: asString(row.jid, 'mailbox_contacts.jid'),
@@ -23,7 +35,7 @@ function decodeContactRow(row: ContactRow): WaStoredContactRecord {
         pushName: asOptionalString(row.push_name, 'mailbox_contacts.push_name'),
         lid: asOptionalString(row.lid, 'mailbox_contacts.lid'),
         phoneNumber: asOptionalString(row.phone_number, 'mailbox_contacts.phone_number'),
-        username: asOptionalString(row.username, 'mailbox_contacts.username'),
+        username: asOptionalString(row.username, 'mailbox_contacts.username') || undefined,
         lastUpdatedMs: asNumber(row.last_updated_ms, 'mailbox_contacts.last_updated_ms')
     }
 }
@@ -33,12 +45,12 @@ export class WaContactSqliteStore extends BaseSqliteStore implements Contract {
         super(options, ['mailbox'])
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         const db = await this.getConnection()
         this.upsertContactRow(db, record)
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         if (records.length === 0) {
             return
         }
@@ -92,7 +104,7 @@ export class WaContactSqliteStore extends BaseSqliteStore implements Contract {
         db.run('DELETE FROM mailbox_contacts WHERE session_id = ?', [this.options.sessionId])
     }
 
-    private upsertContactRow(db: WaSqliteConnection, record: WaStoredContactRecord): void {
+    private upsertContactRow(db: WaSqliteConnection, record: WaContactUpsert): void {
         db.run(
             `INSERT INTO mailbox_contacts (
                 session_id,
@@ -109,7 +121,7 @@ export class WaContactSqliteStore extends BaseSqliteStore implements Contract {
                 push_name=COALESCE(excluded.push_name, mailbox_contacts.push_name),
                 lid=COALESCE(excluded.lid, mailbox_contacts.lid),
                 phone_number=COALESCE(excluded.phone_number, mailbox_contacts.phone_number),
-                username=COALESCE(excluded.username, mailbox_contacts.username),
+                username=NULLIF(COALESCE(excluded.username, mailbox_contacts.username), ''),
                 last_updated_ms=excluded.last_updated_ms`,
             [
                 this.options.sessionId,
@@ -118,7 +130,7 @@ export class WaContactSqliteStore extends BaseSqliteStore implements Contract {
                 record.pushName ?? null,
                 record.lid ?? null,
                 record.phoneNumber ?? null,
-                record.username ?? null,
+                encodeUsername(record.username),
                 record.lastUpdatedMs
             ]
         )

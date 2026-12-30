@@ -6,6 +6,7 @@ import { signalAddressKey } from '@protocol/jid'
 import type { SenderKeyRecord, SignalAddress, SignalSessionRecord } from '@signal/types'
 import { WaAppStateMemoryStore } from '@store/memory/appstate.store'
 import { WaAuthMemoryStore } from '@store/memory/auth.store'
+import { WaContactMemoryStore } from '@store/memory/contact.store'
 import { WaDeviceListMemoryStore } from '@store/memory/device-list.store'
 import { WaIdentityMemoryStore } from '@store/memory/identity.store'
 import { WaMessageSecretMemoryStore } from '@store/memory/message-secret.store'
@@ -300,6 +301,21 @@ test('memory message secret store covers set/get, batch, TTL expiry, bounds and 
     assert.equal(await store.get('d-1'), null)
 
     await store.destroy()
+})
+
+test('memory contact store deletes a username on a null write', async () => {
+    const store = new WaContactMemoryStore({ maxContacts: 10 })
+    await store.upsert({ jid: '1@lid', pushName: 'Alice', username: 'alice', lastUpdatedMs: 1 })
+    await store.upsert({ jid: '1@lid', lastUpdatedMs: 2 })
+    assert.equal((await store.getByJid('1@lid'))?.username, 'alice')
+
+    await store.upsert({ jid: '1@lid', username: null, lastUpdatedMs: 3 })
+    const cleared = await store.getByJid('1@lid')
+    assert.equal(cleared?.username, undefined)
+    assert.equal(cleared?.pushName, 'Alice')
+
+    await store.upsert({ jid: '2@lid', username: null, lastUpdatedMs: 4 })
+    assert.equal((await store.getByJid('2@lid'))?.username, undefined)
 })
 
 test('memory privacy token store merges partial updates and enforces bounds', async () => {

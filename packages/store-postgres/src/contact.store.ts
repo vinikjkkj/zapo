@@ -1,10 +1,18 @@
 import type { PoolClient } from 'pg'
 import { isUserJid } from 'zapo-js'
-import type { WaContactStore, WaStoredContactRecord } from 'zapo-js/store'
+import type { WaContactStore, WaContactUpsert, WaStoredContactRecord } from 'zapo-js/store'
 
 import { BasePgStore } from './BasePgStore'
 import { affectedRows, queryFirst } from './helpers'
 import type { PgParam, WaPgStorageOptions } from './types'
+
+/**
+ * A `null` username is written as `''`, which the upsert turns into SQL `NULL`.
+ * A new row keeps the `''` and reads back as no username.
+ */
+function encodeUsername(username: string | null | undefined): string | null {
+    return username === null ? '' : (username ?? null)
+}
 
 export class WaContactPgStore extends BasePgStore implements WaContactStore {
     public constructor(options: WaPgStorageOptions) {
@@ -14,12 +22,12 @@ export class WaContactPgStore extends BasePgStore implements WaContactStore {
     private upsertQuery(values: unknown[]) {
         return {
             name: this.stmtName('contact_upsert'),
-            text: `INSERT INTO ${this.t('mailbox_contacts')} (session_id, jid, display_name, push_name, lid, phone_number, username, last_updated_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (session_id, jid) DO UPDATE SET display_name = COALESCE(EXCLUDED.display_name, ${this.t('mailbox_contacts')}.display_name), push_name = COALESCE(EXCLUDED.push_name, ${this.t('mailbox_contacts')}.push_name), lid = COALESCE(EXCLUDED.lid, ${this.t('mailbox_contacts')}.lid), phone_number = COALESCE(EXCLUDED.phone_number, ${this.t('mailbox_contacts')}.phone_number), username = COALESCE(EXCLUDED.username, ${this.t('mailbox_contacts')}.username), last_updated_ms = EXCLUDED.last_updated_ms`,
+            text: `INSERT INTO ${this.t('mailbox_contacts')} (session_id, jid, display_name, push_name, lid, phone_number, username, last_updated_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (session_id, jid) DO UPDATE SET display_name = COALESCE(EXCLUDED.display_name, ${this.t('mailbox_contacts')}.display_name), push_name = COALESCE(EXCLUDED.push_name, ${this.t('mailbox_contacts')}.push_name), lid = COALESCE(EXCLUDED.lid, ${this.t('mailbox_contacts')}.lid), phone_number = COALESCE(EXCLUDED.phone_number, ${this.t('mailbox_contacts')}.phone_number), username = NULLIF(COALESCE(EXCLUDED.username, ${this.t('mailbox_contacts')}.username), ''), last_updated_ms = EXCLUDED.last_updated_ms`,
             values
         }
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         await this.ensureReady()
         await this.pool.query(
             this.upsertQuery([
@@ -29,18 +37,18 @@ export class WaContactPgStore extends BasePgStore implements WaContactStore {
                 record.pushName ?? null,
                 record.lid ?? null,
                 record.phoneNumber ?? null,
-                record.username ?? null,
+                encodeUsername(record.username),
                 record.lastUpdatedMs
             ])
         )
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         if (records.length === 0) return
         const table = this.t('mailbox_contacts')
         const runChunk = async (
             executor: { query: PoolClient['query'] },
-            chunk: readonly WaStoredContactRecord[]
+            chunk: readonly WaContactUpsert[]
         ): Promise<void> => {
             let paramIdx = 1
             const placeholders = chunk
@@ -59,7 +67,7 @@ export class WaContactPgStore extends BasePgStore implements WaContactStore {
                     record.pushName ?? null,
                     record.lid ?? null,
                     record.phoneNumber ?? null,
-                    record.username ?? null,
+                    encodeUsername(record.username),
                     record.lastUpdatedMs
                 )
             }
@@ -74,7 +82,7 @@ export class WaContactPgStore extends BasePgStore implements WaContactStore {
                     push_name = COALESCE(EXCLUDED.push_name, ${table}.push_name),
                     lid = COALESCE(EXCLUDED.lid, ${table}.lid),
                     phone_number = COALESCE(EXCLUDED.phone_number, ${table}.phone_number),
-                    username = COALESCE(EXCLUDED.username, ${table}.username),
+                    username = NULLIF(COALESCE(EXCLUDED.username, ${table}.username), ''),
                     last_updated_ms = EXCLUDED.last_updated_ms`,
                 values: params
             })
@@ -136,7 +144,7 @@ export class WaContactPgStore extends BasePgStore implements WaContactStore {
             pushName: (row.push_name as string | null) ?? undefined,
             lid: (row.lid as string | null) ?? undefined,
             phoneNumber: (row.phone_number as string | null) ?? undefined,
-            username: (row.username as string | null) ?? undefined,
+            username: (row.username as string | null) || undefined,
             lastUpdatedMs: Number(row.last_updated_ms)
         }
     }

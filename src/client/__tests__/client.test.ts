@@ -1166,6 +1166,7 @@ async function runClearStoredState(
         logger: createNoopLogger(),
         deps: {
             receiptQueue: { take: () => [] },
+            contactUsernames: { drain: async () => undefined },
             // the real client also drops the credentials it holds in memory, then clears the store
             authClient: {
                 clearStoredCredentials: async () => {

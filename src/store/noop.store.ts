@@ -3,7 +3,11 @@ import type {
     WaChatMetadataSnapshot,
     WaChatMetadataStore
 } from '@store/contracts/chat-metadata.store'
-import type { WaContactStore, WaStoredContactRecord } from '@store/contracts/contact.store'
+import type {
+    WaContactStore,
+    WaContactUpsert,
+    WaStoredContactRecord
+} from '@store/contracts/contact.store'
 import type { WaDeviceListSnapshot, WaDeviceListStore } from '@store/contracts/device-list.store'
 import type {
     WaGroupMetadataSnapshot,
@@ -61,8 +65,8 @@ export const NOOP_THREAD_STORE: WaThreadStore = Object.freeze({
 })
 
 export const NOOP_CONTACT_STORE: WaContactStore = Object.freeze({
-    upsert: async (_record: WaStoredContactRecord): Promise<void> => {},
-    upsertBatch: async (_records: readonly WaStoredContactRecord[]): Promise<void> => {},
+    upsert: async (_record: WaContactUpsert): Promise<void> => {},
+    upsertBatch: async (_records: readonly WaContactUpsert[]): Promise<void> => {},
     getByJid: async (_jid: string): Promise<WaStoredContactRecord | null> => null,
     getByPhoneNumber: async (_pn: string): Promise<WaStoredContactRecord | null> => null,
     deleteByJid: async (_jid: string): Promise<number> => 0,

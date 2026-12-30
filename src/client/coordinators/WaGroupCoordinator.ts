@@ -1,11 +1,13 @@
 import { parseParticipants as parseGroupEventParticipants } from '@client/events/group'
+import type { WaContactUsernameUpdate } from '@client/persistence/username'
 import type { WaMexOperationResponses } from '@mex'
 import { WA_DEFAULTS } from '@protocol/defaults'
 import { WA_GROUP_PARTICIPANT_TYPES, type WaGroupSetting } from '@protocol/group'
-import { parseJidFull } from '@protocol/jid'
+import { isLidJid, isUserJid, parseJidFull } from '@protocol/jid'
 import { WA_ADDRESSING_MODES } from '@protocol/message'
 import { WA_IQ_TYPES, WA_NODE_TAGS, WA_XMLNS } from '@protocol/nodes'
 import { WA_GROUP_NOTIFICATION_TAGS } from '@protocol/notification'
+import { normalizeUsername } from '@protocol/username'
 import { buildListParticipatingGroupsIq } from '@transport/node/builders/account-sync'
 import {
     buildDeactivateCommunityIq,
@@ -244,6 +246,41 @@ interface WaGroupCoordinatorOptions {
         contextData?: Readonly<Record<string, unknown>>
     ) => Promise<BinaryNode>
     readonly mexSocket?: WaMexQuerySocket
+    /**
+     * Receives the creator and participant handles a metadata query reports,
+     * so they reach the stored contacts the way WhatsApp Web stores them.
+     */
+    readonly storeContactUsernames?: (updates: readonly WaContactUsernameUpdate[]) => void
+}
+
+/**
+ * The handles in group metadata, as WhatsApp Web's `WAWebGroupQueryGroupJob`
+ * collects them: the creator's and every participant's that is set.
+ */
+function collectGroupUsernames(metadata: WaGroupMetadata): WaContactUsernameUpdate[] {
+    const updates: WaContactUsernameUpdate[] = []
+    const ownerUsername = metadata.ownerUsername ? normalizeUsername(metadata.ownerUsername) : ''
+    if (metadata.owner && ownerUsername) {
+        const phoneNumber = isLidJid(metadata.owner) ? metadata.ownerPhoneNumber : undefined
+        updates.push({
+            jid: metadata.owner,
+            username: ownerUsername,
+            ...(phoneNumber ? { phoneNumber } : {})
+        })
+    }
+    for (const participant of metadata.participants) {
+        const username = participant.username ? normalizeUsername(participant.username) : ''
+        if (!username) continue
+        const jid = participant.lid ?? participant.jid
+        // Keep the phone number next to the LID row, so a later delete of
+        // this handle is not treated as a soft delete.
+        const phoneNumber = isLidJid(jid)
+            ? (participant.phoneNumber ??
+              (isUserJid(participant.jid) ? participant.jid : undefined))
+            : undefined
+        updates.push({ jid, username, ...(phoneNumber ? { phoneNumber } : {}) })
+    }
+    return updates
 }
 
 /**
@@ -833,7 +870,14 @@ function parseSubGroupSuggestionsMexResponse(
 
 /** Builds a {@link WaGroupCoordinator} backed by the given IQ query function and optional MEX socket. */
 export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGroupCoordinator {
-    const { queryWithContext, mexSocket } = options
+    const { queryWithContext, mexSocket, storeContactUsernames } = options
+
+    const storeGroupUsernames = (metadata: readonly WaGroupMetadata[]): void => {
+        if (!storeContactUsernames) return
+        const updates: WaContactUsernameUpdate[] = []
+        for (const entry of metadata) updates.push(...collectGroupUsernames(entry))
+        if (updates.length > 0) storeContactUsernames(updates)
+    }
 
     const changeParticipants = async (
         action: WaGroupParticipantChangeAction,
@@ -878,7 +922,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             ])
             const result = await queryWithContext('group.metadata', node)
             assertIqResult(result, 'group.metadata')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         queryAllGroups: async () => {
@@ -889,6 +935,7 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             for (let index = 0; index < groupNodes.length; index += 1) {
                 metadata[index] = parseGroupMetadata(groupNodes[index])
             }
+            storeGroupUsernames(metadata)
             return metadata
         },
 
@@ -910,7 +957,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             })
             const result = await queryWithContext('group.create', node)
             assertIqResult(result, 'group.create')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         setSubject: async (groupJid, subject) => {
@@ -1085,7 +1134,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             ])
             const result = await queryWithContext('group.joinViaInvite', node)
             assertIqResult(result, 'group.joinViaInvite')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         createCommunity: async (subject, opts) => {
@@ -1102,7 +1153,9 @@ export function createGroupCoordinator(options: WaGroupCoordinatorOptions): WaGr
             })
             const result = await queryWithContext('community.create', node)
             assertIqResult(result, 'community.create')
-            return parseGroupMetadata(result)
+            const metadata = parseGroupMetadata(result)
+            storeGroupUsernames([metadata])
+            return metadata
         },
 
         deactivateCommunity: async (communityJid) => {

@@ -47,6 +47,23 @@ function canonicalContact(
     return { jid: primary, lastUpdatedMs: nowMs }
 }
 
+/**
+ * The sender handle to store, following WhatsApp Web's
+ * `WAWebLearnUsernamesFromIncomingMsg`: a group or 1:1 message stores the
+ * handle it carries, and a 1:1 message from a LID author that carries
+ * `sender_pn` but no handle deletes it. `undefined` leaves the stored handle.
+ */
+function resolveSenderUsername(
+    event: WaIncomingMessageEvent,
+    senderJid: string
+): string | null | undefined {
+    const { key } = event
+    if (key.fromMe || key.isBroadcast || key.isNewsletter) return undefined
+    if (key.senderUsername) return key.senderUsername
+    if (!key.isGroup && isLidJid(senderJid) && event.rawNode.attrs.sender_pn) return null
+    return undefined
+}
+
 function persistContacts(
     writeBehind: WriteBehindPersistence,
     event: WaIncomingMessageEvent,
@@ -67,7 +84,9 @@ function persistContacts(
         if (!alt && !event.key.isGroup && senderPrimary === event.key.remoteJid) {
             alt = event.key.remoteJidAlt
         }
-        const record = canonicalContact(senderPrimary, alt, nowMs)
+        const contact = canonicalContact(senderPrimary, alt, nowMs)
+        const username = resolveSenderUsername(event, senderPrimary)
+        const record = username === undefined ? contact : { ...contact, username }
         writeBehind.persistContact(record)
         written.add(record.jid)
         if (record.phoneNumber) {

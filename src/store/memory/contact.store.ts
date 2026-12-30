@@ -1,6 +1,7 @@
 import { isUserJid } from '@protocol/jid'
 import type {
     WaContactStore as Contract,
+    WaContactUpsert,
     WaStoredContactRecord
 } from '@store/contracts/contact.store'
 import { resolvePositive } from '@util/coercion'
@@ -16,16 +17,18 @@ export interface WaContactMemoryStoreOptions {
 
 function mergeContactRecords(
     previous: WaStoredContactRecord | undefined,
-    incoming: WaStoredContactRecord
+    incoming: WaContactUpsert
 ): WaStoredContactRecord {
-    if (!previous) return incoming
+    const username =
+        incoming.username === undefined ? previous?.username : (incoming.username ?? undefined)
+    if (!previous) return { ...incoming, username }
     return {
         jid: incoming.jid,
         displayName: incoming.displayName ?? previous.displayName,
         pushName: incoming.pushName ?? previous.pushName,
         lid: incoming.lid ?? previous.lid,
         phoneNumber: incoming.phoneNumber ?? previous.phoneNumber,
-        username: incoming.username ?? previous.username,
+        username,
         lastUpdatedMs: Math.max(previous.lastUpdatedMs, incoming.lastUpdatedMs)
     }
 }
@@ -44,7 +47,7 @@ export class WaContactMemoryStore implements Contract {
         )
     }
 
-    private writeRecord(record: WaStoredContactRecord): void {
+    private writeRecord(record: WaContactUpsert): void {
         const previous = this.contacts.get(record.jid)
         const merged = mergeContactRecords(previous, record)
         setBoundedMapEntry(this.contacts, merged.jid, merged, this.maxContacts)
@@ -60,11 +63,11 @@ export class WaContactMemoryStore implements Contract {
         }
     }
 
-    public async upsert(record: WaStoredContactRecord): Promise<void> {
+    public async upsert(record: WaContactUpsert): Promise<void> {
         this.writeRecord(record)
     }
 
-    public async upsertBatch(records: readonly WaStoredContactRecord[]): Promise<void> {
+    public async upsertBatch(records: readonly WaContactUpsert[]): Promise<void> {
         for (const record of records) {
             this.writeRecord(record)
         }

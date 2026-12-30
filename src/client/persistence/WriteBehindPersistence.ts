@@ -1,7 +1,7 @@
 import type { WaWriteBehindOptions } from '@client/types'
 import type { Logger } from '@infra/log/types'
 import { BackgroundQueue, type BackgroundQueueFlushResult } from '@infra/perf/BackgroundQueue'
-import type { WaContactStore, WaStoredContactRecord } from '@store/contracts/contact.store'
+import type { WaContactStore, WaContactUpsert } from '@store/contracts/contact.store'
 import type { WaMessageStore, WaStoredMessageRecord } from '@store/contracts/message.store'
 import type { WaStoredThreadRecord, WaThreadStore } from '@store/contracts/thread.store'
 import { toError } from '@util/primitives'
@@ -38,17 +38,14 @@ function mergeThread(
     }
 }
 
-function mergeContact(
-    previous: WaStoredContactRecord,
-    incoming: WaStoredContactRecord
-): WaStoredContactRecord {
+function mergeContact(previous: WaContactUpsert, incoming: WaContactUpsert): WaContactUpsert {
     return {
         jid: incoming.jid,
         displayName: incoming.displayName ?? previous.displayName,
         pushName: incoming.pushName ?? previous.pushName,
         lid: incoming.lid ?? previous.lid,
         phoneNumber: incoming.phoneNumber ?? previous.phoneNumber,
-        username: incoming.username ?? previous.username,
+        username: incoming.username === undefined ? previous.username : incoming.username,
         lastUpdatedMs: Math.max(previous.lastUpdatedMs, incoming.lastUpdatedMs)
     }
 }
@@ -60,7 +57,7 @@ export class WriteBehindPersistence {
     private queues: {
         readonly messages: BackgroundQueue<string, WaStoredMessageRecord>
         readonly threads: BackgroundQueue<string, WaStoredThreadRecord>
-        readonly contacts: BackgroundQueue<string, WaStoredContactRecord>
+        readonly contacts: BackgroundQueue<string, WaContactUpsert>
     }
     private readonly flushTimeoutMs: number
     private destroyed: boolean
@@ -157,12 +154,19 @@ export class WriteBehindPersistence {
         return this.queues.threads.enqueueAsync(`thread:${record.jid}`, record)
     }
 
-    public persistContact(record: WaStoredContactRecord): void {
+    public persistContact(record: WaContactUpsert): void {
         this.queues.contacts.enqueue(`contact:${record.jid}`, record)
     }
 
-    public persistContactAsync(record: WaStoredContactRecord): Promise<void> {
+    public persistContactAsync(record: WaContactUpsert): Promise<void> {
         return this.queues.contacts.enqueueAsync(`contact:${record.jid}`, record)
+    }
+
+    /** Waits for the queued contact writes only, up to `timeoutMs`. */
+    public flushContacts(
+        timeoutMs: number = this.flushTimeoutMs
+    ): Promise<BackgroundQueueFlushResult> {
+        return this.queues.contacts.flush(timeoutMs)
     }
 
     public async flush(timeoutMs: number = this.flushTimeoutMs): Promise<WriteBehindDrainResult> {
