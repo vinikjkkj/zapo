@@ -1,6 +1,7 @@
 import { SharedExclusiveGate } from '@infra/perf/SharedExclusiveGate'
 import { StoreLock } from '@infra/perf/StoreLock'
 import type { WaAppStateStore } from '@store/contracts/appstate.store'
+import { WaChatAssignmentMemoryStore } from '@store/memory/appstate.store'
 import type { WithDestroyLifecycle } from '@store/types'
 import { bytesToHex } from '@util/bytes'
 
@@ -10,7 +11,9 @@ export function withAppStateLock(store: WaAppStateStore): WithDestroyLifecycle<W
     const lock = new StoreLock()
     const gate = new SharedExclusiveGate()
     const destroyStore = store as { destroy?: () => Promise<void> }
+    const assignments = store.assignments ?? new WaChatAssignmentMemoryStore()
     return {
+        assignments,
         exportData: () => gate.runShared(() => store.exportData()),
         upsertSyncKeys: (keys) =>
             gate.runShared(() =>
@@ -34,10 +37,17 @@ export function withAppStateLock(store: WaAppStateStore): WithDestroyLifecycle<W
                     () => store.setCollectionStates(updates)
                 )
             ),
-        clear: () => gate.runExclusive(() => lock.run(WA_APPSTATE_CLEAR_KEY, () => store.clear())),
+        clear: () =>
+            gate.runExclusive(() =>
+                lock.run(WA_APPSTATE_CLEAR_KEY, async () => {
+                    await store.clear()
+                    assignments.clear()
+                })
+            ),
         destroy: async () => {
             await gate.close()
             await lock.shutdown()
+            if (!store.assignments) assignments.clear()
             await destroyStore.destroy?.()
         }
     }

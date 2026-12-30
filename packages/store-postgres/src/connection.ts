@@ -439,6 +439,11 @@ const MIGRATIONS: readonly Migration[] = [
         sql: `
             ALTER TABLE "__PREFIX__auth_credentials" ADD COLUMN IF NOT EXISTS adv_account_type BIGINT
         `
+    },
+    {
+        name: '0025_appstate_assignments',
+        domain: 'appState',
+        sql: 'ALTER TABLE "__PREFIX__appstate_collection_versions" ADD COLUMN IF NOT EXISTS assignment_data TEXT'
     }
 ]
 

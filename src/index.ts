@@ -3,6 +3,7 @@ export { defineWaClientPlugin } from '@client/plugins'
 export type { WaClientDependencies } from '@client/WaClientFactory'
 export type {
     WaClientEventMap,
+    WaClientEventsWithAssignments,
     WaClientOptions,
     WaClientProxyOptions,
     WaDownloadMediaOptions,
@@ -27,6 +28,9 @@ export type {
 export type {
     WaAccountTakeoverNoticeEvent,
     WaAppStateMutationEvent,
+    WaBusinessAgent,
+    WaAgentUpdate,
+    WaChatAssignmentUpdate,
     WaAppStateMutationSource,
     WaBusinessEvent,
     WaBusinessEventAction,
@@ -412,6 +416,8 @@ export { createStore, WaAuthMemoryStore } from '@store'
 export type {
     WaAnyStoreBackend,
     WaAppStateCollectionStoreState,
+    WaChatAssignmentStore,
+    WaStoredAgent,
     WaAppStateStore,
     WaAuthStore,
     WaCacheDomain,

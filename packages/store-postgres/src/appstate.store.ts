@@ -47,7 +47,7 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
             const versionRows = queryRows(
                 await client.query({
                     name: this.stmtName('appstate_export_versions'),
-                    text: `SELECT collection, version, hash
+                    text: `SELECT collection, version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = $1`,
                     values: [this.sessionId]
@@ -74,6 +74,9 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
             for (const row of versionRows) {
                 const name = String(row.collection) as AppStateCollectionName
                 collections[name] = {
+                    ...(typeof row.assignment_data === 'string'
+                        ? { assignmentData: row.assignment_data }
+                        : {}),
                     version: Number(row.version),
                     hash: toBytes(row.hash),
                     indexValueMap: {}
@@ -192,7 +195,7 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
             const versionRow = queryFirst(
                 await client.query({
                     name: this.stmtName('appstate_get_collection_version'),
-                    text: `SELECT version, hash
+                    text: `SELECT version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = $1 AND collection = $2`,
                     values: [this.sessionId, collection]
@@ -223,6 +226,9 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
 
             return {
                 initialized: true,
+                ...(typeof versionRow.assignment_data === 'string'
+                    ? { assignmentData: versionRow.assignment_data }
+                    : {}),
                 version: Number(versionRow.version),
                 hash: toBytes(versionRow.hash),
                 indexValueMap
@@ -242,7 +248,7 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
 
             const versionRows = queryRows(
                 await client.query(
-                    `SELECT collection, version, hash
+                    `SELECT collection, version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = $1 AND collection IN (${placeholders})`,
                     params
@@ -259,11 +265,14 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
 
             const versionsByCollection = new Map<
                 AppStateCollectionName,
-                { version: number; hash: Uint8Array }
+                { version: number; hash: Uint8Array; assignmentData?: string }
             >()
             for (const row of versionRows) {
                 const name = String(row.collection) as AppStateCollectionName
                 versionsByCollection.set(name, {
+                    ...(typeof row.assignment_data === 'string'
+                        ? { assignmentData: row.assignment_data }
+                        : {}),
                     version: Number(row.version),
                     hash: toBytes(row.hash)
                 })
@@ -292,6 +301,7 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
                 }
                 return {
                     initialized: true,
+                    ...(version.assignmentData ? { assignmentData: version.assignmentData } : {}),
                     version: version.version,
                     hash: version.hash,
                     indexValueMap: indexValueMaps.get(collection) ?? new Map()
@@ -309,12 +319,18 @@ export class WaAppStatePgStore extends BasePgStore implements WaAppStateStore {
                 await client.query({
                     name: this.stmtName('appstate_upsert_collection_version'),
                     text: `INSERT INTO ${this.t('appstate_collection_versions')} (
-                        session_id, collection, version, hash
-                    ) VALUES ($1, $2, $3, $4)
+                        session_id, collection, version, hash, assignment_data
+                    ) VALUES ($1, $2, $3, $4, $5)
                     ON CONFLICT (session_id, collection) DO UPDATE SET
                         version = EXCLUDED.version,
-                        hash = EXCLUDED.hash`,
-                    values: [this.sessionId, update.collection, update.version, update.hash]
+                        hash = EXCLUDED.hash, assignment_data = EXCLUDED.assignment_data`,
+                    values: [
+                        this.sessionId,
+                        update.collection,
+                        update.version,
+                        update.hash,
+                        update.assignmentData ?? null
+                    ]
                 })
 
                 await this.applyIndexValueDiff(client, update)

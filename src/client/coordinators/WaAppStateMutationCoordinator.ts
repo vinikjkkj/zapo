@@ -19,10 +19,16 @@ import {
     type WaAppstateLegacyIndexArgs,
     type WaAppstateSchema
 } from '@appstate-spec'
+import {
+    type AssignmentAliases,
+    type ChatAssignmentOptions,
+    ChatAssignments
+} from '@client/coordinators/chat-assignments'
 import { parseAppStateMutationEvent } from '@client/events/appstate-mutation'
 import type {
     WaAppStateMessageKey,
     WaAppStateMutationEvent,
+    WaBusinessAgent,
     WaClearChatOptions,
     WaDeleteChatOptions,
     WaDeleteMessageForMeOptions
@@ -290,8 +296,12 @@ function buildRemoveMutationFromSchema<S extends WaAppstateSchema>(input: {
     }
 }
 
-interface WaAppStateMutationCoordinatorOptions {
-    readonly logger: Logger
+interface WaAppStateMutationCoordinatorOptions extends ChatAssignmentOptions {
+    readonly loadAssignmentState?: () => Promise<{
+        readonly initialized: boolean
+        readonly version?: number
+        readonly assignmentData?: string
+    }>
     readonly messageStore: WaMessageStore
     readonly appStateSync: WaAppStateSyncClient
     readonly mediaTransfer: WaMediaTransferClient
@@ -355,6 +365,13 @@ export class WaAppStateMutationCoordinator {
     private readonly nctSaltSink?: (salt: Uint8Array | null) => Promise<void>
     private readonly contactSink?: (record: WaStoredContactRecord) => void
     private readonly pushNameSink?: (name: string) => void
+    private readonly assignments: ChatAssignments
+    private readonly loadAssignmentState?: WaAppStateMutationCoordinatorOptions['loadAssignmentState']
+    private assignmentLoad?: Promise<void>
+    private assignmentRefresh?: Promise<void>
+    private needsAssignmentSnapshot = false
+    private readonly activeSyncs = new Set<Promise<WaAppStateSyncResult>>()
+    private readonly deliveries = new WeakMap<WaAppStateSyncResult, Promise<void>>()
     private readonly pendingMutations: Map<string, WaAppStateMutationInput>
     private flushPromise: Promise<void> | null
 
@@ -376,6 +393,8 @@ export class WaAppStateMutationCoordinator {
         this.nctSaltSink = options.nctSaltSink
         this.contactSink = options.contactSink
         this.pushNameSink = options.pushNameSink
+        this.assignments = new ChatAssignments(options)
+        this.loadAssignmentState = options.loadAssignmentState
         this.pendingMutations = new Map()
         this.flushPromise = null
     }
@@ -396,15 +415,92 @@ export class WaAppStateMutationCoordinator {
                   downloadExternalBlob: async (_collection, _kind, reference) =>
                       downloadExternalBlobReference(this.mediaTransfer, reference)
               }
-        const syncResult = await this.appStateSync.sync(syncOptions)
+        if (!options.collections || options.collections.includes('regular'))
+            await this.restoreAssignments()
+        // A write builds on the view that earlier runs deliver, not only on their saved cursor.
+        if (options.pendingMutations?.length || options.refreshAssignments) {
+            while (this.activeSyncs.size) await Promise.allSettled(this.activeSyncs)
+        }
+        const run = this.syncAndDeliver(syncOptions)
+        this.activeSyncs.add(run)
+        try {
+            return await run
+        } finally {
+            this.activeSyncs.delete(run)
+        }
+    }
+
+    private async syncAndDeliver(options: WaAppStateSyncOptions): Promise<WaAppStateSyncResult> {
+        const generation = this.assignments.generation
+        const aliases: AssignmentAliases = new Map()
+        let staged: ChatAssignments | undefined
+        let replaced = false
+        const syncResult = await this.appStateSync.sync({
+            ...options,
+            assignmentCheckpoint: async (page) => {
+                if (page.replaced) replaced = true
+                if (!replaced && this.needsAssignmentSnapshot) return undefined
+                await this.assignments.settled()
+                const pending =
+                    page.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !page.uploadDeferred
+                        ? options.pendingMutations
+                        : undefined
+                const mutations = [...(page.mutations ?? []), ...(pending ?? [])]
+                if (!staged && !page.replaced && !this.assignments.affectedBy(mutations))
+                    return this.assignments.serialize()
+                staged ??= this.assignments.stage()
+                // A contact may have been mapped since the previous page.
+                for (const [jid, addresses] of aliases)
+                    if (addresses.length < 2) aliases.delete(jid)
+                await staged.applyBatch(mutations, false, page.replaced, undefined, aliases)
+                if (generation !== this.assignments.generation) return undefined
+                return staged.serialize()
+            },
+            onPartialSync: async (saved) => {
+                await this.consumeSaved(saved, options.pendingMutations, generation, aliases)
+                await options.onPartialSync?.(saved)
+            }
+        })
         const blockedCollections = this.getBlockedCollections(syncResult)
         if (blockedCollections.length > 0) {
             this.logger.warn('app-state sync has blocked collections', {
                 blockedCollections: blockedCollections.join(',')
             })
         }
-        this.emitEventsFromSyncResult(syncResult)
+        // Joined reads share one result, which must be delivered once.
+        let delivery = this.deliveries.get(syncResult)
+        if (!delivery) {
+            delivery = this.consumeSaved(syncResult, options.pendingMutations, generation, aliases)
+            this.deliveries.set(syncResult, delivery)
+        }
+        await delivery
         return syncResult
+    }
+
+    private async consumeSaved(
+        syncResult: WaAppStateSyncResult,
+        pending: readonly WaAppStateMutationInput[] | undefined,
+        generation: number,
+        aliases: AssignmentAliases
+    ): Promise<void> {
+        for (const result of syncResult.collections) {
+            if (result.collection !== WA_APPSTATE_SCHEMAS.ChatAssignment.collection) continue
+            if (result.replaced && generation === this.assignments.generation)
+                this.needsAssignmentSnapshot = false
+            const acknowledged =
+                result.state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !result.uploadDeferred
+                    ? pending
+                    : undefined
+            const mutations = result.mutations ?? []
+            await this.assignments.applyBatch(
+                acknowledged?.length ? [...mutations, ...acknowledged] : mutations,
+                this.emitSnapshotMutations,
+                result.replaced,
+                generation,
+                aliases
+            )
+        }
+        this.emitEventsFromSyncResult(syncResult)
     }
 
     /** Returns the names of collections reported as `BLOCKED` in `syncResult`. */
@@ -656,6 +752,103 @@ export class WaAppStateMutationCoordinator {
                 indexArgs: { chatJid: chatIndexJid },
                 value: { markChatAsReadAction: { read, messageRange } },
                 timestamp
+            })
+        ])
+    }
+
+    private async restoreAssignments(): Promise<void> {
+        if (!this.loadAssignmentState) return
+        const { generation } = this.assignments
+        this.assignmentLoad ??= this.loadAssignmentState()
+            .then((state) => {
+                if (generation !== this.assignments.generation) return
+                if (!state.assignmentData) {
+                    // At version 0 the collection is empty and the server has no snapshot to send.
+                    if (state.initialized && state.version !== 0)
+                        this.needsAssignmentSnapshot = true
+                    return
+                }
+                try {
+                    this.assignments.restore(state.assignmentData)
+                } catch (error) {
+                    // The cursor is still valid, so only the view has to be requested again.
+                    this.needsAssignmentSnapshot = true
+                    this.logger.warn('saved chat assignments are unreadable', {
+                        message: toError(error).message
+                    })
+                }
+            })
+            .catch((error) => {
+                this.assignmentLoad = undefined
+                throw error
+            })
+        await this.assignmentLoad
+    }
+
+    /** @internal Drops the assignment view of a session whose stored state is being cleared. */
+    public resetAssignments(): void {
+        this.assignments.reset()
+        this.assignmentLoad = undefined
+        this.needsAssignmentSnapshot = false
+    }
+
+    private async ensureAssignments(): Promise<void> {
+        await this.restoreAssignments()
+        if (!this.needsAssignmentSnapshot) return
+        this.assignmentRefresh ??= this.sync({ collections: ['regular'], refreshAssignments: true })
+            .then(() => {
+                if (this.needsAssignmentSnapshot)
+                    throw new Error('regular assignment snapshot unavailable')
+            })
+            .finally(() => {
+                this.assignmentRefresh = undefined
+            })
+        await this.assignmentRefresh
+    }
+
+    /** Lists synced WhatsApp Business agents, including soft deletions. */
+    public async getAgents(): Promise<readonly WaBusinessAgent[]> {
+        await this.ensureAssignments()
+        await this.assignments.settled()
+        return this.assignments.agents()
+    }
+
+    /** Resolves the synced WhatsApp Business agent by chat JID or known contact alias. */
+    public async getChatAssignment(chatJid: string): Promise<WaBusinessAgent | null> {
+        await this.ensureAssignments()
+        await this.assignments.settled()
+        return this.assignments.agentFor(this.normalizeChatMutationJid(chatJid))
+    }
+
+    /** Lists synced WhatsApp Business chat JIDs for a known agent ID. */
+    public async getAssignedChats(agentId: string): Promise<readonly string[]> {
+        await this.ensureAssignments()
+        await this.assignments.settled()
+        return this.assignments.chatsFor(agentId)
+    }
+
+    /**
+     * Assigns or reassigns a WhatsApp Business chat to an agent.
+     * @throws If the ID is empty or the app-state write fails.
+     */
+    public async assignChat(chatJid: string, agentId: string): Promise<void> {
+        if (!agentId) throw new Error('agent ID is required')
+        await this.setChatAssignment(chatJid, agentId)
+    }
+
+    /** Clears a WhatsApp Business assignment using an explicit empty ID. */
+    public async unassignChat(chatJid: string): Promise<void> {
+        await this.setChatAssignment(chatJid, '')
+    }
+
+    private async setChatAssignment(chatJid: string, deviceAgentId: string): Promise<void> {
+        const jid = await this.assignments.canonicalJid(this.normalizeChatMutationJid(chatJid))
+        await this.enqueueAndFlush([
+            buildSetMutationFromSchema({
+                schema: WA_APPSTATE_SCHEMAS.ChatAssignment,
+                indexArgs: { chatJid: jid },
+                value: { chatAssignment: { deviceAgentId } },
+                timestamp: this.serverClock.nowMs()
             })
         ])
     }
@@ -918,6 +1111,7 @@ export class WaAppStateMutationCoordinator {
             })
 
             const collections: AppStateCollectionName[] = []
+            const accepted = new Set<AppStateCollectionName>()
             let syncResult: WaAppStateSyncResult
             try {
                 const seenCollections = new Set<AppStateCollectionName>()
@@ -930,10 +1124,20 @@ export class WaAppStateMutationCoordinator {
                 }
                 syncResult = await this.sync({
                     collections,
-                    pendingMutations: batch
+                    pendingMutations: batch,
+                    onPartialSync: (saved) => {
+                        for (const { collection, state, uploadDeferred } of saved.collections) {
+                            if (state === WA_APP_STATE_COLLECTION_STATES.SUCCESS && !uploadDeferred)
+                                accepted.add(collection)
+                        }
+                        return Promise.resolve()
+                    }
                 })
             } catch (error) {
-                this.requeueMutations(batch)
+                // Sending an accepted write again could undo a newer one from another device.
+                this.requeueMutations(
+                    batch.filter((mutation) => !accepted.has(mutation.collection))
+                )
                 this.logger.warn('app-state mutation flush failed', {
                     pending: batch.length,
                     actions: this.describeMutationActions(batch),

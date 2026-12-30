@@ -439,6 +439,12 @@ const MIGRATIONS: readonly Migration[] = [
             ALTER TABLE \`__PREFIX__auth_credentials\`
                 ADD COLUMN adv_account_type BIGINT
         `
+    },
+    {
+        name: '0025_appstate_assignments',
+        domain: 'appState',
+        addsColumn: { table: 'appstate_collection_versions', column: 'assignment_data' },
+        sql: 'ALTER TABLE `__PREFIX__appstate_collection_versions` ADD COLUMN assignment_data LONGTEXT'
     }
 ]
 

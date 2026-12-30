@@ -26,6 +26,13 @@ import {
 } from './helpers'
 import type { MysqlParam, WaMysqlStorageOptions } from './types'
 
+// mysql2 reports LONGTEXT as a blob with this provider's binary type cast.
+function assignmentField(value: unknown): { assignmentData?: string } {
+    if (typeof value === 'string') return { assignmentData: value }
+    if (value instanceof Uint8Array) return { assignmentData: new TextDecoder().decode(value) }
+    return {}
+}
+
 const BATCH_SIZE = 500
 const FIXED_IN_PLACEHOLDERS = Array.from({ length: BATCH_SIZE }, () => '?').join(', ')
 const COLLECTION_BATCH = 8
@@ -49,7 +56,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
             )
             const versionRows = queryRows(
                 await conn.execute(
-                    `SELECT collection, version, hash
+                    `SELECT collection, version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = ?`,
                     [this.sessionId]
@@ -75,6 +82,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
             for (const row of versionRows) {
                 const name = String(row.collection) as AppStateCollectionName
                 collections[name] = {
+                    ...assignmentField(row.assignment_data),
                     version: Number(row.version),
                     hash: toBytes(row.hash),
                     indexValueMap: {}
@@ -189,7 +197,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
         return this.withTransaction(async (conn) => {
             const versionRow = queryFirst(
                 await conn.execute(
-                    `SELECT version, hash
+                    `SELECT version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = ? AND collection = ?`,
                     [this.sessionId, collection]
@@ -219,6 +227,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
 
             return {
                 initialized: true,
+                ...assignmentField(versionRow.assignment_data),
                 version: Number(versionRow.version),
                 hash: toBytes(versionRow.hash),
                 indexValueMap
@@ -237,7 +246,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
 
             const versionRows = queryRows(
                 await conn.execute(
-                    `SELECT collection, version, hash
+                    `SELECT collection, version, hash, assignment_data
                      FROM ${this.t('appstate_collection_versions')}
                      WHERE session_id = ? AND collection IN (${FIXED_COLLECTION_PLACEHOLDERS})`,
                     params
@@ -254,11 +263,12 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
 
             const versionsByCollection = new Map<
                 AppStateCollectionName,
-                { version: number; hash: Uint8Array }
+                { version: number; hash: Uint8Array; assignmentData?: string }
             >()
             for (const row of versionRows) {
                 const name = String(row.collection) as AppStateCollectionName
                 versionsByCollection.set(name, {
+                    ...assignmentField(row.assignment_data),
                     version: Number(row.version),
                     hash: toBytes(row.hash)
                 })
@@ -287,6 +297,7 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
                 }
                 return {
                     initialized: true,
+                    ...(version.assignmentData ? { assignmentData: version.assignmentData } : {}),
                     version: version.version,
                     hash: version.hash,
                     indexValueMap: indexValueMaps.get(collection) ?? new Map()
@@ -303,12 +314,18 @@ export class WaAppStateMysqlStore extends BaseMysqlStore implements WaAppStateSt
             for (const update of updates) {
                 await conn.execute(
                     `INSERT INTO ${this.t('appstate_collection_versions')} (
-                        session_id, collection, version, hash
-                    ) VALUES (?, ?, ?, ?)
+                        session_id, collection, version, hash, assignment_data
+                    ) VALUES (?, ?, ?, ?, ?)
                     ON DUPLICATE KEY UPDATE
                         version = VALUES(version),
-                        hash = VALUES(hash)`,
-                    [this.sessionId, update.collection, update.version, update.hash]
+                        hash = VALUES(hash), assignment_data = VALUES(assignment_data)`,
+                    [
+                        this.sessionId,
+                        update.collection,
+                        update.version,
+                        update.hash,
+                        update.assignmentData ?? null
+                    ]
                 )
 
                 await this.applyIndexValueDiff(conn, update)

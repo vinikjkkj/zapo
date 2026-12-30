@@ -135,8 +135,14 @@ export class WaAppStateSyncClient {
         readonly keys: Map<string, Uint8Array | null>
         readonly collections: Map<AppStateCollectionName, WaAppStateCollectionStoreState>
         readonly dirtyCollections: Set<AppStateCollectionName>
+        /** Cursor saved before a refresh. Patches up to it were already delivered. */
+        replayedVersion: number
     } | null
-    private syncPromise: Promise<WaAppStateSyncResult> | null
+    private inFlight: {
+        readonly result: Promise<WaAppStateSyncResult>
+        /** Collections a concurrent read may take from this run. Empty for writes and refreshes. */
+        readonly shared: ReadonlySet<AppStateCollectionName>
+    } | null
 
     public constructor(options: WaAppStateSyncClientOptions) {
         this.logger = options.logger
@@ -154,7 +160,7 @@ export class WaAppStateSyncClient {
         this.crypto = new WaAppStateCrypto(undefined, options.skipMacVerification === true)
         this.mobilePrimary = options.mobilePrimary ?? (() => false)
         this.syncContext = null
-        this.syncPromise = null
+        this.inFlight = null
     }
 
     /**
@@ -372,21 +378,32 @@ export class WaAppStateSyncClient {
     /**
      * Runs one app-state sync round across the requested collections,
      * applying any `pendingMutations` and downloading external snapshots
-     * via `options.downloadExternalBlob` when present. Concurrent calls
-     * share the in-flight promise.
+     * via `options.downloadExternalBlob` when present. A read joins a read in
+     * flight that covers its collections. Any other call waits for its own round.
      */
     public async sync(options: WaAppStateSyncOptions = {}): Promise<WaAppStateSyncResult> {
-        if (this.syncPromise) {
-            this.logger.debug('app-state sync already in flight, joining existing run')
-            return this.syncPromise
+        const collections = options.collections ?? APP_STATE_DEFAULT_COLLECTIONS
+        const exclusive =
+            options.refreshAssignments === true || (options.pendingMutations?.length ?? 0) > 0
+        while (this.inFlight) {
+            const { result, shared } = this.inFlight
+            if (!exclusive && collections.every((collection) => shared.has(collection))) {
+                this.logger.debug('app-state sync already in flight, joining existing run')
+                return result
+            }
+            // The failure belongs to the caller that started that run.
+            await result.catch(() => undefined)
         }
-        const inFlight = this.syncOnce(options)
-        this.syncPromise = inFlight
+        const inFlight = {
+            result: this.syncOnce(options),
+            shared: new Set<AppStateCollectionName>(exclusive ? [] : collections)
+        }
+        this.inFlight = inFlight
         try {
-            return await inFlight
+            return await inFlight.result
         } finally {
-            if (this.syncPromise === inFlight) {
-                this.syncPromise = null
+            if (this.inFlight === inFlight) {
+                this.inFlight = null
             }
         }
     }
@@ -395,9 +412,11 @@ export class WaAppStateSyncClient {
         const context = {
             keys: new Map<string, Uint8Array | null>(),
             collections: new Map<AppStateCollectionName, WaAppStateCollectionStoreState>(),
-            dirtyCollections: new Set<AppStateCollectionName>()
+            dirtyCollections: new Set<AppStateCollectionName>(),
+            replayedVersion: 0
         }
         this.syncContext = context
+        const resultMap = new Map<AppStateCollectionName, WaAppStateCollectionSyncResult>()
         const collections = [
             ...new Set<AppStateCollectionName>(options.collections ?? APP_STATE_DEFAULT_COLLECTIONS)
         ]
@@ -407,12 +426,31 @@ export class WaAppStateSyncClient {
                 context.collections.set(collections[index], initialCollectionStates[index])
             }
 
+            if (options.refreshAssignments) {
+                if (
+                    this.mobilePrimary() ||
+                    this.crypto.isMacVerificationSkipped ||
+                    collections.length !== 1 ||
+                    collections[0] !== 'regular' ||
+                    options.pendingMutations?.length
+                ) {
+                    throw new Error(
+                        'assignment refresh requires a verified regular read on a linked device'
+                    )
+                }
+                context.replayedVersion = context.collections.get('regular')?.version ?? 0
+                context.collections.set('regular', {
+                    initialized: false,
+                    version: 0,
+                    hash: APP_STATE_EMPTY_LT_HASH,
+                    indexValueMap: new Map()
+                })
+            }
             this.logger.debug('app-state sync start', {
                 collections: collections.length,
                 pendingMutations: options.pendingMutations?.length ?? 0
             })
             const pendingByCollection = this.groupPendingMutations(options.pendingMutations ?? [])
-            const resultMap = new Map<AppStateCollectionName, WaAppStateCollectionSyncResult>()
             let stateChanged = false
             let collectionsToSync = [...collections]
             const missingKeysHandler = options.onMissingKeys ?? this.onMissingKeys
@@ -428,6 +466,7 @@ export class WaAppStateSyncClient {
                     })
                     for (const collection of collectionsToSync) {
                         resultMap.set(collection, {
+                            ...resultMap.get(collection),
                             collection,
                             state: WA_APP_STATE_COLLECTION_STATES.ERROR_RETRY
                         })
@@ -440,10 +479,6 @@ export class WaAppStateSyncClient {
                     pendingByCollection,
                     options
                 )
-                stateChanged = stateChanged || round.stateChanged
-                for (const result of round.results) {
-                    resultMap.set(result.collection, result)
-                }
                 if (
                     missingKeysHandler &&
                     round.missingKeyIds.length > 0 &&
@@ -455,6 +490,33 @@ export class WaAppStateSyncClient {
                         collections: round.blockedCollections
                     })
                 }
+                const regular = round.results.find((result) => result.collection === 'regular')
+                if (options.refreshAssignments && syncIteration === 1 && !regular?.replaced) {
+                    throw new Error('regular assignment snapshot unavailable')
+                }
+                stateChanged = stateChanged || round.stateChanged
+                // Only publish pages that reached the store. A replacement supersedes the
+                // accumulated mutations only once its own cursor has been committed.
+                if (context.dirtyCollections.size) {
+                    const checkpoint =
+                        regular && context.dirtyCollections.has('regular')
+                            ? await options.assignmentCheckpoint?.(regular)
+                            : undefined
+                    await this.persistCollectionUpdates(checkpoint)
+                    context.dirtyCollections.clear()
+                }
+                for (const result of round.results) {
+                    const previous = resultMap.get(result.collection)
+                    if (!previous || result.replaced) {
+                        resultMap.set(result.collection, result)
+                        continue
+                    }
+                    resultMap.set(result.collection, {
+                        ...result,
+                        ...(previous.replaced ? { replaced: true } : {}),
+                        mutations: [...(previous.mutations ?? []), ...(result.mutations ?? [])]
+                    })
+                }
 
                 collectionsToSync = [...round.collectionsToRefetch]
                 if (collectionsToSync.length > 0) {
@@ -463,11 +525,6 @@ export class WaAppStateSyncClient {
                         collections: collectionsToSync
                     })
                 }
-            }
-
-            if (stateChanged && context.dirtyCollections.size > 0) {
-                await this.persistCollectionUpdates()
-                this.logger.debug('app-state sync persisted updated state')
             }
 
             const orderedResults = collections.map(
@@ -483,6 +540,17 @@ export class WaAppStateSyncClient {
                 stateChanged
             })
             return { collections: orderedResults }
+        } catch (error) {
+            if (resultMap.size && options.onPartialSync) {
+                try {
+                    await options.onPartialSync({ collections: Array.from(resultMap.values()) })
+                } catch (deliveryError) {
+                    this.logger.warn('app-state saved page delivery failed', {
+                        message: toError(deliveryError).message
+                    })
+                }
+            }
+            throw error
         } finally {
             if (this.syncContext === context) {
                 this.syncContext = null
@@ -739,8 +807,9 @@ export class WaAppStateSyncClient {
                 pendingMutationsCount > 0
         }
 
+        const appliedMutations: WaAppStateMutation[] = []
+        let replaced = false
         try {
-            let appliedMutations: WaAppStateMutation[] = []
             if (payload.snapshotReference && this.mobilePrimary()) {
                 collectionLogger.debug('app-state ignoring server snapshot on primary device')
             } else if (payload.snapshotReference) {
@@ -759,18 +828,36 @@ export class WaAppStateSyncClient {
                     payload.collection,
                     proto.SyncdSnapshot.decode(snapshotBytes)
                 )
-                const snapshotMutations = await this.applySnapshot(payload.collection, snapshot)
+                const snapshotMutations = await this.applySnapshot(
+                    payload.collection,
+                    snapshot,
+                    options.refreshAssignments
+                )
+                replaced = true
                 appliedMutations.push(...snapshotMutations)
                 collectionStateChanged = true
             }
 
             if (payload.patches.length > 0) {
                 const readyPatches = await this.resolveReadyPatches(payload, options)
+                // A short history comes as every patch since version 1 instead of a snapshot.
+                const rebuilt =
+                    options.refreshAssignments === true &&
+                    (await this.getCollectionState(collection)).version === 0
+                const { replayedVersion } = this.requireSyncContext()
                 for (const readyPatch of readyPatches) {
                     const patchMutations = await this.applyPatch(payload.collection, readyPatch)
-                    appliedMutations.push(...patchMutations)
+                    const { version } = await this.getCollectionState(collection)
+                    // Changes the saved cursor already covered follow the snapshot event rules.
+                    const replayed = version <= replayedVersion
+                    for (const mutation of patchMutations) {
+                        appliedMutations.push(
+                            replayed ? { ...mutation, source: 'snapshot' } : mutation
+                        )
+                    }
                     collectionStateChanged = true
                 }
+                if (rebuilt) replaced = true
             } else {
                 const outgoingContext = outgoingContexts.get(payload.collection)
                 if (
@@ -821,14 +908,19 @@ export class WaAppStateSyncClient {
                 version: payload.version,
                 appliedMutations: appliedMutations.length
             })
-            return this.createCollectionOutcome(
+            const outcome = this.createCollectionOutcome(
                 collection,
                 resolvedState,
                 payload.version,
                 shouldRefetch,
                 collectionStateChanged,
-                appliedMutations
+                appliedMutations,
+                null,
+                replaced
             )
+            return skippedUploadCollections.has(collection)
+                ? { ...outcome, result: { ...outcome.result, uploadDeferred: true } }
+                : outcome
         } catch (error) {
             if (error instanceof WaAppStateMissingKeyError) {
                 collectionLogger.debug('app-state blocked by missing key', {
@@ -840,8 +932,9 @@ export class WaAppStateSyncClient {
                     payload.version,
                     shouldRefetch,
                     collectionStateChanged,
-                    undefined,
-                    error.keyId
+                    appliedMutations,
+                    error.keyId,
+                    replaced
                 )
             }
             collectionLogger.debug('app-state collection processing failed', {
@@ -852,7 +945,10 @@ export class WaAppStateSyncClient {
                 WA_APP_STATE_COLLECTION_STATES.ERROR_RETRY,
                 payload.version,
                 true,
-                collectionStateChanged
+                collectionStateChanged,
+                appliedMutations,
+                null,
+                replaced
             )
         }
     }
@@ -864,7 +960,8 @@ export class WaAppStateSyncClient {
         shouldRefetch = false,
         stateChanged = false,
         mutations?: readonly WaAppStateMutation[],
-        missingKeyId: Uint8Array | null = null
+        missingKeyId: Uint8Array | null = null,
+        replaced = false
     ): {
         readonly collection: AppStateCollectionName
         readonly shouldRefetch: boolean
@@ -881,6 +978,7 @@ export class WaAppStateSyncClient {
                 collection,
                 state,
                 version,
+                ...(replaced ? { replaced: true } : {}),
                 ...(mutations ? { mutations } : {})
             }
         }
@@ -1026,7 +1124,8 @@ export class WaAppStateSyncClient {
 
     private async applySnapshot(
         collection: AppStateCollectionName,
-        snapshot: Proto.ISyncdSnapshot
+        snapshot: Proto.ISyncdSnapshot,
+        strict = false
     ): Promise<WaAppStateMutation[]> {
         const version = this.normalizeProtoLong(
             snapshot.version?.version,
@@ -1083,6 +1182,7 @@ export class WaAppStateSyncClient {
                 collection
             )
             if (!uint8TimingSafeEqual(expectedSnapshotMac, snapshot.mac as Uint8Array)) {
+                if (strict) throw new Error('assignment snapshot MAC mismatch')
                 // Poisoned server-side snapshot (MAC unverifiable by any client):
                 // keep partial state instead of throwing, which would loop refetch forever.
                 this.logger.warn(
@@ -1095,7 +1195,8 @@ export class WaAppStateSyncClient {
             }
         }
         this.setCollectionState(collection, version, ltHash, indexValueMap)
-        return mutations
+        // Records have no order of their own, and a chat may have both a PN and a LID record.
+        return mutations.sort((left, right) => left.timestamp - right.timestamp)
     }
 
     private async applyPatch(
@@ -1232,7 +1333,7 @@ export class WaAppStateSyncClient {
         collection: AppStateCollectionName,
         patch: Proto.ISyncdPatch
     ): Promise<DecryptedPatchMutation[]> {
-        const rawMutations = patch.mutations ?? []
+        const rawMutations = (patch.mutations ?? []).filter((mutation) => mutation.record)
         const parsedMutations = new Array<{
             readonly operationCode: number
             readonly indexMac: Uint8Array
@@ -1608,7 +1709,7 @@ export class WaAppStateSyncClient {
         context.dirtyCollections.add(collection)
     }
 
-    private async persistCollectionUpdates(): Promise<void> {
+    private async persistCollectionUpdates(checkpoint?: string): Promise<void> {
         const context = this.requireSyncContext()
         const updates: WaAppStateCollectionStateUpdate[] = []
         for (const collection of context.dirtyCollections.values()) {
@@ -1618,6 +1719,7 @@ export class WaAppStateSyncClient {
             }
             updates.push({
                 collection,
+                ...(collection === 'regular' && checkpoint ? { assignmentData: checkpoint } : {}),
                 version: state.version,
                 hash: state.hash,
                 indexValueMap: state.indexValueMap

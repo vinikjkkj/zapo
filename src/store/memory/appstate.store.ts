@@ -8,7 +8,9 @@ import { pickActiveSyncKey } from '@appstate/utils'
 import type {
     WaAppStateCollectionStateUpdate,
     WaAppStateCollectionStoreState,
-    WaAppStateStore
+    WaAppStateStore,
+    WaChatAssignmentStore,
+    WaStoredAgent
 } from '@store/contracts/appstate.store'
 import { bytesToHex, uint8Equal } from '@util/bytes'
 import { resolvePositive } from '@util/coercion'
@@ -25,6 +27,8 @@ export interface WaAppStateMemoryStoreOptions {
 }
 
 interface MutableCollectionState {
+    /** Serialized Business view for the same regular cursor, absent on legacy stores. */
+    readonly assignmentData?: string
     initialized: boolean
     version: number
     hash: Uint8Array
@@ -32,6 +36,7 @@ interface MutableCollectionState {
 }
 
 export class WaAppStateMemoryStore implements WaAppStateStore {
+    public readonly assignments: WaChatAssignmentStore
     private readonly keys: Map<string, WaAppStateSyncKey>
     private readonly collections: Map<AppStateCollectionName, MutableCollectionState>
     private readonly maxSyncKeys: number
@@ -50,6 +55,7 @@ export class WaAppStateMemoryStore implements WaAppStateStore {
             DEFAULT_APPSTATE_MEMORY_STORE_LIMITS.collectionEntries,
             'WaAppStateMemoryStoreOptions.maxCollectionEntries'
         )
+        this.assignments = new WaChatAssignmentMemoryStore(this.maxCollectionEntries)
         if (initial) {
             for (const key of initial.keys) {
                 setBoundedMapEntry(this.keys, bytesToHex(key.keyId), key, this.maxSyncKeys)
@@ -69,6 +75,9 @@ export class WaAppStateMemoryStore implements WaAppStateStore {
                 }
                 this.collections.set(collectionName, {
                     initialized: true,
+                    ...(collection.assignmentData
+                        ? { assignmentData: collection.assignmentData }
+                        : {}),
                     version: collection.version,
                     hash: collection.hash,
                     indexValueMap
@@ -82,6 +91,7 @@ export class WaAppStateMemoryStore implements WaAppStateStore {
         const collections: WaAppStateStoreData['collections'] = {}
         for (const [collection, state] of this.collections.entries()) {
             collections[collection] = {
+                ...(state.assignmentData ? { assignmentData: state.assignmentData } : {}),
                 version: state.version,
                 hash: state.hash,
                 indexValueMap: Object.fromEntries(state.indexValueMap.entries())
@@ -171,6 +181,7 @@ export class WaAppStateMemoryStore implements WaAppStateStore {
             }
             this.collections.set(update.collection, {
                 initialized: true,
+                ...(update.assignmentData ? { assignmentData: update.assignmentData } : {}),
                 version: update.version,
                 hash: update.hash,
                 indexValueMap
@@ -181,5 +192,31 @@ export class WaAppStateMemoryStore implements WaAppStateStore {
     public async clear(): Promise<void> {
         this.keys.clear()
         this.collections.clear()
+        this.assignments.clear()
+    }
+}
+
+/** Bounded assignment view shared by the session's app-state consumers. */
+export class WaChatAssignmentMemoryStore implements WaChatAssignmentStore {
+    public readonly agents = new Map<string, WaStoredAgent>()
+    public readonly chats = new Map<string, string>()
+
+    public constructor(
+        private readonly limit: number = DEFAULT_APPSTATE_MEMORY_STORE_LIMITS.collectionEntries
+    ) {}
+
+    public setAgent(id: string, agent: WaStoredAgent | null): void {
+        if (agent) setBoundedMapEntry(this.agents, id, agent, this.limit)
+        else this.agents.delete(id)
+    }
+
+    public setAssignment(chatJid: string, agentId: string | null): void {
+        if (agentId !== null) setBoundedMapEntry(this.chats, chatJid, agentId, this.limit)
+        else this.chats.delete(chatJid)
+    }
+
+    public clear(): void {
+        this.agents.clear()
+        this.chats.clear()
     }
 }

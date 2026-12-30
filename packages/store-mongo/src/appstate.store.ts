@@ -39,6 +39,7 @@ interface CollectionVersionDoc {
     _id: { session_id: string; collection: string }
     version: number
     hash: Binary
+    assignmentData?: string | null
 }
 
 interface IndexValueDoc {
@@ -79,6 +80,7 @@ export class WaAppStateMongoStore extends BaseMongoStore implements WaAppStateSt
             for (const doc of versionDocs) {
                 const name = doc._id.collection as AppStateCollectionName
                 collections[name] = {
+                    ...(doc.assignmentData ? { assignmentData: doc.assignmentData } : {}),
                     version: doc.version,
                     hash: fromBinary(doc.hash),
                     indexValueMap: {}
@@ -256,6 +258,7 @@ export class WaAppStateMongoStore extends BaseMongoStore implements WaAppStateSt
 
             return {
                 initialized: true,
+                ...(versionDoc.assignmentData ? { assignmentData: versionDoc.assignmentData } : {}),
                 version: versionDoc.version,
                 hash: fromBinary(versionDoc.hash),
                 indexValueMap
@@ -295,11 +298,12 @@ export class WaAppStateMongoStore extends BaseMongoStore implements WaAppStateSt
 
             const versionsByCollection = new Map<
                 AppStateCollectionName,
-                { version: number; hash: Uint8Array }
+                { version: number; hash: Uint8Array; assignmentData?: string }
             >()
             for (const doc of versionDocs) {
                 const name = doc._id.collection as AppStateCollectionName
                 versionsByCollection.set(name, {
+                    ...(doc.assignmentData ? { assignmentData: doc.assignmentData } : {}),
                     version: doc.version,
                     hash: fromBinary(doc.hash)
                 })
@@ -328,6 +332,7 @@ export class WaAppStateMongoStore extends BaseMongoStore implements WaAppStateSt
                 }
                 return {
                     initialized: true,
+                    ...(version.assignmentData ? { assignmentData: version.assignmentData } : {}),
                     version: version.version,
                     hash: version.hash,
                     indexValueMap: indexValueMaps.get(collection) ?? new Map()
@@ -354,6 +359,7 @@ export class WaAppStateMongoStore extends BaseMongoStore implements WaAppStateSt
                         update: {
                             $set: {
                                 version: update.version,
+                                assignmentData: update.assignmentData ?? null,
                                 hash: toBinary(update.hash)
                             }
                         },
