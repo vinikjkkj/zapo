@@ -3,19 +3,32 @@ import {
     type WaSmbSessionCoordinator
 } from '@client/coordinators/WaSmbSessionCoordinator'
 import { parseBusinessProfileNode, parseVerifiedNameNode } from '@client/events/business'
-import { parseCatalogPage, parseCatalogProductResponse } from '@client/events/catalog'
+import {
+    assertCatalogMutationSuccess,
+    parseCatalogDeletedCount,
+    parseCatalogPage,
+    parseCatalogProductMutation,
+    parseCatalogProductResponse
+} from '@client/events/catalog'
 import type { WaSmbSession } from '@client/events/smb-token'
 import {
     buildCatalogPageVariables,
+    buildCatalogProductInfo,
+    buildCatalogProductMutation,
     buildCatalogProductVariables,
+    isCatalogImageUrl,
     isCatalogNotFound,
     isCatalogTokenRejected,
+    requireProductId,
     resolveCatalogTarget,
     toCatalogQueryError,
     WaCatalogError,
+    type WaCatalogImageInput,
     type WaCatalogPage,
     type WaCatalogPageOptions,
     type WaCatalogProduct,
+    type WaCatalogProductEdit,
+    type WaCatalogProductInput,
     type WaCatalogQueryOptions
 } from '@client/graph/catalog-operations'
 import type { WaMetaGraphClient } from '@client/graph/graph-client'
@@ -27,7 +40,7 @@ import {
 } from '@client/media'
 import type { WaBusinessProfileResult, WaVerifiedNameResult } from '@client/types'
 import type { Logger } from '@infra/log/types'
-import { PPS_UPLOAD_PATHS } from '@media/constants'
+import { CATALOG_IMAGE_UPLOAD_PATH, PPS_UPLOAD_PATHS } from '@media/constants'
 import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import type { WaMediaConn } from '@media/types'
 import { WA_CATALOG } from '@protocol/catalog'
@@ -59,14 +72,14 @@ export interface WaVerifiedNameBatchEntry {
 
 /**
  * Coordinates WhatsApp Business profile reads/writes (profile body, verified
- * name, cover photo) and catalog/product queries. Accessed via {@link WaClient.business}.
+ * name, cover photo) and the catalog. Accessed via {@link WaClient.business}.
  *
  * Read methods (`getBusinessProfile`, `getVerifiedName`, `getVerifiedNames`)
  * work from any account. Catalog reads (`getCatalog`, `getProduct`) use the public
  * view for other accounts; the current account's owner view requires server-side
  * Business eligibility and successful catalog authentication.
  * Write methods (`editBusinessProfile`,
- * `updateCoverPhoto`, `deleteCoverPhoto`) are **business-only**: they target
+ * `updateCoverPhoto`, `deleteCoverPhoto` and the catalog changes) are **business-only**: they target
  * the current account's own business profile and the server rejects them
  * when the account is not registered as a WhatsApp Business account.
  */
@@ -110,17 +123,36 @@ export interface WaBusinessCoordinator {
         productId: string,
         options?: WaCatalogQueryOptions
     ) => Promise<WaCatalogProduct | null>
+    /** Creates the current account's catalog, required once before its first product.
+     * @throws WaCatalogError like every catalog write; after a timeout the change may have applied.
+     */
+    readonly createCatalog: () => Promise<void>
+    /** Adds a product to the current account's catalog, uploading its new images. */
+    readonly createProduct: (input: WaCatalogProductInput) => Promise<WaCatalogProduct>
+    /** Replaces the whole product: omitted fields are cleared. Pass `{ url: image.originalUrl }`
+     * to keep an image.
+     */
+    readonly editProduct: (
+        productId: string,
+        input: WaCatalogProductEdit
+    ) => Promise<WaCatalogProduct>
+    /** Deletes products and returns how many the server removed. */
+    readonly deleteProducts: (productIds: readonly string[]) => Promise<number>
+    /** Hides a product from the public catalog, or shows it again. */
+    readonly setProductHidden: (productId: string, isHidden: boolean) => Promise<void>
 }
 
 /** Internal lifecycle hooks for the business coordinator. */
 export interface WaBusinessCoordinatorRuntime extends WaBusinessCoordinator {
-    /** Fails the catalog reads in flight, so none completes on a new connection. */
+    /** Fails the catalog requests in flight, so none completes on a new connection. */
     readonly resetCatalog: () => void
 }
 
 interface WaBusinessCoordinatorOptions {
     readonly smbSession: Pick<WaSmbSessionCoordinator, 'getSession' | 'discard'>
     readonly isOwnJid: (jid: string) => boolean
+    /** User JID that catalog writes take: the LID when the server enables it, else the number. */
+    readonly getOwnJid: () => Promise<string | null>
     readonly isConnected: () => boolean
     readonly catalogGraph: Pick<WaMetaGraphClient, 'execute'>
     readonly queryWithContext: (
@@ -234,7 +266,7 @@ export function createBusinessCoordinator(
     options: WaBusinessCoordinatorOptions
 ): WaBusinessCoordinatorRuntime {
     const { queryWithContext, mediaTransfer, getMediaConn, logger, generateSid } = options
-    const { smbSession, catalogGraph, isOwnJid, isConnected } = options
+    const { smbSession, catalogGraph, isOwnJid, getOwnJid, isConnected } = options
     let catalogAbort = new AbortController()
 
     async function getOwnerSession(signal: AbortSignal): Promise<WaSmbSession> {
@@ -246,6 +278,11 @@ export function createBusinessCoordinator(
         }
     }
 
+    function assertCatalogConnected(): void {
+        if (!isConnected())
+            throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog requires a connected client')
+    }
+
     /** Runs the public query, or the owner one with the account's token. */
     async function queryCatalog(input: {
         readonly owner: boolean
@@ -254,8 +291,7 @@ export function createBusinessCoordinator(
         readonly locale: string
         readonly variables: Readonly<Record<string, unknown>>
     }): Promise<Readonly<Record<string, unknown>>> {
-        if (!isConnected())
-            throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog requires a connected client')
+        assertCatalogConnected()
         const { signal } = catalogAbort
         const session = input.owner ? await getOwnerSession(signal) : null
         assertCatalogActive(signal)
@@ -282,7 +318,104 @@ export function createBusinessCoordinator(
         }
     }
 
+    async function requireOwnJid(): Promise<string> {
+        const jid = await getOwnJid()
+        if (!jid)
+            throw new WaCatalogError('CATALOG_DISCONNECTED', 'catalog requires a paired client')
+        return jid
+    }
+
+    function mutateCatalog(
+        docId: string,
+        input: Readonly<Record<string, unknown>>
+    ): Promise<Readonly<Record<string, unknown>>> {
+        return queryCatalog({
+            owner: true,
+            publicId: docId,
+            ownerId: docId,
+            locale: 'en_US',
+            variables: { input }
+        })
+    }
+
+    async function resolveCatalogImage(image: WaCatalogImageInput): Promise<string> {
+        if (isCatalogImageUrl(image)) return image.url
+        const mediaConn = await getMediaConn()
+        const upload = await performPlaintextMediaUpload(
+            { mediaTransfer, mediaConn, logger },
+            {
+                source: image,
+                path: CATALOG_IMAGE_UPLOAD_PATH,
+                logLabel: 'sending catalog image upload'
+            }
+        )
+        assertMediaUploadStatus(upload.status, 'catalog image upload')
+        const { direct_path: directPath } = parseMediaUploadJsonBody<{
+            readonly direct_path?: string
+        }>(upload.responseBytes, 'catalog image upload')
+        if (!directPath) throw new Error('catalog image upload response missing direct_path')
+        return new URL(directPath, WA_CATALOG.IMAGE_ORIGIN).toString()
+    }
+
+    /** Authenticates before uploading, so an ineligible account never uploads images. */
+    async function saveProduct(
+        input: WaCatalogProductInput,
+        productId?: string
+    ): Promise<WaCatalogProduct> {
+        const info = buildCatalogProductInfo(input)
+        assertCatalogConnected()
+        const { signal } = catalogAbort
+        const ownJid = await requireOwnJid()
+        await getOwnerSession(signal)
+        const imageUrls: string[] = []
+        for (const image of input.images) {
+            assertCatalogActive(signal)
+            imageUrls.push(await resolveCatalogImage(image))
+        }
+        assertCatalogActive(signal)
+        const adding = productId === undefined
+        const data = await mutateCatalog(
+            adding ? WA_CATALOG.ADD_PRODUCT_MUTATION : WA_CATALOG.EDIT_PRODUCT_MUTATION,
+            buildCatalogProductMutation(ownJid, info, imageUrls, productId)
+        )
+        return parseCatalogProductMutation(
+            data,
+            adding ? 'xfb_whatsapp_catalog_add_product' : 'xfb_whatsapp_catalog_edit_product'
+        )
+    }
+
     return {
+        createCatalog: async () => {
+            const data = await mutateCatalog(WA_CATALOG.CREATE_CATALOG_MUTATION, {
+                product_catalog: { biz_jid: await requireOwnJid() },
+                platform: 'WEB'
+            })
+            assertCatalogMutationSuccess(data, 'xfb_whatsapp_catalog_create')
+        },
+
+        createProduct: (input) => saveProduct(input),
+
+        editProduct: async (productId, input) => saveProduct(input, requireProductId(productId)),
+
+        deleteProducts: async (productIds) => {
+            if (productIds.length === 0) return 0
+            const ids = productIds.map(requireProductId)
+            const data = await mutateCatalog(WA_CATALOG.DELETE_PRODUCTS_MUTATION, {
+                biz_jid: await requireOwnJid(),
+                product_ids: ids
+            })
+            return parseCatalogDeletedCount(data)
+        },
+
+        setProductHidden: async (productId, isHidden) => {
+            const id = requireProductId(productId)
+            const data = await mutateCatalog(WA_CATALOG.PRODUCT_VISIBILITY_MUTATION, {
+                jid: await requireOwnJid(),
+                products: [{ product_id: id, is_hidden: isHidden }]
+            })
+            assertCatalogMutationSuccess(data, 'xfb_whatsapp_catalog_product_visibility_update')
+        },
+
         getCatalog: async (jid, pageOptions) => {
             const target = resolveCatalogTarget(jid, pageOptions)
             const owner = isOwnJid(target.jid)

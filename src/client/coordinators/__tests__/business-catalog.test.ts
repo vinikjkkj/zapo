@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import { createBusinessCoordinator } from '@client/coordinators/WaBusinessCoordinator'
@@ -9,12 +10,12 @@ import {
 import { WaCatalogError } from '@client/graph/catalog-operations'
 import { WaMetaGraphClient } from '@client/graph/graph-client'
 import { createNoopLogger } from '@infra/log/types'
-import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
+import type { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { WA_MEX_PERSIST_IDS } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
 import { WA_META_GRAPH } from '@protocol/meta-graph'
 import type { BinaryNode, WaProxyTransport } from '@transport/types'
-import { TEXT_DECODER } from '@util/bytes'
+import { TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
 
 const product = {
     id: '123',
@@ -46,7 +47,10 @@ function result(content: BinaryNode[]): BinaryNode {
 type Request = {
     doc_id: string
     access_token: string
-    variables: { request: Record<string, Record<string, unknown>> }
+    variables: {
+        request: Record<string, Record<string, unknown>>
+        input?: Record<string, unknown>
+    }
     locale?: string
     lang?: string
 }
@@ -57,19 +61,22 @@ function setup(
         query?: (node: BinaryNode, session: WaSmbSessionCoordinator) => Promise<BinaryNode>
         response?: (request: Request) => unknown
         waitMs?: number
+        uploadBody?: string
+        onUpload?: () => void
     } = {}
 ) {
     const iq: BinaryNode[] = []
     const acks: BinaryNode[] = []
     const requests: Request[] = []
     const urls: string[] = []
+    const uploads: string[] = []
     const fetchStub = (async (url: string, init: { readonly body: Uint8Array }) => {
         const request = JSON.parse(TEXT_DECODER.decode(init.body)) as Request
         requests.push(request)
         urls.push(url)
         const owner = url === WA_META_GRAPH.ENDPOINT
         let data: unknown
-        if (request.variables.request.product_catalog) {
+        if (request.variables.request?.product_catalog) {
             data = {
                 [owner ? 'xfb_whatsapp_catalog' : 'xwa_product_catalog_get_product_catalog']: {
                     product_catalog: {
@@ -79,7 +86,7 @@ function setup(
                     }
                 }
             }
-        } else if (request.variables.request.product) {
+        } else if (request.variables.request?.product) {
             data = {
                 [owner ? 'xfb_whatsapp_catalog_product' : 'xwa_product_catalog_get_product']: {
                     product_catalog: { product }
@@ -121,9 +128,22 @@ function setup(
         }),
         isConnected: () => true,
         isOwnJid: () => options.owner ?? false,
+        getOwnJid: async () => '5511@s.whatsapp.net',
         queryWithContext: () => Promise.reject(new Error('unused')),
-        getMediaConn: () => Promise.reject(new Error('unused')),
-        mediaTransfer: new WaMediaTransferClient(),
+        getMediaConn: async () => ({
+            auth: 'media-auth',
+            hosts: [{ hostname: 'upload.example.com', isFallback: false }],
+            expiresAtMs: Date.now() + 60_000
+        }),
+        mediaTransfer: {
+            uploadStream: async ({ url }: { readonly url: string }) => {
+                uploads.push(url)
+                options.onUpload?.()
+                return { status: 200, ok: true, headers: {}, body: null, url }
+            },
+            readResponseBytes: async () =>
+                TEXT_ENCODER.encode(options.uploadBody ?? '{"direct_path":"/v/image?ccb=1"}')
+        } as unknown as WaMediaTransferClient,
         logger: createNoopLogger(),
         generateSid: async () => 'test-sid'
     })
@@ -131,7 +151,7 @@ function setup(
         coordinator.resetCatalog()
         session.reset()
     }
-    return { coordinator, disconnect, iq, acks, requests, urls }
+    return { coordinator, disconnect, iq, acks, requests, urls, uploads }
 }
 
 test('catalog public page preserves cursor and encodes decimal-string dimensions', async () => {
@@ -460,4 +480,182 @@ test('catalog reset clears the auth cooldown of the previous session', async () 
     disconnect()
     await assert.rejects(coordinator.getCatalog('5511@s.whatsapp.net'), { code })
     assert.equal(iq.length, 2)
+})
+
+test('catalog product creation uploads images and sends prices in thousandths', async () => {
+    const { coordinator, requests, uploads, urls } = setup({
+        response: () => ({ data: { xfb_whatsapp_catalog_add_product: { product } } })
+    })
+    const created = await coordinator.createProduct({
+        title: 'Coffee',
+        images: [new Uint8Array([1, 2, 3]), { url: 'https://example.com/full.jpg' }],
+        price: 19.99,
+        salePrice: 15,
+        currencyCode: 'BRL'
+    })
+    assert.equal(created.id, '123')
+    assert.equal(uploads.length, 1)
+    assert.match(uploads[0], /^https:\/\/upload\.example\.com\/product\/image\//)
+    assert.deepEqual(urls, [WA_META_GRAPH.ENDPOINT])
+    assert.deepEqual(requests[0], {
+        access_token: 'private-token',
+        doc_id: '24249359867999500',
+        locale: 'en_US',
+        variables: {
+            input: {
+                product: {
+                    biz_jid: '5511@s.whatsapp.net',
+                    width: 100,
+                    height: 100,
+                    product_info: {
+                        name: 'Coffee',
+                        is_hidden: false,
+                        currency: 'BRL',
+                        price: '19990',
+                        sale_price: '15000',
+                        media: {
+                            image: [
+                                { url: 'https://mmg.whatsapp.net/v/image?ccb=1' },
+                                { url: 'https://example.com/full.jpg' }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    })
+})
+
+test('catalog uploads a stream that carries a url, such as an HTTP response', async () => {
+    const { coordinator, uploads } = setup({
+        response: () => ({ data: { xfb_whatsapp_catalog_add_product: { product } } })
+    })
+    const stream = Object.assign(Readable.from([new Uint8Array([1])]), {
+        url: 'https://example.com/source.jpg'
+    })
+    await coordinator.createProduct({ title: 'Coffee', images: [stream] })
+    assert.equal(uploads.length, 1)
+})
+
+test('catalog product edit sends the id, visibility and existing videos', async () => {
+    const { coordinator, requests, uploads } = setup({
+        response: () => ({ data: { xfb_whatsapp_catalog_edit_product: { product } } })
+    })
+    await coordinator.editProduct('123', {
+        title: 'Coffee',
+        images: [{ url: 'https://example.com/full.jpg' }],
+        description: 'Ground',
+        url: 'https://example.com/item',
+        retailerId: 'sku',
+        videoUrls: ['https://example.com/video.mp4'],
+        isHidden: true
+    })
+    assert.equal(uploads.length, 0)
+    assert.equal(requests[0].doc_id, '9889773371084956')
+    assert.deepEqual(requests[0].variables.input, {
+        product: {
+            biz_jid: '5511@s.whatsapp.net',
+            product_id: '123',
+            width: 100,
+            height: 100,
+            product_info: {
+                name: 'Coffee',
+                is_hidden: true,
+                description: 'Ground',
+                url: 'https://example.com/item',
+                retailer_id: 'sku',
+                media: {
+                    video: [{ url: 'https://example.com/video.mp4' }],
+                    image: [{ url: 'https://example.com/full.jpg' }]
+                }
+            }
+        }
+    })
+})
+
+test('catalog creation, deletion and visibility send their own inputs', async () => {
+    const { coordinator, requests } = setup({
+        response: () => ({
+            data: {
+                xfb_whatsapp_catalog_create: { success: true },
+                xfb_whatsapp_catalog_delete_product: { deleted_count: 2 },
+                xfb_whatsapp_catalog_product_visibility_update: { success: true }
+            }
+        })
+    })
+    await coordinator.createCatalog()
+    assert.equal(await coordinator.deleteProducts(['1', '2']), 2)
+    await coordinator.setProductHidden('1', true)
+    assert.equal(await coordinator.deleteProducts([]), 0)
+    assert.deepEqual(
+        requests.map((request) => [request.doc_id, request.variables.input]),
+        [
+            [
+                '29232780583035464',
+                { product_catalog: { biz_jid: '5511@s.whatsapp.net' }, platform: 'WEB' }
+            ],
+            ['9376108569185474', { biz_jid: '5511@s.whatsapp.net', product_ids: ['1', '2'] }],
+            [
+                '9665162096898581',
+                { jid: '5511@s.whatsapp.net', products: [{ product_id: '1', is_hidden: true }] }
+            ]
+        ]
+    )
+})
+
+test('catalog writes surface refusals, server codes and malformed answers', async () => {
+    const refused = setup({
+        response: () => ({ data: { xfb_whatsapp_catalog_create: { success: false } } })
+    })
+    await assert.rejects(refused.coordinator.createCatalog(), { code: 'CATALOG_QUERY_FAILED' })
+    const duplicated = setup({ response: () => ({ errors: [{ code: 3095069 }] }) })
+    await assert.rejects(
+        duplicated.coordinator.createProduct({
+            title: 'Coffee',
+            images: [{ url: 'https://example.com/full.jpg' }]
+        }),
+        { code: 'CATALOG_QUERY_FAILED', remoteCode: 3095069 }
+    )
+    const malformed = setup({ response: () => ({ data: {} }) })
+    await assert.rejects(malformed.coordinator.deleteProducts(['1']), {
+        code: 'CATALOG_INVALID_RESPONSE'
+    })
+})
+
+test('catalog product validation happens before authentication and upload', async () => {
+    const { coordinator, iq, uploads } = setup()
+    const images = [new Uint8Array([1])]
+    for (const [input, message] of [
+        [{ title: ' ', images }, /title/],
+        [{ title: 'x', images: [] }, /1 to 10 images/],
+        [{ title: 'x', images: new Array(11).fill(images[0]) }, /1 to 10 images/],
+        [{ title: 'x', images: [{ url: 'file:///x' }] }, /image url/],
+        [{ title: 'x', images, price: 1 }, /currencyCode/],
+        [{ title: 'x', images, price: 1.0001, currencyCode: 'BRL' }, /three decimals/],
+        [{ title: 'x', images, price: -1, currencyCode: 'BRL' }, /non-negative/],
+        [{ title: 'x', images, price: NaN, currencyCode: 'BRL' }, /non-negative/],
+        [{ title: 'x', images, salePrice: 1 }, /requires a price/]
+    ] as const) {
+        await assert.rejects(coordinator.createProduct(input), message)
+    }
+    await assert.rejects(
+        coordinator.editProduct('', { title: 'x', images, isHidden: false }),
+        /product ID/
+    )
+    await assert.rejects(coordinator.deleteProducts(['1', '']), /product ID/)
+    assert.equal(iq.length + uploads.length, 0)
+})
+
+test('catalog product is not sent when auth fails, or the connection drops during upload', async () => {
+    const input = { title: 'Coffee', images: [new Uint8Array([1])] }
+    const denied = setup({
+        query: async () => result([{ tag: 'result', attrs: { status: 'RecoveryRequired' } }])
+    })
+    await assert.rejects(denied.coordinator.createProduct(input), {
+        code: 'CATALOG_RECOVERY_REQUIRED'
+    })
+    assert.equal(denied.uploads.length, 0)
+    const dropped = setup({ onUpload: () => dropped.disconnect() })
+    await assert.rejects(dropped.coordinator.createProduct(input), { code: 'CATALOG_DISCONNECTED' })
+    assert.equal(dropped.requests.length, 0)
 })

@@ -731,6 +731,15 @@ export function buildWaClientDependencies(input: {
             const credentials = getCurrentCredentials()
             return isOwnAccountJid(jid, credentials?.meJid, credentials?.meLid)
         },
+        getOwnJid: async () => {
+            await abPropsCoordinator.waitForSync()
+            const credentials = getCurrentCredentials()
+            const useLid = abPropsCoordinator.getConfigValue<boolean>(
+                'wa_catalog_graphql_use_lid_enabled'
+            )
+            const jid = (useLid ? credentials?.meLid : null) ?? credentials?.meJid
+            return jid ? toUserJid(jid, { canonicalizeSignalServer: true }) : null
+        },
         isConnected: () => connectionManager?.isConnected() ?? false,
         catalogGraph: new WaMetaGraphClient({
             logger,

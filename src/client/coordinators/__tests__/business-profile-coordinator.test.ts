@@ -32,6 +32,7 @@ function makeBusinessCoordinator(overrides: Partial<CoordinatorDeps> = {}) {
             discard: () => undefined
         },
         isOwnJid: () => false,
+        getOwnJid: async () => null,
         isConnected: () => true,
         catalogGraph: {
             execute: async () => {

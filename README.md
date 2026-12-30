@@ -192,7 +192,33 @@ not exist. Other failures throw `WaCatalogError`, whose `code` is one of
 owner authentication fails fast for 60 seconds. Image URLs require a separate
 media upload before use in a product message.
 
-Meta GraphQL requests (catalog reads and coexistence onboarding) use `proxy.graph`,
+Business accounts can also change their own catalog:
+
+```ts
+await client.business.createCatalog() // once, before the first product
+const product = await client.business.createProduct({
+    title: 'Coffee',
+    images: ['./coffee.jpg'],
+    price: 19.9,
+    currencyCode: 'BRL'
+})
+await client.business.editProduct(product.id, {
+    title: 'Ground coffee',
+    images: product.images.map((image) => ({ url: image.originalUrl })),
+    price: 18.5,
+    currencyCode: 'BRL',
+    isHidden: product.isHidden
+})
+await client.business.setProductHidden(product.id, true)
+await client.business.deleteProducts([product.id])
+```
+
+`editProduct` replaces the whole product, so pass every field to keep, including
+`videoUrls`. Importer and country-of-origin details are not supported: an edit
+omits them. Writes are never retried; after a `CATALOG_QUERY_TIMEOUT` the change
+may have been applied.
+
+Meta GraphQL requests (catalog reads and writes, and coexistence onboarding) use `proxy.graph`,
 falling back to the first of `proxy.ws`, `proxy.mediaUpload`, and
 `proxy.mediaDownload`.
 
