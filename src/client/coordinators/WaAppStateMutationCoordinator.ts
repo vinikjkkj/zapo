@@ -449,7 +449,11 @@ export class WaAppStateMutationCoordinator {
                 if (!staged && !page.replaced && !this.assignments.affectedBy(mutations))
                     return this.assignments.serialize()
                 staged ??= this.assignments.stage()
+                // A contact may have been mapped since the previous page.
+                for (const [jid, addresses] of aliases)
+                    if (addresses.length < 2) aliases.delete(jid)
                 await staged.applyBatch(mutations, false, page.replaced, undefined, aliases)
+                if (generation !== this.assignments.generation) return undefined
                 return staged.serialize()
             },
             onPartialSync: async (saved) => {
@@ -754,8 +758,10 @@ export class WaAppStateMutationCoordinator {
 
     private async restoreAssignments(): Promise<void> {
         if (!this.loadAssignmentState) return
+        const { generation } = this.assignments
         this.assignmentLoad ??= this.loadAssignmentState()
             .then((state) => {
+                if (generation !== this.assignments.generation) return
                 if (!state.assignmentData) {
                     // At version 0 the collection is empty and the server has no snapshot to send.
                     if (state.initialized && state.version !== 0)

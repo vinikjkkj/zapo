@@ -554,6 +554,8 @@ async function legacySession(
         failFirstQuery?: boolean
         records?: readonly WaAppStateMutation[]
         asPatches?: boolean
+        patchesPerPage?: number
+        savedVersion?: number
         contacts?: WaContactMemoryStore
     } = {}
 ) {
@@ -562,7 +564,7 @@ async function legacySession(
     await store.setCollectionStates([
         {
             collection: 'regular',
-            version: 5,
+            version: input.savedVersion ?? 5,
             hash: APP_STATE_EMPTY_LT_HASH,
             indexValueMap: new Map()
         }
@@ -603,30 +605,49 @@ async function legacySession(
                     {
                         tag: 'sync',
                         attrs: {},
-                        content: collections.map(({ attrs }) => ({
-                            tag: 'collection',
-                            attrs: {
-                                name: attrs.name,
-                                version: attrs.name === 'regular' ? String(++version) : '1'
-                            },
-                            content:
-                                attrs.name !== 'regular' || attrs.return_snapshot !== 'true'
-                                    ? []
-                                    : input.asPatches
-                                      ? [{ tag: 'patches', attrs: {}, content: patches }]
-                                      : [
-                                            {
-                                                tag: 'snapshot',
-                                                attrs: {},
-                                                content: proto.ExternalBlobReference.encode({
-                                                    directPath: '/test',
-                                                    mediaKey: new Uint8Array(32),
-                                                    fileSha256: new Uint8Array(32),
-                                                    fileEncSha256: new Uint8Array(32)
-                                                }).finish()
-                                            }
-                                        ]
-                        }))
+                        content: collections.map(({ attrs }): BinaryNode => {
+                            const regular = attrs.name === 'regular'
+                            if (regular && input.asPatches) {
+                                const from = Number(attrs.version)
+                                const to = from + (input.patchesPerPage ?? patches.length)
+                                return {
+                                    tag: 'collection',
+                                    attrs: {
+                                        name: attrs.name,
+                                        has_more_patches: String(to < patches.length)
+                                    },
+                                    content: [
+                                        {
+                                            tag: 'patches',
+                                            attrs: {},
+                                            content: patches.slice(from, to)
+                                        }
+                                    ]
+                                }
+                            }
+                            return {
+                                tag: 'collection',
+                                attrs: {
+                                    name: attrs.name,
+                                    version: regular ? String(++version) : '1'
+                                },
+                                content:
+                                    regular && attrs.return_snapshot === 'true'
+                                        ? [
+                                              {
+                                                  tag: 'snapshot',
+                                                  attrs: {},
+                                                  content: proto.ExternalBlobReference.encode({
+                                                      directPath: '/test',
+                                                      mediaKey: new Uint8Array(32),
+                                                      fileSha256: new Uint8Array(32),
+                                                      fileEncSha256: new Uint8Array(32)
+                                                  }).finish()
+                                              }
+                                          ]
+                                        : []
+                            }
+                        })
                     }
                 ]
             }
@@ -735,6 +756,75 @@ test('one sync looks each contact up once and an unrelated patch looks up none',
         ['two@s.whatsapp.net', 'a'],
         [pn, '']
     ])
+})
+
+test('a paged history replay stays silent up to the saved cursor and reports what is newer', async () => {
+    const { chat, store, events, release } = await legacySession({
+        records: [roster, assign(lid, 'a'), assign('two@lid', 'a'), assign('new@lid', 'a')],
+        asPatches: true,
+        patchesPerPage: 2,
+        savedVersion: 3
+    })
+    release()
+    assert.equal((await chat.getAgents()).length, 1)
+    assert.deepEqual(await chat.getAssignedChats('a'), [lid, 'two@lid', 'new@lid'])
+    assert.equal((await store.getCollectionState('regular')).version, 4)
+    assert.deepEqual(
+        events.map((event) => (event as { chatJid?: string }).chatJid),
+        ['new@lid', 'new@lid']
+    )
+})
+
+test('a contact mapped between two pages is used for the later one', async () => {
+    const contacts = new WaContactMemoryStore()
+    const changes: WaChatAssignmentUpdate[] = []
+    let saved = ''
+    const chat = coordinator(
+        async (options) => {
+            const page = { collection: 'regular', state: 'success' } as const
+            const first = [roster, assign(pn, 'a')]
+            await options.assignmentCheckpoint?.({ ...page, mutations: first })
+            await contacts.upsert({ jid: lid, lid, phoneNumber: pn, lastUpdatedMs: 1 })
+            const second = [assign(pn, '')]
+            saved = (await options.assignmentCheckpoint?.({ ...page, mutations: second })) ?? ''
+            return { collections: [{ ...page, mutations: [...first, ...second] }] }
+        },
+        { contacts, emitAssignment: (event) => changes.push(event) }
+    )
+    await chat.sync()
+    assert.deepEqual(JSON.parse(saved).chats.at(-1), [lid, ''])
+    assert.deepEqual(changes.at(-1), { chatJid: lid, agentId: null })
+})
+
+test('a logout discards the load and the checkpoint already in progress', async () => {
+    let finishLoad: () => void = () => undefined
+    const loading = new Promise<void>((resolve) => (finishLoad = resolve))
+    const loaded = coordinator(async () => ({ collections: [] }), {
+        loadAssignmentState: async () => {
+            await loading
+            const agent = { id: 'a', name: '', deviceId: 1, deleted: false }
+            return {
+                initialized: true,
+                assignmentData: JSON.stringify({ agents: [agent], chats: [] })
+            }
+        }
+    })
+    const read = loaded.getAgents()
+    loaded.resetAssignments()
+    finishLoad()
+    assert.deepEqual(await read, [])
+
+    let checkpoint: string | undefined = 'unset'
+    const syncing: WaAppStateMutationCoordinator = coordinator(async (options) => {
+        const page = { collection: 'regular', state: 'success', mutations: [roster] } as const
+        const pending = options.assignmentCheckpoint?.(page)
+        syncing.resetAssignments()
+        checkpoint = await pending
+        return { collections: [page] }
+    })
+    await syncing.sync()
+    assert.equal(checkpoint, undefined)
+    assert.deepEqual(await syncing.getAgents(), [])
 })
 
 test('an unreadable saved view does not stop the sync', async () => {

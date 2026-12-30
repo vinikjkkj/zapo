@@ -135,6 +135,8 @@ export class WaAppStateSyncClient {
         readonly keys: Map<string, Uint8Array | null>
         readonly collections: Map<AppStateCollectionName, WaAppStateCollectionStoreState>
         readonly dirtyCollections: Set<AppStateCollectionName>
+        /** Cursor saved before a refresh. Patches up to it were already delivered. */
+        replayedVersion: number
     } | null
     private inFlight: {
         readonly result: Promise<WaAppStateSyncResult>
@@ -410,7 +412,8 @@ export class WaAppStateSyncClient {
         const context = {
             keys: new Map<string, Uint8Array | null>(),
             collections: new Map<AppStateCollectionName, WaAppStateCollectionStoreState>(),
-            dirtyCollections: new Set<AppStateCollectionName>()
+            dirtyCollections: new Set<AppStateCollectionName>(),
+            replayedVersion: 0
         }
         this.syncContext = context
         const resultMap = new Map<AppStateCollectionName, WaAppStateCollectionSyncResult>()
@@ -435,6 +438,7 @@ export class WaAppStateSyncClient {
                         'assignment refresh requires a verified regular read on a linked device'
                     )
                 }
+                context.replayedVersion = context.collections.get('regular')?.version ?? 0
                 context.collections.set('regular', {
                     initialized: false,
                     version: 0,
@@ -840,12 +844,15 @@ export class WaAppStateSyncClient {
                 const rebuilt =
                     options.refreshAssignments === true &&
                     (await this.getCollectionState(collection)).version === 0
+                const { replayedVersion } = this.requireSyncContext()
                 for (const readyPatch of readyPatches) {
                     const patchMutations = await this.applyPatch(payload.collection, readyPatch)
+                    const { version } = await this.getCollectionState(collection)
+                    // Changes the saved cursor already covered follow the snapshot event rules.
+                    const replayed = version <= replayedVersion
                     for (const mutation of patchMutations) {
-                        // Replayed changes are not news, so they follow the snapshot event rules.
                         appliedMutations.push(
-                            rebuilt ? { ...mutation, source: 'snapshot' } : mutation
+                            replayed ? { ...mutation, source: 'snapshot' } : mutation
                         )
                     }
                     collectionStateChanged = true
