@@ -1,4 +1,4 @@
-import { type WaMetaGraphClient, WaMetaGraphError } from '@client/coex/graph-client'
+import type { WaSmbSessionCoordinator } from '@client/coordinators/WaSmbSessionCoordinator'
 import {
     buildPairingStatusCallbackVariables,
     buildPreOnboardingSetupVariables,
@@ -9,8 +9,8 @@ import {
     type WaCoexPairingStatusCallbackInput,
     type WaCoexProcessAuthChallengeInput,
     type WaCoexProcessAuthChallengeResult
-} from '@client/coex/graph-operations'
-import type { WaSmbSessionCoordinator } from '@client/coordinators/WaSmbSessionCoordinator'
+} from '@client/graph/coex-operations'
+import { type WaMetaGraphClient, WaMetaGraphError } from '@client/graph/graph-client'
 import type { WaClientDependencies } from '@client/WaClientFactory'
 import type { Logger } from '@infra/log/types'
 import { WA_COEX_GRAPH_DOC_IDS } from '@protocol/coex-graph'

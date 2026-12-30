@@ -4,12 +4,12 @@ import {
     type WaCatalogPage,
     type WaCatalogProduct,
     type WaCatalogVideo
-} from '@client/catalog'
+} from '@client/graph/catalog-operations'
 import type { WaMexOperationResponses } from '@mex'
 import { tryAsRecord } from '@util/coercion'
 
 /** Requires a catalog object without retaining untyped response payloads. */
-export function requireCatalogRecord(value: unknown): Record<string, unknown> {
+function requireRecord(value: unknown): Record<string, unknown> {
     const record = tryAsRecord(value)
     if (!record) throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog object is missing')
     return record
@@ -44,9 +44,8 @@ function price(value: unknown): number | null {
 
 /** Converts a public or owner GraphQL product to the library's typed view. */
 export function parseCatalogProduct(value: unknown): WaCatalogProduct {
-    const item = requireCatalogRecord(value)
-    const media =
-        item.media === null || item.media === undefined ? null : requireCatalogRecord(item.media)
+    const item = requireRecord(value)
+    const media = item.media === null || item.media === undefined ? null : requireRecord(item.media)
     const images: WaCatalogImage[] = []
     const videos: WaCatalogVideo[] = []
     if (media?.images !== null && media?.images !== undefined) {
@@ -54,7 +53,7 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
             throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog images are invalid')
         }
         for (const value of media.images) {
-            const image = requireCatalogRecord(value)
+            const image = requireRecord(value)
             images.push({
                 id: requiredString(image.id),
                 requestedUrl: requiredString(image.request_image_url),
@@ -67,7 +66,7 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
             throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog videos are invalid')
         }
         for (const value of media.videos) {
-            const video = requireCatalogRecord(value)
+            const video = requireRecord(value)
             if (
                 (video.original_video_url === null || video.original_video_url === undefined) &&
                 (video.thumbnail_url === null || video.thumbnail_url === undefined)
@@ -83,7 +82,7 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
     const sale =
         item.sale_price === null || item.sale_price === undefined
             ? null
-            : requireCatalogRecord(item.sale_price)
+            : requireRecord(item.sale_price)
     return {
         id: requiredString(item.id),
         title: requiredString(item.name),
@@ -124,20 +123,18 @@ const PRODUCT_FIELDS = Object.freeze({
 
 /** Reads a catalog page from a public or owner GraphQL `data` object. */
 export function parseCatalogPage(data: Record<string, unknown>, owner: boolean): WaCatalogPage {
-    const container = requireCatalogRecord(
-        data[owner ? CATALOG_FIELDS.owner : CATALOG_FIELDS.public]
-    )
+    const container = requireRecord(data[owner ? CATALOG_FIELDS.owner : CATALOG_FIELDS.public])
     const catalog =
         container.product_catalog === null || container.product_catalog === undefined
             ? null
-            : requireCatalogRecord(container.product_catalog)
+            : requireRecord(container.product_catalog)
     const values = catalog ? catalog.products : []
     if (!Array.isArray(values))
         throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog products are invalid')
     const paging =
         catalog?.paging === null || catalog?.paging === undefined
             ? null
-            : requireCatalogRecord(catalog.paging)
+            : requireRecord(catalog.paging)
     return {
         products: values.map(parseCatalogProduct),
         after: nullableString(paging?.after),
@@ -152,8 +149,6 @@ export function parseCatalogProductResponse(
     data: Record<string, unknown>,
     owner: boolean
 ): WaCatalogProduct {
-    const container = requireCatalogRecord(
-        data[owner ? PRODUCT_FIELDS.owner : PRODUCT_FIELDS.public]
-    )
-    return parseCatalogProduct(requireCatalogRecord(container.product_catalog).product)
+    const container = requireRecord(data[owner ? PRODUCT_FIELDS.owner : PRODUCT_FIELDS.public])
+    return parseCatalogProduct(requireRecord(container.product_catalog).product)
 }

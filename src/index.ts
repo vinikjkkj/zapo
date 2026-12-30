@@ -177,8 +177,8 @@ export type {
     LinkCompanionResult,
     WaMobileCoordinator
 } from '@client/coordinators/WaMobileCoordinator'
-export { WaMetaGraphError } from '@client/coex/graph-client'
-export type { WaMetaGraphErrorCode } from '@client/coex/graph-client'
+export { WaMetaGraphError } from '@client/graph/graph-client'
+export type { WaMetaGraphErrorCode } from '@client/graph/graph-client'
 export type {
     WaCoexGraphData,
     WaCoexLoggingContext,
@@ -186,7 +186,7 @@ export type {
     WaCoexPairingStatusCallbackInput,
     WaCoexProcessAuthChallengeInput,
     WaCoexProcessAuthChallengeResult
-} from '@client/coex/graph-operations'
+} from '@client/graph/coex-operations'
 export {
     isCoexProviderQr,
     parseCoexPairingString,

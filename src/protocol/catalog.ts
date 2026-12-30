@@ -6,7 +6,6 @@ import { WA_MEX_PERSIST_IDS } from '@mex'
 export const WA_CATALOG = Object.freeze({
     PUBLIC_APPLICATION_TOKEN: 'WA|787118555984857|7bb1544a3599aa180ac9a3f7688ba243',
     PUBLIC_ENDPOINT: 'https://graph.whatsapp.com/graphql/catalog',
-    OWNER_ENDPOINT: 'https://graph.facebook.com/graphql',
     QUERY_TIMEOUT_MS: 32_000,
     MAX_RESPONSE_BYTES: 4 * 1_024 * 1_024,
     /** GraphQL error for a business without a catalog. */

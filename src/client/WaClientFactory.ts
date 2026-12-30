@@ -3,8 +3,6 @@ import type { WaAppStateSyncOptions, WaAppStateSyncResult } from '@appstate/type
 import { isHostedAdvAccount } from '@auth/account-type'
 import type { WaAuthCredentials } from '@auth/types'
 import { WaAuthClient } from '@auth/WaAuthClient'
-import { createCatalogHttpRequest, resolveCatalogProxy } from '@client/catalog-query'
-import { WaMetaGraphClient } from '@client/coex/graph-client'
 import { WaConnectionManager } from '@client/connection/WaConnectionManager'
 import { WaReceiptQueue } from '@client/connection/WaReceiptQueue'
 import { WaAbPropsCoordinator } from '@client/coordinators/WaAbPropsCoordinator'
@@ -70,6 +68,7 @@ import { handleDirtyBits, parseDirtyBits } from '@client/events/dirty'
 import { parseIdentityChangeNotification } from '@client/events/identity'
 import { parsePrivacyTokenNotification } from '@client/events/privacy-token'
 import { parseOwnUsernameNotification } from '@client/events/username'
+import { WaMetaGraphClient } from '@client/graph/graph-client'
 import { createStoreCoexHistorySource } from '@client/messaging/coex-history'
 import { createDeviceFanoutResolver } from '@client/messaging/fanout'
 import { createGroupMetadataCache } from '@client/messaging/group-metadata'
@@ -107,6 +106,7 @@ import {
 } from '@message/primitives/peer-data-operation'
 import type { WaSendTextMessage } from '@message/types'
 import { WaMessageClient } from '@message/WaMessageClient'
+import { WA_CATALOG } from '@protocol/catalog'
 import {
     resolveWaDeviceIdentity,
     WA_DEFAULTS,
@@ -726,7 +726,17 @@ export function buildWaClientDependencies(input: {
             return isOwnAccountJid(jid, credentials?.meJid, credentials?.meLid)
         },
         isConnected: () => connectionManager?.isConnected() ?? false,
-        catalogRequest: createCatalogHttpRequest(resolveCatalogProxy(options.proxy)),
+        catalogGraph: new WaMetaGraphClient({
+            logger,
+            proxy:
+                options.proxy?.catalog ??
+                options.proxy?.ws ??
+                options.proxy?.mediaUpload ??
+                options.proxy?.mediaDownload,
+            headers: { accept: 'application/json' },
+            timeoutMs: WA_CATALOG.QUERY_TIMEOUT_MS,
+            maxResponseBytes: WA_CATALOG.MAX_RESPONSE_BYTES
+        }),
         queryWithContext: runtime.queryWithContext,
         mediaTransfer,
         getMediaConn: () => getClientMediaConn(mediaMessageBuildOptions),

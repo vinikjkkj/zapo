@@ -1,3 +1,5 @@
+import { WA_META_GRAPH } from '@protocol/meta-graph'
+
 /** `fb:thrift_iq` stanzas that hand a session-authenticated Meta access token to the account. */
 export const WA_COEX_SMB_IQ = Object.freeze({
     XMLNS: 'fb:thrift_iq',
@@ -24,12 +26,8 @@ export const WA_COEX_SMB_NODE_TAGS = Object.freeze({
 /** `use_case` of the `<recovery_nonce>` bulletin that carries the SMB token nonce. */
 export const WA_COEX_SMB_RECOVERY_NONCE_USE_CASE = '547'
 
-export const WA_COEX_GRAPH = Object.freeze({
-    ENDPOINT: 'https://graph.facebook.com/graphql',
-    DEFAULT_LANG: 'en_US',
-    OAUTH_ERROR_CODE: 190,
-    DEFAULT_ERROR_CODE: 417
-} as const)
+/** @deprecated Use {@link WA_META_GRAPH}. */
+export const WA_COEX_GRAPH = WA_META_GRAPH
 
 /**
  * GraphQL persisted-query ids of the coexistence onboarding. They are 16-17

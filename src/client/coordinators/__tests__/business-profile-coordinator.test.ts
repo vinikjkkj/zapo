@@ -33,8 +33,10 @@ function makeBusinessCoordinator(overrides: Partial<CoordinatorDeps> = {}) {
         },
         isOwnJid: () => false,
         isConnected: () => true,
-        catalogRequest: async () => {
-            throw new Error('catalogRequest not stubbed in this test')
+        catalogGraph: {
+            execute: async () => {
+                throw new Error('catalogGraph not stubbed in this test')
+            }
         },
         queryWithContext: async () => createIqResult(),
         mediaTransfer: new WaMediaTransferClient(),

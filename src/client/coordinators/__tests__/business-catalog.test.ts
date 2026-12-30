@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict'
-import { Readable } from 'node:stream'
 import test from 'node:test'
 
-import { WaCatalogError } from '@client/catalog'
-import type { WaCatalogHttpRequest } from '@client/catalog-query'
 import { createBusinessCoordinator } from '@client/coordinators/WaBusinessCoordinator'
 import {
     WaSmbSessionCoordinator,
     type WaSmbSessionCoordinatorDeps
 } from '@client/coordinators/WaSmbSessionCoordinator'
+import { WaCatalogError } from '@client/graph/catalog-operations'
+import { WaMetaGraphClient } from '@client/graph/graph-client'
 import { createNoopLogger } from '@infra/log/types'
 import { WaMediaTransferClient } from '@media/transfer/WaMediaTransferClient'
 import { WA_MEX_PERSIST_IDS } from '@mex'
 import { WA_CATALOG } from '@protocol/catalog'
-import type { BinaryNode } from '@transport/types'
-import { TEXT_DECODER, TEXT_ENCODER } from '@util/bytes'
+import { WA_META_GRAPH } from '@protocol/meta-graph'
+import type { BinaryNode, WaProxyTransport } from '@transport/types'
+import { TEXT_DECODER } from '@util/bytes'
 
 const product = {
     id: '123',
@@ -63,11 +63,11 @@ function setup(
     const acks: BinaryNode[] = []
     const requests: Request[] = []
     const urls: string[] = []
-    const catalogRequest: WaCatalogHttpRequest = async (url, body) => {
-        const request = JSON.parse(TEXT_DECODER.decode(body)) as Request
+    const fetchStub = (async (url: string, init: { readonly body: Uint8Array }) => {
+        const request = JSON.parse(TEXT_DECODER.decode(init.body)) as Request
         requests.push(request)
         urls.push(url)
-        const owner = url === WA_CATALOG.OWNER_ENDPOINT
+        const owner = url === WA_META_GRAPH.ENDPOINT
         let data: unknown
         if (request.variables.request.product_catalog) {
             data = {
@@ -86,13 +86,8 @@ function setup(
                 }
             }
         }
-        return Object.assign(
-            Readable.from([
-                TEXT_ENCODER.encode(JSON.stringify(options.response?.(request) ?? { data }))
-            ]),
-            { statusCode: 200 }
-        )
-    }
+        return new Response(JSON.stringify(options.response?.(request) ?? { data }))
+    }) as unknown as typeof fetch
     const session: WaSmbSessionCoordinator = new WaSmbSessionCoordinator({
         logger: createNoopLogger(),
         authClient: {
@@ -120,7 +115,10 @@ function setup(
     })
     const coordinator = createBusinessCoordinator({
         smbSession: session,
-        catalogRequest,
+        catalogGraph: new WaMetaGraphClient({
+            proxy: { dispatch: () => true } as unknown as WaProxyTransport,
+            fetch: fetchStub
+        }),
         isConnected: () => true,
         isOwnJid: () => options.owner ?? false,
         queryWithContext: () => Promise.reject(new Error('unused')),

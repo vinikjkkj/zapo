@@ -1,9 +1,9 @@
-import type { WaMetaGraphRequest } from '@client/coex/graph-client'
 import { WaCoexGraphCoordinator } from '@client/coordinators/WaCoexGraphCoordinator'
 import {
     WaSmbSessionCoordinator,
     type WaSmbSessionCoordinatorDeps
 } from '@client/coordinators/WaSmbSessionCoordinator'
+import type { WaMetaGraphRequest } from '@client/graph/graph-client'
 import { createNoopLogger } from '@infra/log/types'
 import type { BinaryNode } from '@transport/types'
 

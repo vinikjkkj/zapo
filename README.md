@@ -192,10 +192,8 @@ not exist. Other failures throw `WaCatalogError`, whose `code` is one of
 owner authentication fails fast for 60 seconds. Image URLs require a separate
 media upload before use in a product message.
 
-Catalog HTTP requests use `proxy.catalog`, falling back to the first `http.Agent`
-among `proxy.ws`, `proxy.mediaUpload`, and `proxy.mediaDownload`. A `proxy.catalog`
-of another kind, or a client with only incompatible proxies, fails with
-`CATALOG_PROXY_UNSUPPORTED` instead of sending the request directly.
+Catalog HTTP requests use `proxy.catalog`, falling back to the first of `proxy.ws`,
+`proxy.mediaUpload`, and `proxy.mediaDownload`.
 
 ## Packages
 

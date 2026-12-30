@@ -194,3 +194,4 @@ export type {
 } from '@protocol/newsletter'
 
 export { WA_CATALOG } from '@protocol/catalog'
+export { WA_META_GRAPH } from '@protocol/meta-graph'

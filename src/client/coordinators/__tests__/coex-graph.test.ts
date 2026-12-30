@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { WaMetaGraphError } from '@client/coex/graph-client'
+import { WaMetaGraphError } from '@client/graph/graph-client'
 import type { BinaryNode } from '@transport/types'
 
 import {
