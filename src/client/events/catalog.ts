@@ -6,7 +6,7 @@ import {
     type WaCatalogVideo
 } from '@client/graph/catalog-operations'
 import type { WaMexOperationResponses } from '@mex'
-import { tryAsRecord } from '@util/coercion'
+import { tryAsNumber, tryAsRecord } from '@util/coercion'
 
 /** Requires a catalog object without retaining untyped response payloads. */
 function requireRecord(value: unknown): Record<string, unknown> {
@@ -104,6 +104,7 @@ export function parseCatalogProduct(value: unknown): WaCatalogProduct {
             item.is_hidden === 'ISHIDDEN_TRUE',
         isSanctioned: item.is_sanctioned === true,
         availability: nullableString(item.product_availability ?? item.availability),
+        reviewStatus: nullableString(tryAsRecord(item.status_info)?.status),
         images,
         videos
     }
@@ -151,4 +152,31 @@ export function parseCatalogProductResponse(
 ): WaCatalogProduct {
     const container = requireRecord(data[owner ? PRODUCT_FIELDS.owner : PRODUCT_FIELDS.public])
     return parseCatalogProduct(requireRecord(container.product_catalog).product)
+}
+
+/** Reads the product returned by the add or edit mutation. */
+export function parseCatalogProductMutation(
+    data: Record<string, unknown>,
+    field: 'xfb_whatsapp_catalog_add_product' | 'xfb_whatsapp_catalog_edit_product'
+): WaCatalogProduct {
+    return parseCatalogProduct(requireRecord(data[field]).product)
+}
+
+/** Reads how many products the delete mutation removed. */
+export function parseCatalogDeletedCount(data: Record<string, unknown>): number {
+    const count = tryAsNumber(requireRecord(data.xfb_whatsapp_catalog_delete_product).deleted_count)
+    if (count === null)
+        throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog deleted count is missing')
+    return count
+}
+
+/** Requires the success flag of a mutation that returns nothing else. */
+export function assertCatalogMutationSuccess(
+    data: Record<string, unknown>,
+    field: 'xfb_whatsapp_catalog_create' | 'xfb_whatsapp_catalog_product_visibility_update'
+): void {
+    const { success } = requireRecord(data[field])
+    if (typeof success !== 'boolean')
+        throw new WaCatalogError('CATALOG_INVALID_RESPONSE', 'catalog success flag is missing')
+    if (!success) throw new WaCatalogError('CATALOG_QUERY_FAILED', 'catalog change was refused')
 }

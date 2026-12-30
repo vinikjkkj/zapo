@@ -90,6 +90,9 @@ export const PPS_UPLOAD_PATHS: Readonly<Record<PpsUploadKind, string>> = Object.
     'biz-cover-photo': '/pps/biz-cover-photo'
 })
 
+/** Plaintext upload path of catalog product images. */
+export const CATALOG_IMAGE_UPLOAD_PATH = '/product/image'
+
 export const NEWSLETTER_MEDIA_UPLOAD_PATHS: Readonly<Record<NewsletterMediaKind, string>> =
     Object.freeze({
         image: '/newsletter/newsletter-image',

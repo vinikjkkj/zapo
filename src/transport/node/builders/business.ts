@@ -162,6 +162,13 @@ export function buildGetVerifiedNameIq(jid: string): BinaryNode {
     ])
 }
 
+/** Publishes an encoded `VerifiedNameCertificate` signed by the primary device. */
+export function buildSetVerifiedNameIq(certificate: Uint8Array): BinaryNode {
+    return buildIqNode(WA_IQ_TYPES.SET, WA_DEFAULTS.HOST_DOMAIN, WA_XMLNS.BUSINESS, [
+        { tag: 'verified_name', attrs: { v: '2' }, content: certificate }
+    ])
+}
+
 export type BuildCoverPhotoIqInput =
     | {
           readonly op: 'update'

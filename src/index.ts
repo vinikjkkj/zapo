@@ -534,8 +534,11 @@ export { WA_CATALOG_ERROR_CODES, WaCatalogError } from '@client'
 export type {
     WaCatalogErrorCode,
     WaCatalogImage,
+    WaCatalogImageInput,
     WaCatalogVideo,
     WaCatalogProduct,
+    WaCatalogProductEdit,
+    WaCatalogProductInput,
     WaCatalogQueryOptions,
     WaCatalogPageOptions,
     WaCatalogPage
