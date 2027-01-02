@@ -1,0 +1,24 @@
+{
+    "name": "zapo-native-binary-example",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "start": "tsx bot.ts",
+        "coverage": "node --max-old-space-size=8192 node_modules/@scriptc-fork/scriptc/dist/main.js coverage bot.ts --provenance-sources",
+        "build": "node --max-old-space-size=8192 node_modules/@scriptc-fork/scriptc/dist/main.js build bot.ts --provenance-sources -o build/bot"
+    },
+    "dependencies": {
+        "@zapo-js/store-sqlite": "1.5.0",
+        "better-sqlite3": "12.10.0",
+        "ws": "8.21.0",
+        "zapo-js": "1.14.0"
+    },
+    "devDependencies": {
+        "@scriptc-fork/scriptc": "0.3.0",
+        "@types/better-sqlite3": "^7.6.13",
+        "@types/node": "^22.13.14",
+        "@types/ws": "^8.18.1",
+        "tsx": "^4.20.6",
+        "typescript": "^5.9.3"
+    }
+}
