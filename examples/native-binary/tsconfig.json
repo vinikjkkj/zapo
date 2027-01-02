@@ -1,0 +1,12 @@
+{
+    "compilerOptions": {
+        "strict": true,
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        "target": "es2022",
+        "esModuleInterop": true,
+        "noEmit": true,
+        "types": ["node"]
+    },
+    "files": ["bot.ts"]
+}

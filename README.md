@@ -227,6 +227,25 @@ Meta GraphQL requests (catalog reads and writes, and coexistence onboarding) use
 falling back to the first of `proxy.ws`, `proxy.mediaUpload`, and
 `proxy.mediaDownload`.
 
+## Native binary (experimental)
+
+A `zapo-js` app can be compiled to a native executable that runs without Node.js,
+using [`@scriptc-fork/scriptc`](https://github.com/vinikjkkj/scriptc). This is an
+independent fork of [Vercel Labs' scriptc](https://github.com/vercel-labs/scriptc),
+**not the official compiler**. The official `scriptc` npm package is not supported here.
+
+```bash
+npm install --save-dev @scriptc-fork/scriptc
+npx scriptc build app.ts --provenance-sources -o app
+```
+
+In a test sending one message per second with the SQLite store, the binary used 21 MB
+of memory against 228 MB on Node.js, and less than half the CPU. In bursts and large
+backlogs it uses more CPU than Node.js.
+
+See [`examples/native-binary`](examples/native-binary) for a complete bot, all the
+measurements, the requirements, and the known limits.
+
 ## Packages
 
 The core lives at the repo root (`zapo-js`). Optional packages live in
